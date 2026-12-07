@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fleet hero</title>
+<link rel="stylesheet" href="hero.css">
+<style>
+  body {
+    background:
+      radial-gradient(520px 360px at 86% 50%, color-mix(in oklab, var(--accent) 8%, transparent), transparent 70%),
+      var(--bg);
+  }
+  .job { left: 560px; top: 232px; width: 214px; padding: 16px 18px; }
+  .job .cmd { font-size: 17px; font-weight: 700; }
+  .job .meta { margin-top: 6px; font-size: 13px; color: var(--ink-3); }
+  .host { left: 920px; width: 300px; padding: 14px 18px; }
+  .host .row1 { display: flex; align-items: baseline; justify-content: space-between; }
+  .host .name { font-family: var(--mono); font-weight: 700; font-size: 15px; }
+  .host .pct { font-size: 15px; font-weight: 650; color: var(--ink-2); }
+  .host .bar { margin: 10px 0 8px; height: 6px; }
+  .host .meta { font-size: 12.5px; color: var(--ink-3); }
+  .host.busy { opacity: 0.72; }
+  .host.pick { box-shadow: 0 0 0 2px var(--accent), 0 24px 48px -14px color-mix(in oklab, var(--accent) 45%, transparent); }
+  .host.pick .name { color: var(--accent); }
+  .host .result { margin: 12px -18px -14px; padding: 10px 18px; border-top: 1px solid var(--rule); font-family: var(--mono); font-size: 13px; background: color-mix(in oklab, var(--ok) 7%, transparent); }
+  svg.links { position: absolute; left: 0; top: 0; width: 1280px; height: 560px; overflow: visible; }
+  .l { fill: none; stroke: var(--ink-3); stroke-width: 1.5; stroke-dasharray: 3 5; opacity: 0.7; }
+  .l.pick { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: none; opacity: 1; }
+  .dot { fill: var(--accent); }
+  .why { font: 12px var(--sans); fill: var(--ink-3); }
+</style>
+</head>
+<body>
+  <section class="copy">
+    <div class="word">fleet<span>.</span></div>
+    <h1>Send agent work to the freest machine.</h1>
+    <p class="sub">Routes each job by live host load and records every attempt.</p>
+  </section>
+
+  <svg class="links" viewBox="0 0 1280 560" aria-hidden="true">
+    <path class="l" d="M774 280 C 850 280, 850 118, 918 118"/>
+    <path class="l" d="M774 280 C 850 280, 850 442, 918 442"/>
+    <path class="l pick" d="M774 280 C 840 280, 850 270, 912 270"/>
+    <circle class="dot" cx="774" cy="280" r="4.5"/>
+    <path d="M906 264 L916 270 L906 276" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+
+  <div class="card job">
+    <div class="cmd mono">cargo test</div>
+    <div class="meta">needs 4 cpus &middot; 4 GB</div>
+  </div>
+
+  <div class="card host busy" style="top:72px">
+    <div class="row1"><span class="name">workstation</span><span class="pct warn">78%</span></div>
+    <div class="bar"><i style="width:78%;background:var(--warn)"></i></div>
+    <div class="meta">cpu pressure &middot; 91&deg;C &middot; 3.1 GB free</div>
+  </div>
+
+  <div class="card host pick" style="top:206px">
+    <div class="row1"><span class="name">worker-1</span><span class="pct">9%</span></div>
+    <div class="bar"><i style="width:9%"></i></div>
+    <div class="meta">cpu pressure &middot; 54&deg;C &middot; 24.6 GB free</div>
+    <div class="result"><span class="ok">pass</span>  42 tests  38s  <span class="dim">attempt 1</span></div>
+  </div>
+
+  <div class="card host busy" style="top:396px">
+    <div class="row1"><span class="name">worker-2</span><span class="pct">41%</span></div>
+    <div class="bar"><i style="width:41%"></i></div>
+    <div class="meta">cpu pressure &middot; 67&deg;C &middot; 11.2 GB free</div>
+  </div>
+</body>
+</html>

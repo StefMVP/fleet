@@ -1,0 +1,287 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("command spawn failed ({program}): {source}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("command timed out after {timeout_secs}s: {program}")]
+    Timeout { program: String, timeout_secs: u64 },
+    #[error("command exited with status {code}: {stderr}")]
+    Failed { code: i32, stderr: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub peak_memory_mb: Option<u64>,
+    pub peak_cpus: Option<f64>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Transport {
+    Local,
+    Ssh {
+        host: String,
+        control_dir: PathBuf,
+        extra_opts: Vec<String>,
+    },
+}
+
+impl Transport {
+    fn build_command(&self, program: &str, tail: &[&str], cwd: Option<&Path>) -> Command {
+        match self {
+            Self::Local => {
+                let mut cmd = Command::new(program);
+                cmd.args(tail);
+                if let Some(dir) = cwd {
+                    cmd.current_dir(dir);
+                }
+                cmd
+            }
+            Self::Ssh {
+                host,
+                control_dir,
+                extra_opts,
+            } => {
+                let _ = std::fs::create_dir_all(control_dir);
+                let control_path = control_dir.join("%C");
+                let mut cmd = Command::new("ssh");
+                cmd.args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=8",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "-o",
+                    "ControlMaster=auto",
+                    "-o",
+                    "ControlPersist=60",
+                    "-o",
+                    &format!("ControlPath={}", control_path.display()),
+                ]);
+                for opt in extra_opts {
+                    cmd.arg(opt);
+                }
+                cmd.arg(host);
+                let mut full = Vec::with_capacity(tail.len() + 1);
+                full.push(shell_quote(program));
+                full.extend(tail.iter().map(|tok| shell_quote(tok)));
+                cmd.arg(full.join(" "));
+                cmd
+            }
+        }
+    }
+
+    pub fn run(
+        &self,
+        command: &[&str],
+        cwd: Option<&Path>,
+        stdin_bytes: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<CommandOutput, TransportError> {
+        let Some((program, tail)) = command.split_first() else {
+            return Err(TransportError::Failed {
+                code: 2,
+                stderr: "empty command argv".to_owned(),
+            });
+        };
+
+        let mut cmd = self.build_command(program, tail, cwd);
+        cmd.stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = {
+            let mut attempts = 0_u8;
+            loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(source) if source.raw_os_error() == Some(26) && attempts < 5 => {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(20 * u64::from(attempts)));
+                    }
+                    Err(source) => {
+                        return Err(TransportError::Spawn {
+                            program: (*program).to_owned(),
+                            source,
+                        });
+                    }
+                }
+            }
+        };
+
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(bytes);
+        }
+
+        let start = Instant::now();
+        let root_pid = matches!(self, Self::Local).then(|| child.id());
+        let mut peak_rss_kb = 0_u64;
+        let mut max_cpu_ticks = 0_u64;
+        if let Some(pid) = root_pid {
+            let (rss_kb, cpu_ticks) = sample_proc_tree(pid);
+            peak_rss_kb = peak_rss_kb.max(rss_kb);
+            max_cpu_ticks = max_cpu_ticks.max(cpu_ticks);
+        }
+        loop {
+            if let Some(pid) = root_pid {
+                let (rss_kb, cpu_ticks) = sample_proc_tree(pid);
+                peak_rss_kb = peak_rss_kb.max(rss_kb);
+                max_cpu_ticks = max_cpu_ticks.max(cpu_ticks);
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let elapsed = start.elapsed();
+                    let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                    let out = child
+                        .wait_with_output()
+                        .map_err(|source| TransportError::Spawn {
+                            program: (*program).to_owned(),
+                            source,
+                        })?;
+                    let peak_memory_mb = (peak_rss_kb > 0).then(|| peak_rss_kb.div_ceil(1024));
+                    let peak_cpus = root_pid.and_then(|_| {
+                        if max_cpu_ticks == 0 {
+                            return None;
+                        }
+                        #[allow(clippy::cast_precision_loss)]
+                        let cpu_secs = (max_cpu_ticks as f64) / 100.0;
+                        let wall_secs = elapsed.as_secs_f64().max(0.05);
+                        Some(((cpu_secs / wall_secs) * 100.0).round() / 100.0)
+                    });
+                    return Ok(CommandOutput {
+                        code: out.status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                        peak_memory_mb,
+                        peak_cpus,
+                        duration_ms,
+                    });
+                }
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(TransportError::Timeout {
+                            program: (*program).to_owned(),
+                            timeout_secs: timeout.as_secs(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(source) => {
+                    return Err(TransportError::Spawn {
+                        program: (*program).to_owned(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Samples aggregate memory (kB) and cumulative CPU ticks across `root_pid` and all descendants
+/// via Linux `/proc` without unsafe code or external binaries.
+fn sample_proc_tree(root_pid: u32) -> (u64, u64) {
+    let mut stack = vec![root_pid];
+    let mut visited = std::collections::BTreeSet::new();
+    let mut total_rss_kb = 0_u64;
+    let mut total_hwm_kb = 0_u64;
+    let mut total_ticks = 0_u64;
+
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            let mut rss = 0_u64;
+            let mut hwm = 0_u64;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss = parse_kb_value(rest);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    hwm = parse_kb_value(rest);
+                }
+            }
+            total_rss_kb = total_rss_kb.saturating_add(rss);
+            total_hwm_kb = total_hwm_kb.saturating_add(hwm.max(rss));
+        }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(close_idx) = stat.rfind(')')
+        {
+            let fields: Vec<&str> = stat[close_idx + 1..].split_whitespace().collect();
+            // After ") ", field 0 is state (field 3), so utime (14) = idx 11, stime (15) = idx 12,
+            // cutime (16) = idx 13, cstime (17) = idx 14.
+            for idx in [11_usize, 12, 13, 14] {
+                if let Some(val) = fields.get(idx).and_then(|s| s.parse::<u64>().ok()) {
+                    total_ticks = total_ticks.saturating_add(val);
+                }
+            }
+        }
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for entry in tasks.flatten() {
+                let children_path = entry.path().join("children");
+                if let Ok(raw) = std::fs::read_to_string(children_path) {
+                    for tok in raw.split_whitespace() {
+                        if let Ok(child_pid) = tok.parse::<u32>() {
+                            stack.push(child_pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (total_rss_kb.max(total_hwm_kb), total_ticks)
+}
+
+fn parse_kb_value(raw: &str) -> u64 {
+    raw.split_whitespace()
+        .next()
+        .and_then(|tok| tok.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+pub fn shell_quote(raw: &str) -> String {
+    if raw.is_empty() {
+        return "''".to_owned();
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'='))
+    {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}

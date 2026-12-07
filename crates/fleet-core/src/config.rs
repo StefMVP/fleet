@@ -1,0 +1,574 @@
+use std::collections::BTreeMap;
+
+use schemars::{JsonSchema, schema_for};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to parse TOML config: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+}
+
+/// Parses human-friendly memory specs (`"8G"`, `"512M"`, `"4096"`) into megabytes.
+pub fn parse_memory_mb(raw: &str) -> Result<u64, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Validation(
+            "memory value must not be empty".to_owned(),
+        ));
+    }
+    let last = trimmed.as_bytes()[trimmed.len() - 1];
+    let (digits, mult) = match last {
+        b'G' | b'g' => (&trimmed[..trimmed.len() - 1], 1024_u64),
+        b'M' | b'm' => (&trimmed[..trimmed.len() - 1], 1_u64),
+        _ => (trimmed, 1_u64),
+    };
+    let n: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|_| ConfigError::Validation(format!("invalid memory value '{raw}'")))?;
+    if n == 0 {
+        return Err(ConfigError::Validation(
+            "memory value must be > 0".to_owned(),
+        ));
+    }
+    n.checked_mul(mult)
+        .ok_or_else(|| ConfigError::Validation(format!("memory value overflow: '{raw}'")))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GithubConfig {
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub checkout: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepoNestedConfig {
+    #[serde(default)]
+    pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepoRuleConfig {
+    #[serde(default)]
+    pub checkout: Option<String>,
+    #[serde(default)]
+    pub ci_workflow: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub repository: Option<RepoNestedConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPinConfig {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobClassConfig {
+    #[serde(default, rename = "match", alias = "match_words")]
+    pub match_words: Vec<String>,
+    #[serde(default)]
+    pub picks: BTreeMap<String, TaskPinConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientProfileConfig {
+    pub executable: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub launch_flags: Vec<String>,
+    #[serde(default)]
+    pub prompt_flag: Option<String>,
+    #[serde(default)]
+    pub model_flag: Option<String>,
+    #[serde(default)]
+    pub effort_flag: Option<String>,
+    #[serde(default)]
+    pub effort_template: Option<String>,
+    #[serde(default)]
+    pub resume_subcommand: bool,
+    #[serde(default)]
+    pub resume_flag: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FleetConfig {
+    #[serde(default)]
+    pub owner: OwnerConfig,
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
+    #[serde(default)]
+    pub session_host: SessionHostConfig,
+    #[serde(default)]
+    pub github: GithubConfig,
+    #[serde(default)]
+    pub spaces: BTreeMap<String, String>,
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoRuleConfig>,
+    #[serde(default)]
+    pub clients: BTreeMap<String, ClientProfileConfig>,
+    #[serde(default)]
+    pub workers: WorkersConfig,
+    #[serde(default)]
+    pub backends: BTreeMap<String, BackendConfig>,
+    #[serde(default)]
+    pub throughput: ThroughputConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobProfileConfig {
+    pub cpus: u32,
+    pub memory: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobCheckConfig {
+    pub run: String,
+    #[serde(default = "default_profile_name")]
+    pub profile: String,
+}
+
+fn default_profile_name() -> String {
+    "small".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobAppSection {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobBaseSection {
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub setup: Option<String>,
+    #[serde(default)]
+    pub key: Vec<String>,
+    #[serde(default)]
+    pub disk: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobSourceSection {
+    #[serde(default)]
+    pub history: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobOutputsSection {
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobAppConfig {
+    pub schema: u32,
+    pub app: JobAppSection,
+    #[serde(default)]
+    pub base: JobBaseSection,
+    #[serde(default)]
+    pub source: JobSourceSection,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, JobProfileConfig>,
+    #[serde(default)]
+    pub checks: BTreeMap<String, JobCheckConfig>,
+    #[serde(default)]
+    pub outputs: JobOutputsSection,
+}
+
+impl JobAppConfig {
+    pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(input)?;
+        if cfg.schema != 1 {
+            return Err(ConfigError::Validation(format!(
+                "unsupported job.toml schema {}; expected 1",
+                cfg.schema
+            )));
+        }
+        if cfg.app.name.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "app.name must not be empty".to_owned(),
+            ));
+        }
+        for (name, prof) in &cfg.profiles {
+            if prof.cpus == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "profiles.{name}.cpus must be > 0"
+                )));
+            }
+            let _ = parse_memory_mb(&prof.memory)?;
+        }
+        for (check_name, check) in &cfg.checks {
+            if check.run.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "checks.{check_name}.run must not be empty"
+                )));
+            }
+            if !cfg.profiles.contains_key(&check.profile) {
+                return Err(ConfigError::Validation(format!(
+                    "checks.{check_name} references unknown profile '{}'",
+                    check.profile
+                )));
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+impl FleetConfig {
+    pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(input)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.owner.name.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "owner.name must not be empty".to_owned(),
+            ));
+        }
+        if matches!(self.session_host.adapter, SessionHostAdapter::Json)
+            && self.session_host.command.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "session_host.command is required when session_host.adapter = \"json\"".to_owned(),
+            ));
+        }
+        for (name, client) in &self.clients {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "clients keys must not be empty".to_owned(),
+                ));
+            }
+            if client.executable.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "clients.{name}.executable must not be empty"
+                )));
+            }
+        }
+        for (name, account) in &self.workers.accounts {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "workers.accounts keys must not be empty".to_owned(),
+                ));
+            }
+            if account.home.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "workers.accounts.{name}.home must not be empty"
+                )));
+            }
+        }
+        for (name, backend) in &self.backends {
+            if backend.cpus == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "backends.{name}.cpus must be > 0"
+                )));
+            }
+            if backend.memory_mb < 256 {
+                return Err(ConfigError::Validation(format!(
+                    "backends.{name}.memory_mb must be >= 256"
+                )));
+            }
+        }
+        if !(0.0..=100.0).contains(&self.throughput.cpu_pressure_limit)
+            || !self.throughput.cpu_pressure_limit.is_finite()
+        {
+            return Err(ConfigError::Validation(
+                "throughput.cpu_pressure_limit must be in 0..=100".to_owned(),
+            ));
+        }
+        if !(0.0..=100.0).contains(&self.throughput.memory_pressure_limit)
+            || !self.throughput.memory_pressure_limit.is_finite()
+        {
+            return Err(ConfigError::Validation(
+                "throughput.memory_pressure_limit must be in 0..=100".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn json_schema() -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(&schema_for!(Self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn examples_fleet_toml_parses_and_schema_matches() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or("missing workspace root")?;
+        let example_raw = std::fs::read_to_string(root.join("examples/fleet.toml"))?;
+        let parsed = FleetConfig::from_toml(&example_raw)?;
+        assert_eq!(parsed.session_host.adapter, SessionHostAdapter::Tmux);
+        assert!(!parsed.backends.is_empty());
+
+        let schema_raw = std::fs::read_to_string(root.join("site.schema.json"))?;
+        let expected_schema = FleetConfig::json_schema()?;
+        assert_eq!(
+            schema_raw.trim(),
+            expected_schema.trim(),
+            "site.schema.json drifted from FleetConfig; regenerate with `fleet schema > site.schema.json`"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerConfig {
+    #[serde(default = "default_owner_name")]
+    pub name: String,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+fn default_owner_name() -> String {
+    "owner".to_owned()
+}
+
+impl Default for OwnerConfig {
+    fn default() -> Self {
+        Self {
+            name: default_owner_name(),
+            workspaces: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorConfig {
+    #[serde(default = "default_orchestrator_name")]
+    pub name: String,
+}
+
+fn default_orchestrator_name() -> String {
+    "orchestrator".to_owned()
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            name: default_orchestrator_name(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionHostAdapter {
+    #[default]
+    Tmux,
+    Headless,
+    #[serde(alias = "herdr-core")]
+    Herdr,
+    Json,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHostConfig {
+    #[serde(default)]
+    pub adapter: SessionHostAdapter,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub pane_env: String,
+    #[serde(default)]
+    pub socket_env: String,
+    #[serde(default)]
+    pub worktrees: String,
+    #[serde(default)]
+    pub extra_path: Vec<String>,
+    #[serde(default)]
+    pub bot_state_path: Option<String>,
+}
+
+impl Default for SessionHostConfig {
+    fn default() -> Self {
+        Self {
+            adapter: SessionHostAdapter::Tmux,
+            command: String::new(),
+            pane_env: String::new(),
+            socket_env: String::new(),
+            worktrees: String::new(),
+            extra_path: Vec::new(),
+            bot_state_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientKind {
+    #[default]
+    Codex,
+    Claude,
+    #[serde(alias = "agy", alias = "ag")]
+    Antigravity,
+    Cursor,
+    Opencode,
+    Pi,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccountConfig {
+    pub home: String,
+    #[serde(default)]
+    pub client: ClientKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub dispatch: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkersConfig {
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccountConfig>,
+    #[serde(default)]
+    pub default_account: Option<String>,
+    #[serde(default)]
+    pub child_defaults_path: Option<String>,
+    #[serde(default)]
+    pub tasks: BTreeMap<String, BTreeMap<String, TaskPinConfig>>,
+    #[serde(default)]
+    pub classes: BTreeMap<String, JobClassConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxProviderKind {
+    #[default]
+    Microsandbox,
+    Docker,
+    Local,
+    Fake,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendConfig {
+    #[serde(default)]
+    pub provider: SandboxProviderKind,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    #[serde(default)]
+    pub max_jobs: Option<u32>,
+    #[serde(default)]
+    pub host_reserve_mb: u64,
+    #[serde(default)]
+    pub ssh: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ThroughputConfig {
+    #[serde(default = "default_cpu_pressure_limit")]
+    pub cpu_pressure_limit: f64,
+    #[serde(default = "default_memory_pressure_limit")]
+    pub memory_pressure_limit: f64,
+    #[serde(default = "default_disk_reserve_mb")]
+    pub disk_reserve_mb: u64,
+    #[serde(default = "default_stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
+    #[serde(default = "default_loop_repeat_threshold")]
+    pub loop_repeat_threshold: u32,
+    #[serde(default = "default_timebox_warn_pct")]
+    pub timebox_warn_pct: u8,
+    /// When true, reject admissions and apply scoring/health penalties near CPU thermal limits.
+    /// Defaults to false so workstation hosts are not artificially throttled.
+    #[serde(default)]
+    pub thermal_guard: bool,
+    /// Path prefixes (supports `~/`) treated as local-only workdirs in addition to `/.worktrees/`.
+    #[serde(default)]
+    pub local_only_paths: Vec<String>,
+    /// Ordered remote repo root directories (supports `~/`) checked by `fleet env check/sync`.
+    #[serde(default)]
+    pub remote_repo_roots: Vec<String>,
+}
+
+const fn default_cpu_pressure_limit() -> f64 {
+    25.0
+}
+const fn default_memory_pressure_limit() -> f64 {
+    5.0
+}
+const fn default_disk_reserve_mb() -> u64 {
+    10 * 1024
+}
+const fn default_stall_timeout_secs() -> u64 {
+    900
+}
+const fn default_loop_repeat_threshold() -> u32 {
+    3
+}
+const fn default_timebox_warn_pct() -> u8 {
+    75
+}
+
+impl Default for ThroughputConfig {
+    fn default() -> Self {
+        Self {
+            cpu_pressure_limit: default_cpu_pressure_limit(),
+            memory_pressure_limit: default_memory_pressure_limit(),
+            disk_reserve_mb: default_disk_reserve_mb(),
+            stall_timeout_secs: default_stall_timeout_secs(),
+            loop_repeat_threshold: default_loop_repeat_threshold(),
+            timebox_warn_pct: default_timebox_warn_pct(),
+            thermal_guard: false,
+            local_only_paths: Vec::new(),
+            remote_repo_roots: Vec::new(),
+        }
+    }
+}

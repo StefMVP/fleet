@@ -1,0 +1,28 @@
+diff --git a/crates/fleet-job/src/lib.rs b/crates/fleet-job/src/lib.rs
+--- a/crates/fleet-job/src/lib.rs
++++ b/crates/fleet-job/src/lib.rs
+@@ -218,23 +218,7 @@ impl<'a> JobEngine<'a> {
+ 
+         let started_ms = self.clock.now_ms();
+         let argv_refs: Vec<&str> = task.command.iter().map(String::as_str).collect();
+-        let output = match self.provider.run(&sbx_name, &argv_refs, timeout) {
+-            Ok(out) => out,
+-            Err(err) => {
+-                task.state = SandboxTaskState::Stopping;
+-                task.updated_at_ms = self.clock.now_ms();
+-                let _ = store.update_sandbox_task(&task);
+-                if self.provider.state(&sbx_name).ok() == Some(SandboxState::Running) {
+-                    let _ = self.provider.stop(&sbx_name);
+-                }
+-                let _ = self.provider.remove(&sbx_name);
+-                task.state = SandboxTaskState::Failed;
+-                task.stderr = Some(err.to_string());
+-                task.updated_at_ms = self.clock.now_ms();
+-                let _ = store.update_sandbox_task(&task);
+-                return Err(err.into());
+-            }
+-        };
++        let output = self.provider.run(&sbx_name, &argv_refs, timeout)?;
+         let elapsed_secs =
+             u64::try_from(self.clock.now_ms().saturating_sub(started_ms).max(0) / 1000)
+                 .unwrap_or(0)

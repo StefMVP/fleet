@@ -1,0 +1,20 @@
+[package]
+name = "fleet-job"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Single-actor sandbox execution engine (microsandbox, docker, local/ssh, fake) for Fleet."
+
+[dependencies]
+fleet-adapters.workspace = true
+fleet-core.workspace = true
+fleet-scheduler.workspace = true
+fleet-store.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+node_modules
+/target
+ephyra-labs/target
+.ephyra/
+*.db
+*.db-*
+/reports/
+/screenshots/
+/.playwright-cli/
+/.twin-runs/
+/.worktrees/
+__pycache__/
+*.pyc
+.ws/
+/.land/
+
+.gate-cache/

@@ -1,0 +1,19 @@
+[package]
+name = "fleet-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Throughput scheduler, out-of-band telemetry aggregation, right-sizing, drain/rebalance, and live Fleet snapshot contract."
+
+[dependencies]
+fleet-adapters.workspace = true
+fleet-core.workspace = true
+schemars.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fleet architecture</title>
+<link rel="stylesheet" href="../hero/hero.css">
+<style>
+  html, body { width: 1200px; height: 556px; }
+  body { background: var(--bg); }
+  .ring {
+    position: absolute; left: 40px; top: 118px; width: 1120px; height: 404px;
+    border-radius: 22px; border: 1px dashed color-mix(in oklab, var(--ink) 18%, transparent);
+  }
+  .ring-label { position: absolute; left: 64px; top: 132px; font-size: 14px; color: var(--ink-3); }
+  .cli { left: 330px; top: 34px; width: 540px; padding: 14px 20px; display: flex; align-items: baseline; gap: 14px; }
+  .cli .n { font-family: var(--mono); font-weight: 700; font-size: 16px; }
+  .cli .d { font-size: 14px; color: var(--ink-3); }
+  .core {
+    left: 420px; top: 240px; width: 360px; padding: 24px 26px;
+    box-shadow: 0 0 0 2px var(--accent), 0 28px 56px -16px color-mix(in oklab, var(--accent) 42%, transparent);
+  }
+  .core .n { font-family: var(--mono); font-weight: 700; font-size: 20px; color: var(--accent); }
+  .core .tag { margin-top: 6px; font-size: 15px; font-weight: 600; }
+  .core ul { list-style: none; margin-top: 14px; font-size: 14px; line-height: 1.75; color: var(--ink-2); }
+  .ad { width: 248px; padding: 12px 16px; box-shadow: 0 0 0 1px var(--edge); }
+  .ad .n { font-family: var(--mono); font-weight: 650; font-size: 14px; }
+  .ad .d { margin-top: 4px; font-size: 14px; color: var(--ink-3); }
+  .ad.opt { background: transparent; box-shadow: 0 0 0 1px color-mix(in oklab, var(--ink) 18%, transparent); }
+  .ad.opt .n { color: var(--ink-2); }
+  svg.links { position: absolute; left: 0; top: 0; width: 1200px; height: 556px; }
+  .l { fill: none; stroke: var(--ink-3); stroke-width: 1.4; opacity: 0.55; }
+  .tip { fill: none; stroke: var(--ink-3); stroke-width: 1.4; opacity: 0.55; stroke-linecap: round; stroke-linejoin: round; }
+</style>
+</head>
+<body>
+  <div class="ring"></div>
+  <div class="ring-label">adapters own all I/O</div>
+
+  <svg class="links" viewBox="0 0 1200 556" aria-hidden="true">
+    <!-- cli down into the ring -->
+    <path class="l" d="M600 86 L600 228"/>
+    <path class="tip" d="M594 220 L600 228 L606 220"/>
+    <!-- left adapters to core -->
+    <path class="l" d="M328 214 C 380 214, 380 290, 412 290"/>
+    <path class="l" d="M328 340 L412 340"/>
+    <path class="l" d="M328 466 C 380 466, 380 390, 412 390"/>
+    <path class="tip" d="M405 284 L413 290 L405 296"/>
+    <path class="tip" d="M405 334 L413 340 L405 346"/>
+    <path class="tip" d="M405 384 L413 390 L405 396"/>
+    <!-- right adapters to core -->
+    <path class="l" d="M872 214 C 820 214, 820 290, 788 290"/>
+    <path class="l" d="M872 340 L788 340"/>
+    <path class="l" d="M872 466 C 820 466, 820 390, 788 390"/>
+    <path class="tip" d="M795 284 L787 290 L795 296"/>
+    <path class="tip" d="M795 334 L787 340 L795 346"/>
+    <path class="tip" d="M795 384 L787 390 L795 396"/>
+  </svg>
+
+  <div class="card cli"><span class="n">fleet-cli</span><span class="d">the fleet binary and the job alias</span></div>
+
+  <div class="card ad" style="left:80px; top:180px"><div class="n">fleet-store</div><div class="d">SQLite ledger in WAL mode</div></div>
+  <div class="card ad" style="left:80px; top:306px"><div class="n">fleet-scheduler</div><div class="d">telemetry over procfs and SSH</div></div>
+  <div class="card ad" style="left:80px; top:432px"><div class="n">fleet-job</div><div class="d">sandbox runs, Git bundles</div></div>
+
+  <div class="card core">
+    <div class="n">fleet-core</div>
+    <div class="tag">No I/O.</div>
+    <ul>
+      <li>Config schema and domain types</li>
+      <li>Attempt-fenced state machine</li>
+      <li>Placement, quota and gate rules</li>
+    </ul>
+  </div>
+
+  <div class="card ad" style="left:872px; top:180px"><div class="n">fleet-adapters</div><div class="d">session host, agent, transport</div></div>
+  <div class="card ad" style="left:872px; top:306px"><div class="n">fleet-dispatch</div><div class="d">worktrees, signals, handoff</div></div>
+  <div class="card ad opt" style="left:872px; top:432px"><div class="n">fleet-host-herdr</div><div class="d">optional, herdr feature</div></div>
+</body>
+</html>

@@ -1,0 +1,94 @@
+version = 1
+
+state_paths = [
+    "crates/fleet-core/src/scheduler.rs",
+    "crates/fleet-core/src/state.rs",
+    "crates/fleet-core/src/watch.rs",
+    "crates/fleet-store/src/lib.rs",
+    "crates/fleet-job/src/lib.rs",
+    "crates/fleet-dispatch/src/lib.rs",
+    "crates/fleet-dispatch/src/watch.rs",
+    "crates/fleet-scheduler/src/rebalance.rs",
+    "crates/fleet-host-herdr/src/lib.rs",
+]
+
+[[target]]
+id = "scheduler-rebalance"
+cmd = ["cargo", "run", "--quiet", "--bin", "sim_scheduler", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-core/src/scheduler.rs",
+    "crates/fleet-core/src/state.rs",
+    "crates/fleet-store/src/lib.rs",
+    "crates/fleet-cli/src/bin/sim_scheduler.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/scheduler-admit-draining.patch",
+    "tests/sim_mutants/scheduler-ignore-cap.patch",
+    "tests/sim_mutants/scheduler-ignore-thermal.patch",
+    "tests/sim_mutants/state-no-attempt-fence.patch",
+]
+
+[[target]]
+id = "job-lifecycle"
+cmd = ["cargo", "run", "--quiet", "--bin", "sim_job_lifecycle", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-job/src/lib.rs",
+    "crates/fleet-store/src/lib.rs",
+    "crates/fleet-cli/src/bin/sim_job_lifecycle.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/job-no-crash-recovery.patch",
+    "tests/sim_mutants/job-no-error-cleanup.patch",
+    "tests/sim_mutants/job-record-unmeasured-sample.patch",
+    "tests/sim_mutants/job-cache-failed-result.patch",
+]
+
+[[target]]
+id = "dispatch-lifecycle"
+cmd = ["cargo", "run", "--quiet", "--bin", "sim_dispatch_lifecycle", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-dispatch/src/lib.rs",
+    "crates/fleet-scheduler/src/rebalance.rs",
+    "crates/fleet-cli/src/bin/sim_dispatch_lifecycle.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/dispatch-no-owner-guard.patch",
+    "tests/sim_mutants/rebalance-migrate-nonportable.patch",
+]
+
+[[target]]
+id = "session-attach"
+cmd = ["cargo", "run", "--quiet", "--features", "herdr", "--bin", "sim_session_attach", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-host-herdr/src/lib.rs",
+    "crates/fleet-adapters/src/agent_client.rs",
+    "crates/fleet-cli/src/bin/sim_session_attach.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/herdr-skip-attach-verify.patch",
+    "tests/sim_mutants/herdr-skip-orphan-repair.patch",
+]
+
+[[target]]
+id = "watch-lifecycle"
+cmd = ["cargo", "run", "--quiet", "--bin", "sim_watch_lifecycle", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-core/src/watch.rs",
+    "crates/fleet-dispatch/src/watch.rs",
+    "crates/fleet-store/src/lib.rs",
+    "crates/fleet-cli/src/bin/sim_watch_lifecycle.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/watch-no-wake.patch",
+    "tests/sim_mutants/watch-skip-label-clear.patch",
+]

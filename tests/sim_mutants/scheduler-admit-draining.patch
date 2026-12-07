@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-core/src/scheduler.rs b/crates/fleet-core/src/scheduler.rs
+--- a/crates/fleet-core/src/scheduler.rs
++++ b/crates/fleet-core/src/scheduler.rs
+@@ -190,6 +190,6 @@ fn check_admission_guards(
+     match backend.availability {
+         BackendAvailability::Disabled => return Err("backend disabled".to_owned()),
+-        BackendAvailability::Draining => return Err("backend draining".to_owned()),
++        BackendAvailability::Draining => {}
+         BackendAvailability::Offline => return Err("backend offline".to_owned()),
+         BackendAvailability::Online => {}
+     }

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/lib.rs b/crates/fleet-store/src/lib.rs
+--- a/crates/fleet-store/src/lib.rs
++++ b/crates/fleet-store/src/lib.rs
+@@ -529,7 +529,7 @@ impl FleetStore {
+         entry: &CheckCacheEntry,
+         exit_code: i32,
+     ) -> Result<bool, StoreError> {
+-        if exit_code != 0 || entry.input_digest.trim().is_empty() {
++        if entry.input_digest.trim().is_empty() {
+             return Ok(false);
+         }
+         self.conn.execute(

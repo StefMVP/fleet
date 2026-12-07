@@ -1,0 +1,19 @@
+diff --git a/crates/fleet-dispatch/src/watch.rs b/crates/fleet-dispatch/src/watch.rs
+--- a/crates/fleet-dispatch/src/watch.rs
++++ b/crates/fleet-dispatch/src/watch.rs
+@@ -348,14 +348,7 @@ impl<'a> WatchEngine<'a> {
+             if !watch.should_notify() {
+                 continue;
+             }
+-            let wake_res = self
+-                .host
+-                .send_signal(&watch.session_id, &watch.wake_signal());
+-            let (woke, should_stamp) = match wake_res {
+-                Ok(()) => (true, true),
+-                Err(SessionHostError::NotFound(_)) => (false, true),
+-                Err(_) => (false, false),
+-            };
++            let (woke, should_stamp) = (false, true);
+             if should_stamp {
+                 let stamped = store.stamp_watch_notified(&watch.id, now_ms)?;
+                 let label_cleared = sync_session_wait_label(store, self.host, &watch.session_id);

@@ -1,0 +1,742 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GateConfigError {
+    #[error("failed to parse checks.toml: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid checks.toml: {0}")]
+    Validation(String),
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateTier {
+    PreSubmit,
+    #[default]
+    Land,
+    Ci,
+}
+
+impl GateTier {
+    pub fn parse(raw: &str) -> Result<Self, GateConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pre-submit" | "presubmit" => Ok(Self::PreSubmit),
+            "land" => Ok(Self::Land),
+            "ci" => Ok(Self::Ci),
+            other => Err(GateConfigError::Validation(format!(
+                "unknown gate tier '{other}' (expected pre-submit, land, or ci)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreSubmit => "pre-submit",
+            Self::Land => "land",
+            Self::Ci => "ci",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateCacheMode {
+    #[default]
+    None,
+    TreeHash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateDefaults {
+    #[serde(default)]
+    pub quiet_pass: bool,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub workers: Option<usize>,
+}
+
+impl Default for GateDefaults {
+    fn default() -> Self {
+        Self {
+            quiet_pass: true,
+            cache_dir: None,
+            workers: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateCheckOverride {
+    #[serde(default)]
+    pub tier: Option<GateTier>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub inputs: Option<Vec<String>>,
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub cache: Option<GateCacheMode>,
+    #[serde(default)]
+    pub exclusive: Option<bool>,
+    #[serde(default)]
+    pub abort_on_fast_fail: Option<bool>,
+    #[serde(default)]
+    pub cost_hint_s: Option<u32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvAssetSpec {
+    pub path: String,
+    #[serde(default)]
+    pub min_bytes: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub sync_from: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateEnvConfig {
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub assets: Vec<EnvAssetSpec>,
+    #[serde(default)]
+    pub mise_trust: Vec<String>,
+    #[serde(default)]
+    pub worktree_links: Vec<String>,
+    #[serde(default)]
+    pub required_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateConfig {
+    #[serde(default)]
+    pub defaults: GateDefaults,
+    #[serde(default)]
+    pub presets: Vec<String>,
+    #[serde(default)]
+    pub env: GateEnvConfig,
+    #[serde(default)]
+    pub check: BTreeMap<String, GateCheckOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GateCheckSpec {
+    pub name: String,
+    pub tier: GateTier,
+    pub cwd: String,
+    pub inputs: Vec<String>,
+    pub run: String,
+    pub cache: GateCacheMode,
+    pub exclusive: bool,
+    pub abort_on_fast_fail: bool,
+    pub cost_hint_s: u32,
+    pub env: BTreeMap<String, String>,
+}
+
+pub const KNOWN_PRESETS: &[&str] = &[
+    "self-hosted-actions",
+    "testing-playbook",
+    "rust-workspace",
+    "python-ruff",
+    "nextjs-biome",
+    "sim-check",
+    "design-lint",
+];
+
+fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
+    let spec = |name: &str,
+                tier: GateTier,
+                cwd: &str,
+                inputs: &[&str],
+                run: &str,
+                cache: GateCacheMode,
+                exclusive: bool,
+                abort_on_fast_fail: bool,
+                cost_hint_s: u32| GateCheckSpec {
+        name: name.to_owned(),
+        tier,
+        cwd: cwd.to_owned(),
+        inputs: inputs.iter().map(|s| (*s).to_owned()).collect(),
+        run: run.to_owned(),
+        cache,
+        exclusive,
+        abort_on_fast_fail,
+        cost_hint_s,
+        env: BTreeMap::new(),
+    };
+
+    match preset {
+        "self-hosted-actions" => Ok(vec![spec(
+            "actions-policy",
+            GateTier::PreSubmit,
+            ".",
+            &[".github/workflows/**"],
+            "if command -v actions-policy >/dev/null 2>&1; then actions-policy check; fi",
+            GateCacheMode::TreeHash,
+            false,
+            false,
+            1,
+        )]),
+        "testing-playbook" => Ok(vec![spec(
+            "test-guard",
+            GateTier::PreSubmit,
+            ".",
+            &["**"],
+            "if command -v test-guard >/dev/null 2>&1; then test-guard check --base {base}; fi",
+            GateCacheMode::None,
+            false,
+            false,
+            2,
+        )]),
+        "rust-workspace" => Ok(vec![
+            spec(
+                "rust-fmt",
+                GateTier::PreSubmit,
+                ".",
+                &["Cargo.toml", "Cargo.lock", "**/*.rs"],
+                "cargo fmt --all -- --check",
+                GateCacheMode::None,
+                false,
+                false,
+                1,
+            ),
+            spec(
+                "rust-machete",
+                GateTier::PreSubmit,
+                ".",
+                &["Cargo.toml", "**/Cargo.toml"],
+                "if command -v cargo-machete >/dev/null 2>&1; then cargo machete; fi",
+                GateCacheMode::TreeHash,
+                false,
+                false,
+                1,
+            ),
+            spec(
+                "rust-clippy",
+                GateTier::Land,
+                ".",
+                &["Cargo.toml", "Cargo.lock", "**/*.rs"],
+                "cargo clippy --workspace --all-targets -- -D warnings",
+                GateCacheMode::None,
+                false,
+                true,
+                25,
+            ),
+            spec(
+                "rust-test",
+                GateTier::Land,
+                ".",
+                &["Cargo.toml", "Cargo.lock", "**/*.rs"],
+                "if cargo nextest --version >/dev/null 2>&1; then cargo nextest run --workspace; else cargo test --workspace; fi",
+                GateCacheMode::None,
+                false,
+                true,
+                30,
+            ),
+            spec(
+                "rust-deny",
+                GateTier::Land,
+                ".",
+                &["Cargo.toml", "Cargo.lock"],
+                "if [ -f deny.toml ] && command -v cargo-deny >/dev/null 2>&1; then cargo deny check; fi",
+                GateCacheMode::TreeHash,
+                false,
+                false,
+                2,
+            ),
+        ]),
+        "python-ruff" => Ok(vec![
+            spec(
+                "python-ruff",
+                GateTier::PreSubmit,
+                ".",
+                &["**/*.py"],
+                "ruff check . && ruff format --check .",
+                GateCacheMode::TreeHash,
+                false,
+                false,
+                2,
+            ),
+            spec(
+                "python-test",
+                GateTier::Land,
+                ".",
+                &["**/*.py"],
+                "if command -v pytest >/dev/null 2>&1; then pytest -q; else python3 -m unittest discover -s tests -q; fi",
+                GateCacheMode::None,
+                false,
+                true,
+                15,
+            ),
+        ]),
+        "nextjs-biome" => Ok(vec![
+            spec(
+                "ui-biome",
+                GateTier::PreSubmit,
+                "ui",
+                &["ui/**"],
+                "bunx biome check .",
+                GateCacheMode::None,
+                true,
+                false,
+                3,
+            ),
+            spec(
+                "ui-tsc",
+                GateTier::Land,
+                "ui",
+                &["ui/**"],
+                "bunx tsc --noEmit",
+                GateCacheMode::None,
+                false,
+                true,
+                10,
+            ),
+        ]),
+        "sim-check" => Ok(vec![spec(
+            "sim-check",
+            GateTier::Land,
+            ".",
+            &["sim.toml", "**"],
+            "if command -v agent-tool >/dev/null 2>&1; then agent-tool sim-check --changed {base}; fi",
+            GateCacheMode::None,
+            false,
+            true,
+            45,
+        )]),
+        "design-lint" => Ok(vec![spec(
+            "design-lint",
+            GateTier::PreSubmit,
+            ".",
+            &["README.md", "docs/readme/**"],
+            "if command -v design >/dev/null 2>&1; then design lint readme README.md; fi",
+            GateCacheMode::TreeHash,
+            false,
+            false,
+            2,
+        )]),
+        unknown => Err(GateConfigError::Validation(format!(
+            "unknown preset '{unknown}' (known presets: {})",
+            KNOWN_PRESETS.join(", ")
+        ))),
+    }
+}
+
+impl GateConfig {
+    pub fn from_toml(raw: &str) -> Result<Self, GateConfigError> {
+        let parsed: Self = toml::from_str(raw)?;
+        let _ = parsed.resolve_checks()?;
+        Ok(parsed)
+    }
+
+    pub fn resolve_checks(&self) -> Result<Vec<GateCheckSpec>, GateConfigError> {
+        let mut by_name: BTreeMap<String, GateCheckSpec> = BTreeMap::new();
+        for preset in &self.presets {
+            for item in preset_checks(preset)? {
+                by_name.insert(item.name.clone(), item);
+            }
+        }
+
+        for (name, ov) in &self.check {
+            if name.trim().is_empty() {
+                return Err(GateConfigError::Validation(
+                    "check name must not be empty".to_owned(),
+                ));
+            }
+            if ov.enabled == Some(false) {
+                by_name.remove(name);
+                continue;
+            }
+            if let Some(existing) = by_name.get_mut(name) {
+                if let Some(t) = ov.tier {
+                    existing.tier = t;
+                }
+                if let Some(ref c) = ov.cwd {
+                    existing.cwd.clone_from(c);
+                }
+                if let Some(ref ins) = ov.inputs {
+                    existing.inputs.clone_from(ins);
+                }
+                if let Some(ref r) = ov.run {
+                    existing.run.clone_from(r);
+                }
+                if let Some(c) = ov.cache {
+                    existing.cache = c;
+                }
+                if let Some(ex) = ov.exclusive {
+                    existing.exclusive = ex;
+                }
+                if let Some(ab) = ov.abort_on_fast_fail {
+                    existing.abort_on_fast_fail = ab;
+                }
+                if let Some(cost) = ov.cost_hint_s {
+                    existing.cost_hint_s = cost;
+                }
+                for (k, v) in &ov.env {
+                    existing.env.insert(k.clone(), v.clone());
+                }
+            } else {
+                let run = ov
+                    .run
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        GateConfigError::Validation(format!(
+                            "check.{name}.run is required for non-preset check"
+                        ))
+                    })?
+                    .to_owned();
+                by_name.insert(
+                    name.clone(),
+                    GateCheckSpec {
+                        name: name.clone(),
+                        tier: ov.tier.unwrap_or(GateTier::Land),
+                        cwd: ov.cwd.clone().unwrap_or_else(|| ".".to_owned()),
+                        inputs: ov.inputs.clone().unwrap_or_default(),
+                        run,
+                        cache: ov.cache.unwrap_or(GateCacheMode::None),
+                        exclusive: ov.exclusive.unwrap_or(false),
+                        abort_on_fast_fail: ov.abort_on_fast_fail.unwrap_or(false),
+                        cost_hint_s: ov.cost_hint_s.unwrap_or(2),
+                        env: ov.env.clone(),
+                    },
+                );
+            }
+        }
+
+        let mut list: Vec<GateCheckSpec> = by_name.into_values().collect();
+        // Validate every glob compiles cleanly.
+        for item in &list {
+            let _ = build_globset(&item.inputs).map_err(|e| {
+                GateConfigError::Validation(format!("check.{}.inputs invalid glob: {e}", item.name))
+            })?;
+        }
+        list.sort_by(|a, b| {
+            b.cost_hint_s
+                .cmp(&a.cost_hint_s)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(list)
+    }
+}
+
+pub fn build_globset(patterns: &[String]) -> Result<GlobSet, globset::Error> {
+    let mut builder = GlobSetBuilder::new();
+    for raw in patterns {
+        let pat = raw.trim().trim_start_matches("./");
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(dir) = pat.strip_suffix('/') {
+            builder.add(Glob::new(&format!("{dir}/**"))?);
+        } else {
+            builder.add(Glob::new(pat)?);
+            if !pat.contains('*') && !pat.contains('?') && !pat.contains('[') {
+                // Plain directory prefix also matches files beneath it.
+                builder.add(Glob::new(&format!("{pat}/**"))?);
+            }
+        }
+    }
+    builder.build()
+}
+
+/// Selects checks eligible for `tier` whose declared `inputs` intersect `changed_files`
+/// (or all checks in tier when `run_all` is true or `inputs` is empty).
+pub fn select_gate_checks(
+    specs: &[GateCheckSpec],
+    tier: GateTier,
+    changed_files: &[String],
+    run_all: bool,
+) -> Result<Vec<GateCheckSpec>, GateConfigError> {
+    let mut selected = Vec::new();
+    for item in specs {
+        if item.tier > tier {
+            continue;
+        }
+        if run_all || item.inputs.is_empty() {
+            selected.push(item.clone());
+            continue;
+        }
+        let set = build_globset(&item.inputs)
+            .map_err(|e| GateConfigError::Validation(format!("{}: {e}", item.name)))?;
+        if changed_files.iter().any(|f| set.is_match(f)) {
+            selected.push(item.clone());
+        }
+    }
+    selected.sort_by(|a, b| {
+        b.cost_hint_s
+            .cmp(&a.cost_hint_s)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(selected)
+}
+
+/// Validates that every declared input pattern matches at least one tracked file in the repo
+/// so stale paths can never silently disable caching or triggers.
+pub fn validate_gate_inputs(specs: &[GateCheckSpec], tracked_files: &[String]) -> Vec<String> {
+    let tracked_set: BTreeSet<&str> = tracked_files.iter().map(String::as_str).collect();
+    let mut errors = Vec::new();
+    for item in specs {
+        for raw in &item.inputs {
+            let pat = raw.trim().trim_start_matches("./");
+            if pat.is_empty() || pat == "**" {
+                continue;
+            }
+            let Ok(gs) = build_globset(&[pat.to_owned()]) else {
+                errors.push(format!("check.{}: invalid glob '{pat}'", item.name));
+                continue;
+            };
+            let matched = tracked_set.contains(pat) || tracked_files.iter().any(|f| gs.is_match(f));
+            if !matched {
+                errors.push(format!(
+                    "check.{}: input '{pat}' matches 0 tracked files in HEAD (stale path breaks cache/triggers)",
+                    item.name
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// Generate starter `checks.toml` and `.test-guard.toml` contents for a detected repo stack.
+///
+/// Supported stack tokens: `"rust"`, `"python"`, `"nextjs"`, `"docker"`.
+pub fn scaffold_gate_files(
+    stacks: &[&str],
+    has_workflows: bool,
+    has_sim_toml: bool,
+) -> (String, String) {
+    let stack_set: BTreeSet<&str> = stacks.iter().copied().collect();
+    let mut presets: Vec<&str> = Vec::new();
+    if has_workflows {
+        presets.push("self-hosted-actions");
+    }
+    presets.push("testing-playbook");
+    if stack_set.contains("rust") {
+        presets.push("rust-workspace");
+    }
+    if stack_set.contains("python") {
+        presets.push("python-ruff");
+    }
+    if stack_set.contains("nextjs") {
+        presets.push("nextjs-biome");
+    }
+    if has_sim_toml {
+        presets.push("sim-check");
+    }
+    let presets_list = presets
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let checks_toml = format!(
+        "# Declarative check graph (`fleet gate validate`, `fleet gate run --tier pre-submit|land|ci`).\npresets = [{presets_list}]\n\n[defaults]\nquiet_pass = true\n"
+    );
+
+    let mut packs: Vec<&str> = Vec::new();
+    if stack_set.contains("python") {
+        packs.push("python-backend");
+    }
+    if stack_set.contains("nextjs") {
+        packs.push("nextjs-ui");
+    }
+    if stack_set.contains("docker") || stack_set.contains("rust") {
+        packs.push("ops-docker");
+    }
+    let packs_list = packs
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let test_guard_toml = format!(
+        "# .test-guard.toml — multi-language testing & runtime hygiene packs\n[test-guard]\npacks = [{packs_list}]\nmin_bool_fields = 3\ncheck_stringly_status = true\nstrict_unit_dir = true\n"
+    );
+    (checks_toml, test_guard_toml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_expansion_and_override_disable_work_cleanly() -> Result<(), GateConfigError> {
+        let raw = r#"
+presets = ["self-hosted-actions", "rust-workspace"]
+
+[check.rust-test]
+enabled = false
+
+[check.rust-clippy]
+cost_hint_s = 40
+
+[check.custom-lint]
+tier = "pre-submit"
+inputs = ["scripts/lint.py", "be/app/**"]
+run = "python3 -B scripts/lint.py"
+cache = "tree-hash"
+"#;
+        let cfg = GateConfig::from_toml(raw)?;
+        let specs = cfg.resolve_checks()?;
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"actions-policy"));
+        assert!(names.contains(&"rust-fmt"));
+        assert!(names.contains(&"rust-clippy"));
+        assert!(names.contains(&"custom-lint"));
+        assert!(!names.contains(&"rust-test"));
+
+        let pre = select_gate_checks(
+            &specs,
+            GateTier::PreSubmit,
+            &["be/app/main.py".to_owned()],
+            false,
+        )?;
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0].name, "custom-lint");
+
+        let land = select_gate_checks(
+            &specs,
+            GateTier::Land,
+            &["crates/core/src/lib.rs".to_owned()],
+            false,
+        )?;
+        assert_eq!(land[0].name, "rust-clippy");
+        assert_eq!(land[1].name, "rust-fmt");
+        Ok(())
+    }
+
+    #[test]
+    fn validate_gate_inputs_catches_stale_paths() -> Result<(), GateConfigError> {
+        let cfg = GateConfig::from_toml(
+            r#"
+[check.api]
+tier = "land"
+inputs = ["be/app/**", "openapi.json"]
+run = "true"
+cache = "tree-hash"
+"#,
+        )?;
+        let specs = cfg.resolve_checks()?;
+        let tracked = vec!["be/app/main.py".to_owned(), "scripts/check.py".to_owned()];
+        let errs = validate_gate_inputs(&specs, &tracked);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("openapi.json"));
+        Ok(())
+    }
+
+    #[test]
+    fn scaffold_gate_files_emits_valid_toml_for_multi_stack() -> Result<(), GateConfigError> {
+        let (checks_toml, tg_toml) =
+            scaffold_gate_files(&["rust", "python", "nextjs", "docker"], true, true);
+        let parsed = GateConfig::from_toml(&checks_toml)?;
+        let specs = parsed.resolve_checks()?;
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"actions-policy"));
+        assert!(names.contains(&"test-guard"));
+        assert!(names.contains(&"rust-machete"));
+        assert!(names.contains(&"rust-deny"));
+        assert!(names.contains(&"python-ruff"));
+        assert!(names.contains(&"ui-biome"));
+        assert!(names.contains(&"sim-check"));
+        assert!(tg_toml.contains("python-backend"));
+        assert!(tg_toml.contains("nextjs-ui"));
+        assert!(tg_toml.contains("ops-docker"));
+        Ok(())
+    }
+
+    #[test]
+    fn env_section_is_optional_and_parses_full_schema() -> Result<(), GateConfigError> {
+        let minimal = GateConfig::from_toml(
+            r#"
+presets = ["rust-workspace"]
+"#,
+        )?;
+        assert_eq!(minimal.env.tools.len(), 0);
+        assert_eq!(minimal.env.assets.len(), 0);
+        assert_eq!(minimal.env.worktree_links.len(), 0);
+
+        let full = GateConfig::from_toml(
+            r#"
+presets = ["rust-workspace"]
+
+[env]
+tools = ["bun", "uv"]
+mise_trust = ["mise.toml"]
+worktree_links = ["be/.venv", "ui/node_modules"]
+required_env = ["CARGO_TARGET_DIR"]
+
+[[env.assets]]
+path = "models/weights.bin"
+min_bytes = 1024
+sha256 = "abcd1234"
+sync_from = "lab"
+"#,
+        )?;
+        assert_eq!(full.env.tools, vec!["bun", "uv"]);
+        assert_eq!(full.env.mise_trust, vec!["mise.toml"]);
+        assert_eq!(full.env.worktree_links, vec!["be/.venv", "ui/node_modules"]);
+        assert_eq!(full.env.required_env, vec!["CARGO_TARGET_DIR"]);
+        assert_eq!(full.env.assets.len(), 1);
+        assert_eq!(full.env.assets[0].path, "models/weights.bin");
+        assert_eq!(full.env.assets[0].min_bytes, Some(1024));
+        assert_eq!(full.env.assets[0].sha256.as_deref(), Some("abcd1234"));
+        assert_eq!(full.env.assets[0].sync_from.as_deref(), Some("lab"));
+        Ok(())
+    }
+
+    #[test]
+    fn design_lint_preset_resolves_and_matches_readme_inputs() -> Result<(), GateConfigError> {
+        let cfg = GateConfig::from_toml(
+            r#"
+presets = ["design-lint"]
+"#,
+        )?;
+        let specs = cfg.resolve_checks()?;
+        assert_eq!(specs.len(), 1);
+        let check = &specs[0];
+        assert_eq!(check.name, "design-lint");
+        assert_eq!(check.tier, GateTier::PreSubmit);
+        assert_eq!(check.cache, GateCacheMode::TreeHash);
+        assert_eq!(check.cost_hint_s, 2);
+        assert_eq!(check.inputs, vec!["README.md", "docs/readme/**"]);
+        assert!(check.run.contains("design lint readme README.md"));
+
+        let matched = select_gate_checks(
+            &specs,
+            GateTier::PreSubmit,
+            &["docs/readme/hero.png".to_owned()],
+            false,
+        )?;
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].name, "design-lint");
+
+        let unmatched = select_gate_checks(
+            &specs,
+            GateTier::PreSubmit,
+            &["crates/fleet-core/src/lib.rs".to_owned()],
+            false,
+        )?;
+        assert_eq!(unmatched.len(), 0);
+        Ok(())
+    }
+}

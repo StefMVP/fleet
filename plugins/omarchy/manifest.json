@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "fleet",
+  "name": "Fleet status",
+  "version": "0.2.0",
+  "author": "Fleet Contributors",
+  "description": "Live CPU, memory, storage, temperature, sandbox headroom, and Fleet Flow Score powered by the Rust fleet CLI.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Fleet status",
+    "description": "Show live Fleet backend health and Flow Score in the Omarchy top bar.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}

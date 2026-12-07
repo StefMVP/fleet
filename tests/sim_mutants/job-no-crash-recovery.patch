@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-job/src/lib.rs b/crates/fleet-job/src/lib.rs
+--- a/crates/fleet-job/src/lib.rs
++++ b/crates/fleet-job/src/lib.rs
+@@ -80,9 +80,6 @@ impl<'a> JobEngine<'a> {
+                 if sbx_state == SandboxState::Running {
+                     self.provider.stop(sbx)?;
+                 }
+-                if sbx_state != SandboxState::Missing {
+-                    self.provider.remove(sbx)?;
+-                }
+             }
+             // Requeue interrupted pre-completion attempts cleanly; Stopping completes teardown.
+             task.state = if task.state == SandboxTaskState::Stopping {

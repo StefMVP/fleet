@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-job/src/lib.rs b/crates/fleet-job/src/lib.rs
+--- a/crates/fleet-job/src/lib.rs
++++ b/crates/fleet-job/src/lib.rs
+@@ -265,10 +265,7 @@ impl<'a> JobEngine<'a> {
+ 
+         // Only record a resource sample when peak memory was actually measured (or OOM occurred),
+         // so unmeasured setup failures never poison right-sizing with fake 100%-RAM samples.
+-        if let Some(measured_mem) = output
+-            .peak_memory_mb
+-            .or_else(|| oom_killed.then_some(task.memory_mb))
+-        {
++        if let Some(measured_mem) = Some(output.peak_memory_mb.unwrap_or(task.memory_mb)) {
+             let measured_cpus = output.peak_cpus.unwrap_or_else(|| f64::from(task.cpus));
+             let _ = store.record_resource_sample(
+                 &task.repo,

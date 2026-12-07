@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-dispatch/src/lib.rs b/crates/fleet-dispatch/src/lib.rs
+--- a/crates/fleet-dispatch/src/lib.rs
++++ b/crates/fleet-dispatch/src/lib.rs
+@@ -71,12 +71,6 @@ impl<'a> Dispatcher<'a> {
+             cwd: Some(canon.as_path()),
+             foreground_cwd: Some(canon.as_path()),
+         };
+-        if self
+-            .owner_policy
+-            .is_owner_pane(&pane, is_registered_worktree)
+-        {
+-            return Err(DispatchError::OwnerProtected);
+-        }
+ 
+         let session = self.host.create_session(&CreateSessionRequest {
+             label: req.id.clone(),

@@ -1,0 +1,56 @@
+[package]
+name = "fleet-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified `fleet` CLI binary (with `job` multicall alias)."
+
+[[bin]]
+name = "fleet"
+path = "src/main.rs"
+
+[[bin]]
+name = "sim_scheduler"
+path = "src/bin/sim_scheduler.rs"
+
+[[bin]]
+name = "sim_job_lifecycle"
+path = "src/bin/sim_job_lifecycle.rs"
+
+[[bin]]
+name = "sim_dispatch_lifecycle"
+path = "src/bin/sim_dispatch_lifecycle.rs"
+
+[[bin]]
+name = "sim_session_attach"
+path = "src/bin/sim_session_attach.rs"
+required-features = ["herdr"]
+
+[[bin]]
+name = "sim_watch_lifecycle"
+path = "src/bin/sim_watch_lifecycle.rs"
+
+[features]
+default = []
+herdr = ["dep:fleet-host-herdr"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+fleet-adapters.workspace = true
+fleet-core.workspace = true
+fleet-dispatch.workspace = true
+fleet-host-herdr = { workspace = true, optional = true }
+fleet-job.workspace = true
+fleet-scheduler.workspace = true
+fleet-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "fleet-ephyra-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "e80b0cafb23432b3f4952424c3627fe2b4538436", features = ["coverage"] }
+fleet-adapters = { path = "../crates/fleet-adapters" }
+fleet-core = { path = "../crates/fleet-core" }
+fleet-host-herdr = { path = "../crates/fleet-host-herdr" }
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true

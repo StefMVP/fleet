@@ -1,0 +1,62 @@
+# Fleet site settings. Copy to ~/.config/fleet/fleet.toml (or set FLEET_CONFIG) and edit.
+# Validate with `fleet doctor` or generate a starter file with `fleet init`.
+
+[owner]
+name = "owner"
+workspaces = ["owner-ws"]
+paths = ["~/src/app-*"]
+
+[orchestrator]
+name = "orchestrator"
+
+[session_host]
+# Built-in adapters: "tmux" (default), "headless", "herdr", or "json" (external plugin).
+adapter = "tmux"
+command = ""
+pane_env = ""
+socket_env = ""
+worktrees = ""
+extra_path = []
+# bot_state_path = "~/.local/share/herdr-bots/state.json"
+
+[github]
+repo = "example-org/app"
+checkout = "~/src/app"
+
+[repos."example-org/app"]
+ci_workflow = "Checks"
+
+[workers.accounts.primary]
+client = "codex"
+home = "~/.codex"
+enabled = true
+dispatch = true
+
+[backends.local]
+provider = "local"
+cpus = 8
+memory_mb = 16384
+max_jobs = 4
+host_reserve_mb = 2048
+capabilities = ["docker"]
+enabled = true
+
+[backends.worker-1]
+provider = "microsandbox"
+cpus = 16
+memory_mb = 32768
+max_jobs = 6
+host_reserve_mb = 4096
+ssh = "worker-1"
+capabilities = ["docker", "kvm"]
+enabled = true
+
+[throughput]
+cpu_pressure_limit = 25.0
+memory_pressure_limit = 5.0
+disk_reserve_mb = 10240
+stall_timeout_secs = 900
+loop_repeat_threshold = 3
+timebox_warn_pct = 75
+local_only_paths = []
+remote_repo_roots = []

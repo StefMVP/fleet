@@ -1,0 +1,1008 @@
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use fleet_adapters::agent_client::{
+    ClientProfile, ClientRegistry, ProfileLaunchRequest, build_profile_launch_argv,
+};
+use fleet_adapters::clock::{Clock, SystemClock};
+use fleet_adapters::session_host::{AgentStatus, CreateSessionRequest, SessionHost, SessionInfo};
+use fleet_core::config::FleetConfig;
+use fleet_core::owner::{OwnerPolicy, PaneContext};
+use fleet_core::paths::expand_tilde;
+use fleet_core::state::JobRecord;
+use fleet_dispatch::worktree;
+use fleet_store::FleetStore;
+
+use crate::commands;
+
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct SpawnOpts {
+    pub(crate) name: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) space: Option<String>,
+    pub(crate) client: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) fast: bool,
+    pub(crate) reason: String,
+    pub(crate) job_class: Option<String>,
+    pub(crate) task: Option<String>,
+    pub(crate) task_file: Option<String>,
+    pub(crate) repo: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) no_parent: bool,
+    pub(crate) allow_owner: bool,
+    pub(crate) hidden: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) json: bool,
+    pub(crate) extra_args: Vec<String>,
+}
+
+pub(crate) struct AttachOpts {
+    pub(crate) terminals: Vec<String>,
+    pub(crate) space: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) orphans: bool,
+    pub(crate) json: bool,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct CloseOpts {
+    pub(crate) terminals: Vec<String>,
+    pub(crate) done: bool,
+    pub(crate) space: Option<String>,
+    pub(crate) force: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) json: bool,
+}
+
+const fn status_str(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Working => "working",
+        AgentStatus::Blocked => "blocked",
+        AgentStatus::Idle => "idle",
+        AgentStatus::Done => "done",
+        AgentStatus::Unknown => "unknown",
+    }
+}
+
+fn display_name(session: &SessionInfo) -> &str {
+    if session.label.is_empty() {
+        "-"
+    } else {
+        &session.label
+    }
+}
+
+fn open_done_children(
+    sessions: &[SessionInfo],
+    caller: &str,
+    exclude_id: &str,
+) -> Vec<SessionInfo> {
+    sessions
+        .iter()
+        .filter(|s| {
+            s.id != exclude_id
+                && s.parent_id.as_deref() == Some(caller)
+                && s.status == AgentStatus::Done
+        })
+        .cloned()
+        .collect()
+}
+
+fn find_open_done_children(
+    host: &dyn SessionHost,
+    caller: &str,
+    exclude_id: &str,
+) -> Vec<SessionInfo> {
+    let Ok(sessions) = host.list_sessions() else {
+        return Vec::new();
+    };
+    open_done_children(&sessions, caller, exclude_id)
+}
+
+fn format_done_children_reminder(done: &[SessionInfo]) -> Option<String> {
+    if done.is_empty() {
+        return None;
+    }
+    let ids: Vec<&str> = done.iter().map(|s| s.id.as_str()).collect();
+    let noun = if done.len() == 1 { "tab" } else { "tabs" };
+    Some(format!(
+        "Note: {} done child {} still open ({}); close accepted ones with `fleet close <id>...` or `fleet close --done`.",
+        done.len(),
+        noun,
+        ids.join(", "),
+    ))
+}
+
+fn load_child_default(
+    client_id: &str,
+    configured_path: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut candidates = Vec::new();
+    if let Some(custom) = configured_path.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(expand_tilde(custom));
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    candidates.push(PathBuf::from(&home).join(".config/fleet/child-defaults.json"));
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(entry) = val.get(client_id).and_then(|v| v.as_object()) {
+            let model = entry
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let effort = entry
+                .get("effort")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            return (model, effort);
+        }
+    }
+    (None, None)
+}
+
+fn resolve_job_class_pick(
+    cfg: &FleetConfig,
+    explicit_class: Option<&str>,
+    name: &str,
+    client_id: &str,
+) -> (Option<String>, Option<String>) {
+    let class_name = explicit_class.map(str::to_owned).or_else(|| {
+        let lower = name.to_ascii_lowercase();
+        cfg.workers.classes.iter().find_map(|(cname, rule)| {
+            rule.match_words
+                .iter()
+                .any(|w| lower.contains(&w.to_ascii_lowercase()))
+                .then(|| cname.clone())
+        })
+    });
+    let Some(cname) = class_name else {
+        return (None, None);
+    };
+    let Some(rule) = cfg.workers.classes.get(&cname) else {
+        return (None, None);
+    };
+    let Some(pin) = rule.picks.get(client_id) else {
+        return (None, None);
+    };
+    let model = (!pin.model.trim().is_empty()).then(|| pin.model.clone());
+    let effort = (!pin.effort.trim().is_empty()).then(|| pin.effort.clone());
+    (model, effort)
+}
+
+fn pick_client_profile(
+    registry: &ClientRegistry,
+    explicit: Option<&str>,
+    host: &dyn SessionHost,
+    caller_session: Option<&str>,
+) -> Result<ClientProfile> {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(registry.resolve(name)?);
+    }
+    if let Some(caller) = caller_session
+        && let Some(detected) = host.current_client(caller)
+        && let Some(profile) = registry.lookup(&detected)
+    {
+        return Ok(profile);
+    }
+    for profile in registry.list() {
+        if commands::probe_tool(&profile.executable) {
+            return Ok(profile.clone());
+        }
+    }
+    bail!("no coding agent CLI detected on PATH; pass --client <name>")
+}
+
+fn is_registered_git_worktree(repo_root: &Path, candidate: &Path) -> bool {
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "worktree",
+            "list",
+            "--porcelain",
+        ])
+        .output();
+    let Ok(out) = out else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let cand_canon = worktree::canonical_path_for_policy(candidate);
+    let repo_canon = worktree::canonical_path_for_policy(repo_root);
+    if cand_canon == repo_canon {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(wt_path) = line.strip_prefix("worktree ")
+            && worktree::canonical_path_for_policy(Path::new(wt_path.trim())) == cand_canon
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let host = commands::build_session_host(&cfg);
+    let registry = ClientRegistry::with_overrides(&cfg.clients);
+
+    let name = opts.name.trim().to_owned();
+    if name.is_empty() {
+        bail!("--name must not be empty");
+    }
+
+    let cwd = match opts.cwd.as_deref() {
+        Some(raw) => expand_tilde(raw),
+        None => std::env::current_dir().context("resolve current directory")?,
+    };
+    if !cwd.is_dir() {
+        bail!("working directory does not exist: {}", cwd.display());
+    }
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+    let caller_session = if opts.no_parent {
+        None
+    } else {
+        std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    };
+    let space_hint = opts
+        .space
+        .clone()
+        .or_else(|| {
+            std::env::var("HERDR_SPACE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("HERDR_SPACE_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+
+    let resolved_space = host
+        .resolve_workspace(space_hint.as_deref(), &cwd, caller_session.as_deref())
+        .context("resolve target workspace")?;
+
+    if !opts.allow_owner {
+        let owner_paths: Vec<String> = cfg
+            .owner
+            .paths
+            .iter()
+            .map(|p| expand_tilde(p).to_string_lossy().into_owned())
+            .collect();
+        let policy = OwnerPolicy::new(cfg.owner.workspaces.clone(), owner_paths)
+            .context("compile owner policy")?;
+        let pane = PaneContext {
+            workspace_id: resolved_space.as_deref(),
+            cwd: Some(cwd.as_path()),
+            foreground_cwd: Some(cwd.as_path()),
+        };
+        if policy.is_owner_pane(&pane, is_registered_git_worktree) {
+            bail!(
+                "refused: {} belongs to an owner checkout; spawn in a linked worktree or pass --allow-owner",
+                cwd.display()
+            );
+        }
+    }
+
+    let profile = pick_client_profile(
+        &registry,
+        opts.client.as_deref(),
+        host.as_ref(),
+        caller_session.as_deref(),
+    )?;
+
+    let prompt = if let Some(ref tf) = opts.task_file {
+        Some(std::fs::read_to_string(expand_tilde(tf)).with_context(|| format!("read {tf}"))?)
+    } else {
+        opts.task.clone()
+    };
+
+    let (class_model, class_effort) =
+        resolve_job_class_pick(&cfg, opts.job_class.as_deref(), &name, &profile.id);
+    let (default_model, default_effort) =
+        load_child_default(&profile.id, cfg.workers.child_defaults_path.as_deref());
+
+    let model = opts
+        .model
+        .clone()
+        .or(class_model)
+        .or_else(|| profile.default_model.clone())
+        .or(default_model);
+    let effort = opts
+        .effort
+        .clone()
+        .or(class_effort)
+        .or_else(|| profile.default_effort.clone())
+        .or_else(|| {
+            profile
+                .supports_effort()
+                .then_some(default_effort)
+                .flatten()
+        });
+
+    let mut argv = build_profile_launch_argv(
+        &profile,
+        &ProfileLaunchRequest {
+            model: model.clone(),
+            effort: effort.clone(),
+            fast: opts.fast,
+            reason: opts.reason.clone(),
+            prompt,
+            cwd: Some(cwd.clone()),
+        },
+    )?;
+    if !opts.extra_args.is_empty() {
+        argv.extend(opts.extra_args.iter().cloned());
+    }
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("fleet.client".to_owned(), profile.id.clone());
+    if opts.hidden {
+        metadata.insert("fleet.hidden".to_owned(), "1".to_owned());
+    }
+
+    if opts.dry_run {
+        #[cfg(feature = "herdr")]
+        let spawn_path: Option<String> = if host.name() == "herdr" {
+            Some(fleet_host_herdr::current_canonical_path(
+                &cfg.session_host.extra_path,
+            ))
+        } else {
+            std::env::var("PATH").ok()
+        };
+        #[cfg(not(feature = "herdr"))]
+        let spawn_path: Option<String> = std::env::var("PATH").ok();
+
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": true,
+                "host": host.name(),
+                "name": name,
+                "client": profile.id,
+                "workspace": resolved_space,
+                "parent": caller_session,
+                "cwd": cwd,
+                "argv": argv,
+                "path": spawn_path,
+                "hidden": opts.hidden,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let created = host.create_session(&CreateSessionRequest {
+        label: name.clone(),
+        cwd: cwd.clone(),
+        workspace_hint: resolved_space.clone(),
+        parent_session: caller_session.clone(),
+        command: argv.clone(),
+        metadata,
+    })?;
+
+    if !opts.hidden && !created.is_attached() {
+        bail!(
+            "session {} was created but is NOT attached to any visible workspace/tab",
+            created.id
+        );
+    }
+
+    if let Some(repo) = opts.repo {
+        let mut store = FleetStore::open(&commands::default_db_path())?;
+        let now_ms = SystemClock.now_ms();
+        let branch = opts.branch.unwrap_or_else(|| name.clone());
+        let mut rec = JobRecord::new(&name, &name, &repo, &branch, now_ms);
+        rec.session_id = Some(created.id.clone());
+        let _ = store.insert_job(&rec);
+    }
+
+    let open_done = caller_session
+        .as_deref()
+        .map(|caller| find_open_done_children(host.as_ref(), caller, &created.id))
+        .unwrap_or_default();
+
+    if opts.json {
+        let open_done_ids: Vec<&str> = open_done.iter().map(|s| s.id.as_str()).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session": created,
+                "client": profile.id,
+                "argv": argv,
+                "open_done_children": open_done_ids,
+            }))?
+        );
+    } else {
+        println!(
+            "Spawned {} ({}) -> terminal={} space={} tab={} attached={}",
+            name,
+            profile.id,
+            created.id,
+            created.workspace_id().unwrap_or("-"),
+            created.tab_id().unwrap_or("-"),
+            created.is_attached(),
+        );
+        if let Some(note) = format_done_children_reminder(&open_done) {
+            eprintln!("{note}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_attach(opts: &AttachOpts) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let attached: Vec<SessionInfo>;
+
+    if opts.orphans || opts.terminals.is_empty() {
+        #[cfg(feature = "herdr")]
+        {
+            if matches!(
+                cfg.session_host.adapter,
+                fleet_core::config::SessionHostAdapter::Herdr
+            ) {
+                let herdr = fleet_host_herdr::HerdrSessionHost::from_config(
+                    cfg.session_host.extra_path.clone(),
+                    cfg.session_host.bot_state_path.as_deref(),
+                );
+                attached = herdr.attach_orphans(opts.space.as_deref())?;
+            } else {
+                attached = Vec::new();
+            }
+        }
+        #[cfg(not(feature = "herdr"))]
+        {
+            let _ = &cfg;
+            attached = Vec::new();
+        }
+    } else {
+        let host = commands::build_session_host(&cfg);
+        let caller = std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let space_hint = opts.space.clone().or_else(|| {
+            std::env::var("HERDR_SPACE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+        let target_space = host
+            .resolve_workspace(space_hint.as_deref(), &cwd, caller.as_deref())?
+            .ok_or_else(|| {
+                anyhow::anyhow!("cannot determine target workspace; pass --space <name|id>")
+            })?;
+        let mut results = Vec::new();
+        for tid in &opts.terminals {
+            let info = host.attach_session(tid, &target_space, opts.name.as_deref())?;
+            results.push(info);
+        }
+        attached = results;
+    }
+
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&attached)?);
+    } else if attached.is_empty() {
+        println!("No unattached sessions found.");
+    } else {
+        for s in &attached {
+            println!(
+                "Attached {} -> space={} tab={} name={}",
+                s.id,
+                s.workspace_id().unwrap_or("-"),
+                s.tab_id().unwrap_or("-"),
+                if s.label.is_empty() { "-" } else { &s.label },
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_sessions(
+    space_filter: Option<&str>,
+    unattached_only: bool,
+    json: bool,
+) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let host = commands::build_session_host(&cfg);
+    let resolved_filter = match space_filter {
+        Some(raw) => host.resolve_workspace(Some(raw), Path::new("."), None)?,
+        None => None,
+    };
+    let mut sessions = host.list_sessions()?;
+    if let Some(ref want) = resolved_filter {
+        sessions.retain(|s| s.workspace_id() == Some(want.as_str()));
+    }
+    if unattached_only {
+        sessions.retain(|s| !s.is_attached());
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
+    } else if sessions.is_empty() {
+        println!("No matching live sessions.");
+    } else {
+        for s in &sessions {
+            println!(
+                "{:<8} status={:<7} attached={:<5} space={:<34} parent={:<6} agent={:<14} name={}",
+                s.id,
+                status_str(s.status),
+                s.is_attached(),
+                s.workspace_id().unwrap_or("-"),
+                s.parent_id.as_deref().unwrap_or("-"),
+                s.agent.as_deref().unwrap_or("-"),
+                display_name(s),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_session_ref<'a>(
+    sessions: &'a [SessionInfo],
+    raw: &str,
+    caller_session: Option<&str>,
+) -> Result<&'a SessionInfo> {
+    let needle = raw.trim();
+    if let Some(exact) = sessions.iter().find(|s| s.id == needle) {
+        return Ok(exact);
+    }
+    let named: Vec<&SessionInfo> = sessions.iter().filter(|s| s.label == needle).collect();
+    if named.len() == 1 {
+        return Ok(named[0]);
+    }
+    if named.len() > 1 {
+        if let Some(caller) = caller_session {
+            let own: Vec<&SessionInfo> = named
+                .iter()
+                .copied()
+                .filter(|s| s.parent_id.as_deref() == Some(caller))
+                .collect();
+            if own.len() == 1 {
+                return Ok(own[0]);
+            }
+        }
+        let ids: Vec<&str> = named.iter().map(|s| s.id.as_str()).collect();
+        bail!(
+            "ambiguous session name '{needle}' matches multiple live terminals ({}); pass a terminal ID",
+            ids.join(", ")
+        );
+    }
+    bail!("live session not found: {needle}")
+}
+
+fn select_close_targets(
+    sessions: &[SessionInfo],
+    opts: &CloseOpts,
+    caller_session: Option<&str>,
+    resolved_space: Option<&str>,
+) -> Result<Vec<SessionInfo>> {
+    if opts.terminals.is_empty() && !opts.done {
+        bail!("specify terminal ID(s)/name(s) or pass --done");
+    }
+
+    let mut selected = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    if opts.done {
+        if let Some(space_id) = resolved_space {
+            for s in sessions {
+                if s.workspace_id() == Some(space_id)
+                    && s.parent_id.is_some()
+                    && s.status == AgentStatus::Done
+                    && caller_session.is_none_or(|c| s.id != c)
+                    && seen.insert(s.id.clone())
+                {
+                    selected.push(s.clone());
+                }
+            }
+        } else if let Some(caller) = caller_session {
+            for s in sessions {
+                if s.parent_id.as_deref() == Some(caller)
+                    && s.status == AgentStatus::Done
+                    && s.id != caller
+                    && seen.insert(s.id.clone())
+                {
+                    selected.push(s.clone());
+                }
+            }
+        } else {
+            bail!(
+                "cannot determine caller session; run inside a lead terminal or pass --space <name|id>"
+            );
+        }
+    }
+
+    for raw in &opts.terminals {
+        let target = resolve_session_ref(sessions, raw, caller_session)?;
+        if caller_session.is_some_and(|c| target.id == c) {
+            bail!("refused: cannot close caller session {}", target.id);
+        }
+        if !opts.force {
+            if let Some(caller) = caller_session {
+                if target.parent_id.as_deref() != Some(caller) {
+                    bail!(
+                        "refused: {} ({}) is not a child of caller {} (parent={}); pass --force to override",
+                        target.id,
+                        display_name(target),
+                        caller,
+                        target.parent_id.as_deref().unwrap_or("-"),
+                    );
+                }
+            } else if target.parent_id.is_none() {
+                bail!(
+                    "refused: {} ({}) is a top-level session with no parent; pass --force to override",
+                    target.id,
+                    display_name(target),
+                );
+            }
+            if matches!(target.status, AgentStatus::Working | AgentStatus::Blocked) {
+                bail!(
+                    "refused: {} ({}) is {}; pass --force to override",
+                    target.id,
+                    display_name(target),
+                    status_str(target.status),
+                );
+            }
+        }
+        if seen.insert(target.id.clone()) {
+            selected.push(target.clone());
+        }
+    }
+
+    Ok(selected)
+}
+
+fn run_close_with_host(
+    host: &dyn SessionHost,
+    opts: &CloseOpts,
+    caller_session: Option<&str>,
+) -> Result<Vec<SessionInfo>> {
+    let resolved_space = match opts.space.as_deref() {
+        Some(raw) => {
+            let sp = host.resolve_workspace(Some(raw), Path::new("."), caller_session)?;
+            if sp.is_none() {
+                bail!("unknown workspace '{raw}'");
+            }
+            sp
+        }
+        None => None,
+    };
+    let sessions = host.list_sessions()?;
+    let targets = select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
+    if !opts.dry_run {
+        for target in &targets {
+            host.close_session(&target.id)
+                .with_context(|| format!("close session {}", target.id))?;
+        }
+    }
+    Ok(targets)
+}
+
+pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let host = commands::build_session_host(&cfg);
+    let caller = std::env::var("HC_TERMINAL_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    let targets = run_close_with_host(host.as_ref(), opts, caller.as_deref())?;
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": opts.dry_run,
+                "closed": targets,
+            }))?
+        );
+    } else if targets.is_empty() {
+        println!("No done child sessions to close.");
+    } else {
+        let verb = if opts.dry_run {
+            "Would close"
+        } else {
+            "Closed"
+        };
+        for s in &targets {
+            println!(
+                "{verb} {} (status={} parent={} name={})",
+                s.id,
+                status_str(s.status),
+                s.parent_id.as_deref().unwrap_or("-"),
+                display_name(s),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_clients(json: bool) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let registry = ClientRegistry::with_overrides(&cfg.clients);
+    let rows: Vec<serde_json::Value> = registry
+        .list()
+        .into_iter()
+        .map(|p| {
+            let installed = commands::probe_tool(&p.executable);
+            let (def_model, def_effort) =
+                load_child_default(&p.id, cfg.workers.child_defaults_path.as_deref());
+            serde_json::json!({
+                "id": p.id,
+                "executable": p.executable,
+                "installed": installed,
+                "aliases": p.aliases,
+                "prompt_flag": p.prompt_flag,
+                "supports_effort": p.supports_effort(),
+                "default_model": p.default_model.clone().or(def_model),
+                "default_effort": p.default_effort.clone().or(def_effort),
+            })
+        })
+        .collect();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        for row in &rows {
+            let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            let exe = row
+                .get("executable")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let installed = row
+                .get("installed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let model = row
+                .get("default_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            println!("{id:<12} installed={installed:<5} bin={exe:<14} default_model={model}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet_adapters::session_host::{SessionAttachment, SimSessionHost};
+
+    use super::*;
+
+    fn mk_session(
+        id: &str,
+        space: &str,
+        parent: Option<&str>,
+        status: AgentStatus,
+        label: &str,
+    ) -> SessionInfo {
+        SessionInfo {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            cwd: PathBuf::from("/work"),
+            foreground_cwd: None,
+            agent: Some("antigravity".to_owned()),
+            status,
+            attachment: SessionAttachment::from_parts(space, Some(format!("tb-{id}"))),
+            parent_id: parent.map(str::to_owned),
+        }
+    }
+
+    fn base_opts() -> CloseOpts {
+        CloseOpts {
+            terminals: Vec::new(),
+            done: false,
+            space: None,
+            force: false,
+            dry_run: false,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn select_close_targets_enforces_ownership_and_status_guards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sessions = vec![
+            mk_session("t1", "sp-taste", None, AgentStatus::Done, ""),
+            mk_session("t2", "sp-taste", Some("t1"), AgentStatus::Done, "w1-done"),
+            mk_session("t3", "sp-taste", Some("t1"), AgentStatus::Idle, "w2-idle"),
+            mk_session(
+                "t4",
+                "sp-taste",
+                Some("t1"),
+                AgentStatus::Working,
+                "w3-work",
+            ),
+            mk_session(
+                "t5",
+                "sp-taste",
+                Some("t1"),
+                AgentStatus::Blocked,
+                "w4-block",
+            ),
+            mk_session("t9", "sp-poe", Some("t8"), AgentStatus::Done, "other-done"),
+        ];
+
+        // Lead closes own done and idle children by ID and name.
+        let mut opts = base_opts();
+        opts.terminals = vec!["t2".to_owned(), "w2-idle".to_owned()];
+        let picked = select_close_targets(&sessions, &opts, Some("t1"), None)?;
+        let ids: Vec<&str> = picked.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["t2", "t3"]);
+
+        // Lead closes all own done children with --done (skips idle/working/blocked/other/self).
+        let mut done_opts = base_opts();
+        done_opts.done = true;
+        let done_picked = select_close_targets(&sessions, &done_opts, Some("t1"), None)?;
+        let done_ids: Vec<&str> = done_picked.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(done_ids, vec!["t2"]);
+
+        // Refuses self even with --force.
+        let mut self_opts = base_opts();
+        self_opts.terminals = vec!["t1".to_owned()];
+        self_opts.force = true;
+        assert!(select_close_targets(&sessions, &self_opts, Some("t1"), None).is_err());
+
+        // Refuses another lead's child without --force; allows with --force.
+        let mut other_opts = base_opts();
+        other_opts.terminals = vec!["t9".to_owned()];
+        assert!(select_close_targets(&sessions, &other_opts, Some("t1"), None).is_err());
+        other_opts.force = true;
+        assert_eq!(
+            select_close_targets(&sessions, &other_opts, Some("t1"), None)?.len(),
+            1
+        );
+
+        // Refuses working and blocked children without --force; allows with --force.
+        for active in ["t4", "t5"] {
+            let mut active_opts = base_opts();
+            active_opts.terminals = vec![active.to_owned()];
+            assert!(select_close_targets(&sessions, &active_opts, Some("t1"), None).is_err());
+            active_opts.force = true;
+            assert_eq!(
+                select_close_targets(&sessions, &active_opts, Some("t1"), None)?.len(),
+                1
+            );
+        }
+
+        // --done with --space selects only done children in that space, never top-level t1.
+        let mut sp_opts = base_opts();
+        sp_opts.done = true;
+        sp_opts.space = Some("sp-taste".to_owned());
+        let sp_picked = select_close_targets(&sessions, &sp_opts, Some("t99"), Some("sp-taste"))?;
+        let sp_ids: Vec<&str> = sp_picked.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(sp_ids, vec!["t2"]);
+
+        // --done without caller or --space fails cleanly.
+        assert!(select_close_targets(&sessions, &done_opts, None, None).is_err());
+
+        // Empty args fails cleanly.
+        assert!(select_close_targets(&sessions, &base_opts(), Some("t1"), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn select_close_targets_rejects_ambiguous_names_and_top_level_without_caller() {
+        let sessions = vec![
+            mk_session("t1", "sp-a", None, AgentStatus::Done, "lead"),
+            mk_session("t2", "sp-a", Some("t1"), AgentStatus::Done, "dup"),
+            mk_session("t3", "sp-a", Some("t1"), AgentStatus::Done, "dup"),
+        ];
+        let mut dup_opts = base_opts();
+        dup_opts.terminals = vec!["dup".to_owned()];
+        assert!(select_close_targets(&sessions, &dup_opts, Some("t1"), None).is_err());
+
+        // Outside a lead (no caller), top-level session requires --force.
+        let mut top_opts = base_opts();
+        top_opts.terminals = vec!["t1".to_owned()];
+        assert!(select_close_targets(&sessions, &top_opts, None, None).is_err());
+        top_opts.force = true;
+        assert!(select_close_targets(&sessions, &top_opts, None, None).is_ok());
+    }
+
+    #[test]
+    fn run_close_with_host_respects_dry_run_and_closes_done_children()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = SimSessionHost::new();
+        let lead = host.create_session(&CreateSessionRequest {
+            label: "lead".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp-taste".to_owned()),
+            parent_session: None,
+            command: vec!["agy".to_owned()],
+            metadata: BTreeMap::new(),
+        })?;
+        let child = host.create_session(&CreateSessionRequest {
+            label: "w1-done".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp-taste".to_owned()),
+            parent_session: Some(lead.id.clone()),
+            command: vec!["agy".to_owned()],
+            metadata: BTreeMap::new(),
+        })?;
+        // FakeSessionHost starts sessions as Working; test explicit --force dry-run vs apply.
+        let mut dry = base_opts();
+        dry.terminals = vec![child.id.clone()];
+        dry.force = true;
+        dry.dry_run = true;
+        let planned = run_close_with_host(&host, &dry, Some(&lead.id))?;
+        assert_eq!(planned.len(), 1);
+        assert_eq!(host.list_sessions()?.len(), 2);
+
+        let mut apply = dry;
+        apply.dry_run = false;
+        let closed = run_close_with_host(&host, &apply, Some(&lead.id))?;
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, child.id);
+        assert_eq!(host.list_sessions()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn format_done_children_reminder_handles_empty_singular_and_plural() {
+        assert_eq!(format_done_children_reminder(&[]), None);
+
+        let one = vec![mk_session(
+            "t652",
+            "sp-taste",
+            Some("t63c"),
+            AgentStatus::Done,
+            "t1-app-profile",
+        )];
+        let msg_one = format_done_children_reminder(&one);
+        assert!(
+            msg_one
+                .as_deref()
+                .is_some_and(|m| m.contains("1 done child tab still open (t652)"))
+        );
+
+        let two = vec![
+            one[0].clone(),
+            mk_session(
+                "t653",
+                "sp-taste",
+                Some("t63c"),
+                AgentStatus::Done,
+                "t1-foundation",
+            ),
+        ];
+        let msg_two = format_done_children_reminder(&two);
+        assert!(
+            msg_two
+                .as_deref()
+                .is_some_and(|m| m.contains("2 done child tabs still open (t652, t653)"))
+        );
+
+        let mixed = vec![
+            mk_session("t63c", "sp-taste", None, AgentStatus::Done, ""),
+            one[0].clone(),
+            mk_session(
+                "t658",
+                "sp-taste",
+                Some("t63c"),
+                AgentStatus::Working,
+                "w-work",
+            ),
+            mk_session("t659", "sp-taste", Some("t63c"), AgentStatus::Done, "new"),
+            mk_session("t64h", "sp-poe", Some("t62j"), AgentStatus::Done, "other"),
+        ];
+        let found = open_done_children(&mixed, "t63c", "t659");
+        let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["t652"]);
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "fleet-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified WAL-mode SQLite ledger, fenced attempt store, telemetry history, and event bus for Fleet."
+
+[dependencies]
+fleet-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

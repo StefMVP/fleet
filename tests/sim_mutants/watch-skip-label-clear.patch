@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-dispatch/src/watch.rs b/crates/fleet-dispatch/src/watch.rs
+--- a/crates/fleet-dispatch/src/watch.rs
++++ b/crates/fleet-dispatch/src/watch.rs
+@@ -384,7 +384,7 @@ fn sync_session_wait_label(store: &FleetStore, host: &dyn SessionHost, session_i
+         let _ = host.set_label(session_id, WAIT_LABEL_KEY, Some(&val));
+         false
+     } else {
+-        host.set_label(session_id, WAIT_LABEL_KEY, None).is_ok()
++        false
+     }
+ }
+ 

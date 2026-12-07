@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-scheduler/src/rebalance.rs b/crates/fleet-scheduler/src/rebalance.rs
+--- a/crates/fleet-scheduler/src/rebalance.rs
++++ b/crates/fleet-scheduler/src/rebalance.rs
+@@ -52,9 +52,6 @@ pub fn plan_rebalance(
+ 
+     // 1. Migrate portable workloads off draining or critical hosts.
+     for work in workloads {
+-        if !work.portable {
+-            continue;
+-        }
+         let Some(host) = projected.iter().find(|b| b.name == work.backend) else {
+             continue;
+         };

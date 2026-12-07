@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-host-herdr/src/lib.rs b/crates/fleet-host-herdr/src/lib.rs
+--- a/crates/fleet-host-herdr/src/lib.rs
++++ b/crates/fleet-host-herdr/src/lib.rs
+@@ -278,7 +278,7 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
+                     None
+                 }
+             } else {
+-                resolve_ancestor_space(&s.id, &by_id)
++                None
+             };
+             let Some(space_id) = target_space else {
+                 continue;

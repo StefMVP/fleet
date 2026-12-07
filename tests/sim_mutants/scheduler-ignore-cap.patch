@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-core/src/scheduler.rs b/crates/fleet-core/src/scheduler.rs
+--- a/crates/fleet-core/src/scheduler.rs
++++ b/crates/fleet-core/src/scheduler.rs
+@@ -158,11 +158,6 @@ fn check_admission_guards(
+     {
+         return Err(format!("pinned to backend '{pinned}'"));
+     }
+-    for cap in &req.required_capabilities {
+-        if !backend.capabilities.contains(cap) {
+-            return Err(format!("missing capability '{cap}'"));
+-        }
+-    }
+     if limits.thermal_guard
+         && !is_pinned
+         && let Some(headroom) = thermal_headroom_c(backend)

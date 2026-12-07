@@ -1,0 +1,13 @@
+# Declarative check graph for Fleet (`fleet gate validate`, `fleet gate run --tier pre-submit|land|ci`).
+presets = ["self-hosted-actions", "rust-workspace", "sim-check"]
+
+[defaults]
+quiet_pass = true
+
+[check.rust-clippy]
+run = "cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo clippy --workspace --all-targets --no-default-features -- -D warnings"
+cost_hint_s = 25
+
+[check.sim-check]
+run = "agent-tool sim-check --all"
+cost_hint_s = 45

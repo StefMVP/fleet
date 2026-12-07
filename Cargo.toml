@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fleet-core",
+    "crates/fleet-store",
+    "crates/fleet-adapters",
+    "crates/fleet-host-herdr",
+    "crates/fleet-scheduler",
+    "crates/fleet-job",
+    "crates/fleet-dispatch",
+    "crates/fleet-cli",
+]
+exclude = ["ephyra-labs"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/StefMVP/fleet"
+description = "Run coding agents and isolated jobs across your machines with high throughput and durable recovery."
+
+[workspace.dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+globset = "0.4"
+rusqlite = { version = "0.41", features = ["bundled"] }
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.23"
+thiserror = "2.0"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "process", "time", "sync", "net", "io-util", "signal"] }
+toml = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1.22", features = ["v4", "serde"] }
+
+fleet-core = { path = "crates/fleet-core", version = "0.2.0" }
+fleet-store = { path = "crates/fleet-store", version = "0.2.0" }
+fleet-adapters = { path = "crates/fleet-adapters", version = "0.2.0" }
+fleet-host-herdr = { path = "crates/fleet-host-herdr", version = "0.2.0" }
+fleet-scheduler = { path = "crates/fleet-scheduler", version = "0.2.0" }
+fleet-job = { path = "crates/fleet-job", version = "0.2.0" }
+fleet-dispatch = { path = "crates/fleet-dispatch", version = "0.2.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+strip = "symbols"

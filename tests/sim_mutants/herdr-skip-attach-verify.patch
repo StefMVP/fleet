@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-host-herdr/src/lib.rs b/crates/fleet-host-herdr/src/lib.rs
+--- a/crates/fleet-host-herdr/src/lib.rs
++++ b/crates/fleet-host-herdr/src/lib.rs
+@@ -815,8 +815,7 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
+             .to_owned();
+ 
+         let attachment = if let Some(sp) = target_space {
+-            let tab = self.verify_and_name_attachment(&address, &sp, Some(&req.label))?;
+-            SessionAttachment::from_parts(sp, tab)
++            SessionAttachment::from_parts(sp, Some("unverified".to_owned()))
+         } else {
+             SessionAttachment::Detached
+         };

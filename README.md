@@ -1,0 +1,162 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.webp">
+  <img src="docs/readme/banner-light.webp" width="100%" alt="fleet top shows three hosts by CPU pressure, and fleet job run sends a test job to worker-1, the host with the most headroom">
+</picture>
+
+# fleet
+
+Run coding agents and checks across your own machines. One Rust binary routes each job by real host load and records every attempt.
+
+## What Fleet does
+
+`fleet` is one Rust binary. The `job` alias runs the same binary as `fleet job`.
+
+- **Multi-host scheduling.** Fleet routes each job to the local or SSH backend with the most headroom. It reads CPU, memory and IO pressure (PSI), temperature and free disk.
+- **Check graph.** `fleet gate` runs a declarative `checks.toml` graph per tier (`pre-submit`, `land`, `ci`), with tree-hash caching and fast-fail abort.
+- **Capacity leases.** `fleet lease` holds CPU and memory slots for work that Fleet does not start, so the scheduler counts it.
+- **Environment parity.** `fleet env check` and `fleet env sync` verify tools, assets and `mise` trust on each host.
+- **Isolated agents.** `fleet spawn` starts a coding agent in its own Git worktree and session. `fleet worktree` creates and removes worktrees fast.
+- **Event wakes.** `fleet watch` waits for a GitHub run, a landing or a job, then wakes the session.
+- **Live view.** `fleet top`, `fleet throughput` and `fleet sizing` show host health, the bottleneck, flow score and learned p95 job sizes.
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/architecture-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme/architecture-light.webp">
+    <img src="docs/readme/architecture-light.webp" width="100%" alt="Architecture: fleet-cli calls fleet-core, the crate with no I/O, and the adapter crates around it own SQLite, SSH, sandboxes, worktrees and sessions">
+  </picture>
+</p>
+
+Fleet uses Ports and Adapters. The core has no I/O. Adapters own the shell, SSH, tmux and SQLite.
+
+| Crate | Role |
+|---|---|
+| `fleet-core` | Domain types, config schema, attempt-fenced state machine, placement, quota and gate rules. No I/O. |
+| `fleet-store` | SQLite store in WAL mode: ledger, attempts, events, resource samples, leases, drain state. |
+| `fleet-adapters` | Ports and adapters: session host, sandbox provider, agent client, transport, clock. |
+| `fleet-host-herdr` | Optional Herdr session host, behind the `herdr` feature. |
+| `fleet-scheduler` | Host telemetry over procfs, sysfs and SSH, rebalance planner and live snapshot. |
+| `fleet-job` | Sandbox engine, crash recovery, result cache and Git bundle transfer. |
+| `fleet-dispatch` | Worktree manager, checkpoint handoff, fenced progress and signal delivery. |
+| `fleet-cli` | The `fleet` binary and the `job` alias. |
+
+## Quick start
+
+You need Linux, Git, Rust 1.89 or newer, the `lld` linker and `tmux`. Remote workers need SSH.
+
+```sh
+git clone https://github.com/StefMVP/fleet.git && cd fleet
+cargo build --release --bin fleet
+install -Dm755 target/release/fleet ~/.local/bin/fleet
+ln -sf fleet ~/.local/bin/job
+fleet init --write
+fleet doctor
+```
+
+Add a check graph to your repository and run the fast tier:
+
+```sh
+fleet gate init --write
+fleet gate run --tier pre-submit
+```
+
+Run work on the best backend and watch the hosts:
+
+```sh
+fleet route --cpus 4 --memory-mb 4096
+fleet job run --repo acme/shop --check unit -- cargo test
+fleet batch --repo acme/shop --fail-fast \
+  --spec 'lint|4|4096|cargo clippy' \
+  --spec 'unit|4|4096|cargo test'
+fleet top
+```
+
+## Compared with other tools
+
+| | Picks a host by live load | Check graph with cache | Agent in its own worktree | Needs a server |
+|---|---|---|---|---|
+| **fleet** | Yes: CPU, memory and IO pressure, temperature, disk | Yes | Yes | No |
+| [GNU Parallel](https://www.gnu.org/software/parallel/) `--sshlogin` | No: fixed job slots | No | No | No |
+| [Nomad](https://developer.hashicorp.com/nomad) | Declared resources | No | No | Yes |
+| Self-hosted [GitHub Actions](https://docs.github.com/en/actions/hosting-your-own-runners) runners | First free runner | Per workflow | No | GitHub |
+
+Use fleet when you run agents and checks on a few machines that you own and also use for other work.
+
+## Configure
+
+Fleet reads `~/.config/fleet/fleet.toml`, or the file in `FLEET_CONFIG`. `fleet init --write` makes a starter file. `fleet schema` prints the JSON Schema. See [examples/fleet.toml](examples/fleet.toml).
+
+```toml
+[owner]
+workspaces = ["owner-ws"]        # Fleet does not spawn into or close these
+paths = ["~/src/shop"]           # Owner checkouts; agents get worktrees
+
+[session_host]
+adapter = "tmux"                 # "tmux", "herdr" or "json"
+
+[backends.workstation]
+provider = "local"
+cpus = 8
+memory_mb = 16384
+max_jobs = 4
+
+[backends.worker-1]
+provider = "microsandbox"        # "local", "docker" or "microsandbox"
+ssh = "worker-1"                 # SSH host alias, multiplexed
+cpus = 16
+memory_mb = 32768
+capabilities = ["docker", "kvm"]
+
+[throughput]
+cpu_pressure_limit = 25.0        # Stop new jobs above 25% CPU PSI
+disk_reserve_mb = 10240          # Keep 10 GB free
+```
+
+Each repository declares its checks in `checks.toml`:
+
+```toml
+presets = ["rust-workspace", "sim-check"]
+
+[check.unit]
+run = "cargo test --workspace"
+tier = "pre-submit"
+inputs = ["crates/**", "Cargo.lock"]
+
+[env]
+tools = ["git", "cargo"]          # Checked on each host by fleet env check
+```
+
+## Optional adapters and presets
+
+| Part | Kind | Notes |
+|---|---|---|
+| `tmux` | Session host | Default. Needs only `tmux`. |
+| `herdr` | Session host | Opt-in Cargo feature (`default = []`). Enable with `--features herdr`; default binary uses `tmux`. |
+| `json` | Session host | External plugin. Set `command` in `[session_host]`. |
+| `local`, `docker`, `microsandbox` | Sandbox provider | `ssh` on a backend runs the provider on that host. |
+| [`plugins/omarchy`](plugins/omarchy/README.md) | Status bar | Reads `fleet snapshot --json`. |
+| `rust-workspace` | Gate preset | `cargo fmt`, Clippy, tests, `cargo-machete`, `cargo-deny`. |
+| `python-ruff` | Gate preset | Ruff lint, Ruff format, Python tests. |
+| `nextjs-biome` | Gate preset | Biome and `tsc` in `ui/`. |
+| `testing-playbook` | Gate preset | `test-guard` on changed tests. |
+| `sim-check` | Gate preset | Seeded simulation worlds from `sim.toml`. |
+| `self-hosted-actions` | Gate preset | `actions-policy check` on workflow files. |
+| `design-lint` | Gate preset | `design lint readme README.md`. |
+
+`fleet gate init` detects the stacks in a repository and selects the presets.
+
+## Verification and security
+
+- **Explicit state machines.** Each job attempt carries an `(attempt, lease_epoch)` fence. A stale worker cannot write progress or proof.
+- **TLA+.** TLC checks 7 specs (21 safe and unsafe configs): dispatch fencing, scheduler admission, drain and rebalance, sandbox cleanup, session attach, watch wakes and lease lifecycle.
+- **`sim-check`.** 5 deterministic simulation targets run seeded fault worlds. 14 mutants remove one guard each and must fail.
+- **Property tests.** Ephyra runs coverage-guided property tests on the state code.
+- **Safe Rust.** The workspace sets `unsafe_code = "forbid"` and denies `unwrap`, `expect` and `panic` in Clippy.
+- **Supply chain.** `cargo-deny` checks licenses, advisories and sources.
+- **Owner checkouts.** Fleet resolves paths and reads the Git worktree registry before it spawns. It refuses plain folders, foreign repositories and links into owner files.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

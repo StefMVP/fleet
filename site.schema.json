@@ -1,0 +1,564 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FleetConfig",
+  "type": "object",
+  "properties": {
+    "backends": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/BackendConfig"
+      },
+      "default": {}
+    },
+    "clients": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ClientProfileConfig"
+      },
+      "default": {}
+    },
+    "github": {
+      "$ref": "#/$defs/GithubConfig",
+      "default": {
+        "checkout": "",
+        "repo": ""
+      }
+    },
+    "orchestrator": {
+      "$ref": "#/$defs/OrchestratorConfig",
+      "default": {
+        "name": "orchestrator"
+      }
+    },
+    "owner": {
+      "$ref": "#/$defs/OwnerConfig",
+      "default": {
+        "name": "owner",
+        "paths": [],
+        "workspaces": []
+      }
+    },
+    "repos": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/RepoRuleConfig"
+      },
+      "default": {}
+    },
+    "session_host": {
+      "$ref": "#/$defs/SessionHostConfig",
+      "default": {
+        "adapter": "tmux",
+        "bot_state_path": null,
+        "command": "",
+        "extra_path": [],
+        "pane_env": "",
+        "socket_env": "",
+        "worktrees": ""
+      }
+    },
+    "spaces": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "throughput": {
+      "$ref": "#/$defs/ThroughputConfig",
+      "default": {
+        "cpu_pressure_limit": 25.0,
+        "disk_reserve_mb": 10240,
+        "local_only_paths": [],
+        "loop_repeat_threshold": 3,
+        "memory_pressure_limit": 5.0,
+        "remote_repo_roots": [],
+        "stall_timeout_secs": 900,
+        "thermal_guard": false,
+        "timebox_warn_pct": 75
+      }
+    },
+    "workers": {
+      "$ref": "#/$defs/WorkersConfig",
+      "default": {
+        "accounts": {},
+        "child_defaults_path": null,
+        "classes": {},
+        "default_account": null,
+        "tasks": {}
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "AccountConfig": {
+      "type": "object",
+      "properties": {
+        "client": {
+          "$ref": "#/$defs/ClientKind",
+          "default": "codex"
+        },
+        "dispatch": {
+          "type": "boolean",
+          "default": true
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "home": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "home"
+      ]
+    },
+    "BackendConfig": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "cpus": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "host_reserve_mb": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "max_jobs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "memory_mb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxProviderKind",
+          "default": "microsandbox"
+        },
+        "ssh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cpus",
+        "memory_mb"
+      ]
+    },
+    "ClientKind": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "cursor",
+        "opencode",
+        "pi",
+        "custom"
+      ]
+    },
+    "ClientProfileConfig": {
+      "type": "object",
+      "properties": {
+        "aliases": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "default_effort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "default_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "effort_flag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "effort_template": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "executable": {
+          "type": "string"
+        },
+        "launch_flags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "model_flag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prompt_flag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "resume_flag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "resume_subcommand": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "executable"
+      ]
+    },
+    "GithubConfig": {
+      "type": "object",
+      "properties": {
+        "checkout": {
+          "type": "string",
+          "default": ""
+        },
+        "repo": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "JobClassConfig": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "picks": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TaskPinConfig"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "OrchestratorConfig": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "orchestrator"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OwnerConfig": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "owner"
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "workspaces": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RepoNestedConfig": {
+      "type": "object",
+      "properties": {
+        "default_branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "RepoRuleConfig": {
+      "type": "object",
+      "properties": {
+        "checkout": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ci_workflow": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "default_branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "repository": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoNestedConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "SandboxProviderKind": {
+      "type": "string",
+      "enum": [
+        "microsandbox",
+        "docker",
+        "local",
+        "fake"
+      ]
+    },
+    "SessionHostAdapter": {
+      "type": "string",
+      "enum": [
+        "tmux",
+        "headless",
+        "herdr",
+        "json"
+      ]
+    },
+    "SessionHostConfig": {
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/SessionHostAdapter",
+          "default": "tmux"
+        },
+        "bot_state_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "command": {
+          "type": "string",
+          "default": ""
+        },
+        "extra_path": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "pane_env": {
+          "type": "string",
+          "default": ""
+        },
+        "socket_env": {
+          "type": "string",
+          "default": ""
+        },
+        "worktrees": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "TaskPinConfig": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": "string",
+          "default": ""
+        },
+        "model": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "ThroughputConfig": {
+      "type": "object",
+      "properties": {
+        "cpu_pressure_limit": {
+          "type": "number",
+          "format": "double",
+          "default": 25.0
+        },
+        "disk_reserve_mb": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 10240,
+          "minimum": 0
+        },
+        "local_only_paths": {
+          "description": "Path prefixes (supports `~/`) treated as local-only workdirs in addition to `/.worktrees/`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "loop_repeat_threshold": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 3,
+          "minimum": 0
+        },
+        "memory_pressure_limit": {
+          "type": "number",
+          "format": "double",
+          "default": 5.0
+        },
+        "remote_repo_roots": {
+          "description": "Ordered remote repo root directories (supports `~/`) checked by `fleet env check/sync`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "stall_timeout_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 900,
+          "minimum": 0
+        },
+        "thermal_guard": {
+          "description": "When true, reject admissions and apply scoring/health penalties near CPU thermal limits.\nDefaults to false so workstation hosts are not artificially throttled.",
+          "type": "boolean",
+          "default": false
+        },
+        "timebox_warn_pct": {
+          "type": "integer",
+          "format": "uint8",
+          "default": 75,
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorkersConfig": {
+      "type": "object",
+      "properties": {
+        "accounts": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AccountConfig"
+          },
+          "default": {}
+        },
+        "child_defaults_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "classes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/JobClassConfig"
+          },
+          "default": {}
+        },
+        "default_account": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "tasks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/TaskPinConfig"
+            }
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

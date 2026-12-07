@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-core/src/state.rs b/crates/fleet-core/src/state.rs
+--- a/crates/fleet-core/src/state.rs
++++ b/crates/fleet-core/src/state.rs
+@@ -87,12 +87,6 @@ impl JobRecord {
+     }
+ 
+     pub fn verify_fence(&self, attempt: AttemptId, epoch: LeaseEpoch) -> Result<(), StateError> {
+-        if attempt != self.attempt {
+-            return Err(StateError::StaleAttempt {
+-                expected: self.attempt.0,
+-                actual: attempt.0,
+-            });
+-        }
+         if epoch != self.lease_epoch {
+             return Err(StateError::StaleLeaseEpoch {
+                 expected: self.lease_epoch.0,

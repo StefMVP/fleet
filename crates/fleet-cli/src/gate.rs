@@ -1,0 +1,662 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use fleet_core::gate::{
+    GateCacheMode, GateCheckSpec, GateConfig, GateTier, build_globset, scaffold_gate_files,
+    select_gate_checks, validate_gate_inputs,
+};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct GateCheckResult {
+    pub name: String,
+    pub tier: GateTier,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub cached: bool,
+    pub elapsed_ms: u64,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct GateRunReport {
+    pub ok: bool,
+    pub tier: GateTier,
+    pub config: String,
+    pub changed_files: usize,
+    pub checks_run: usize,
+    pub cache_hits: usize,
+    pub failed: usize,
+    pub elapsed_ms: u64,
+    pub results: Vec<GateCheckResult>,
+}
+
+fn format_secs(ms: u64) -> String {
+    format!("{}.{}", ms / 1000, (ms % 1000) / 100)
+}
+
+fn load_gate_config(repo: &Path, config_rel: &str) -> Result<(PathBuf, GateConfig)> {
+    let cfg_path = if Path::new(config_rel).is_absolute() {
+        PathBuf::from(config_rel)
+    } else {
+        repo.join(config_rel)
+    };
+    let raw = std::fs::read_to_string(&cfg_path)
+        .with_context(|| format!("read gate config {}", cfg_path.display()))?;
+    let cfg = GateConfig::from_toml(&raw)
+        .with_context(|| format!("parse gate config {}", cfg_path.display()))?;
+    Ok((cfg_path, cfg))
+}
+
+fn git_lines(repo: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .with_context(|| format!("run git {}", args.join(" ")))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn resolve_merge_base(repo: &Path, base: &str) -> String {
+    if let Ok(lines) = git_lines(repo, &["merge-base", base, "HEAD"])
+        && let Some(sha) = lines.into_iter().next()
+    {
+        return sha;
+    }
+    base.to_owned()
+}
+
+fn collect_changed_files(repo: &Path, merge_base: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    if let Ok(diff) = git_lines(repo, &["diff", "--name-only", "--no-renames", merge_base]) {
+        set.extend(diff);
+    }
+    if let Ok(untracked) = git_lines(repo, &["ls-files", "--others", "--exclude-standard"]) {
+        set.extend(untracked);
+    }
+    set.into_iter().collect()
+}
+
+fn collect_dirty_files(repo: &Path) -> Vec<String> {
+    let mut dirty = BTreeSet::new();
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let path_part = line[3..].trim();
+        if let Some((old, new)) = path_part.split_once(" -> ") {
+            dirty.insert(old.trim().to_owned());
+            dirty.insert(new.trim().to_owned());
+        } else if !path_part.is_empty() {
+            dirty.insert(path_part.to_owned());
+        }
+    }
+    dirty.into_iter().collect()
+}
+
+fn compute_tree_cache_key(
+    repo: &Path,
+    spec: &GateCheckSpec,
+    tracked_files: &[String],
+    dirty_files: &[String],
+) -> Option<String> {
+    if spec.cache != GateCacheMode::TreeHash || spec.inputs.is_empty() {
+        return None;
+    }
+    let gs = build_globset(&spec.inputs).ok()?;
+    if dirty_files.iter().any(|f| gs.is_match(f.as_str())) {
+        return None;
+    }
+    let matched: Vec<&str> = tracked_files
+        .iter()
+        .filter(|f| gs.is_match(f.as_str()))
+        .map(String::as_str)
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["ls-tree", "HEAD", "--"]);
+    for m in &matched {
+        cmd.arg(m);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+        }
+        h1 ^= 0xff;
+        h2 ^= 0xee;
+    };
+    mix(spec.name.as_bytes());
+    mix(spec.cwd.as_bytes());
+    mix(spec.run.as_bytes());
+    mix(&out.stdout);
+    Some(format!("{h1:016x}{h2:016x}"))
+}
+
+fn default_gate_cache_dir(repo: &Path, configured: Option<&str>) -> PathBuf {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = fleet_core::paths::expand_tilde(raw);
+        return if p.is_absolute() { p } else { repo.join(p) };
+    }
+    if let Ok(env_dir) = std::env::var("FLEET_GATE_CACHE_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return PathBuf::from(env_dir);
+    }
+    let repo_name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("fleet-gate").join(repo_name)
+}
+
+fn wait_abortable(child: &mut Child, abort_slow: &AtomicBool) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(None) => {
+                if abort_slow.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(Some(_)) | Err(_) => return false,
+        }
+    }
+}
+
+fn spawn_check_command(repo: &Path, spec: &GateCheckSpec, base: &str) -> std::io::Result<Child> {
+    let cmd_str = spec.run.replace("{base}", base);
+    let cwd = repo.join(&spec.cwd);
+    let mut cmd = Command::new("bash");
+    cmd.arg("-lc")
+        .arg(&cmd_str)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    cmd.spawn()
+}
+
+fn run_one_check(
+    repo: &Path,
+    spec: &GateCheckSpec,
+    base: &str,
+    cache_dir: Option<&Path>,
+    tracked_files: &[String],
+    dirty_files: &[String],
+    abort_slow: &AtomicBool,
+) -> GateCheckResult {
+    let started = Instant::now();
+    if spec.abort_on_fast_fail && abort_slow.load(Ordering::Relaxed) {
+        return GateCheckResult {
+            name: spec.name.clone(),
+            tier: spec.tier,
+            status: "aborted".to_owned(),
+            exit_code: None,
+            cached: false,
+            elapsed_ms: 0,
+            output: "skipped after earlier failure".to_owned(),
+        };
+    }
+
+    let key_file = cache_dir.and_then(|dir| {
+        compute_tree_cache_key(repo, spec, tracked_files, dirty_files)
+            .map(|k| dir.join(format!("{k}.ok")))
+    });
+    if let Some(ref kf) = key_file
+        && kf.is_file()
+    {
+        return GateCheckResult {
+            name: spec.name.clone(),
+            tier: spec.tier,
+            status: "pass".to_owned(),
+            exit_code: Some(0),
+            cached: true,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+            output: String::new(),
+        };
+    }
+
+    let Ok(mut child) = spawn_check_command(repo, spec, base) else {
+        return GateCheckResult {
+            name: spec.name.clone(),
+            tier: spec.tier,
+            status: "fail".to_owned(),
+            exit_code: Some(127),
+            cached: false,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+            output: format!("failed to spawn command: {}", spec.run),
+        };
+    };
+
+    if spec.abort_on_fast_fail && wait_abortable(&mut child, abort_slow) {
+        return GateCheckResult {
+            name: spec.name.clone(),
+            tier: spec.tier,
+            status: "aborted".to_owned(),
+            exit_code: None,
+            cached: false,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+            output: "aborted after earlier fast-check failure".to_owned(),
+        };
+    }
+
+    let Ok(out) = child.wait_with_output() else {
+        return GateCheckResult {
+            name: spec.name.clone(),
+            tier: spec.tier,
+            status: "fail".to_owned(),
+            exit_code: Some(1),
+            cached: false,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+            output: "wait error".to_owned(),
+        };
+    };
+    let code = out.status.code().unwrap_or(1);
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    if code == 0
+        && let Some(ref kf) = key_file
+        && let Some(parent) = kf.parent()
+    {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::write(kf, "ok\n");
+    }
+
+    GateCheckResult {
+        name: spec.name.clone(),
+        tier: spec.tier,
+        status: if code == 0 { "pass" } else { "fail" }.to_owned(),
+        exit_code: Some(code),
+        cached: false,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+        output: combined,
+    }
+}
+
+fn print_check_line(res: &GateCheckResult, json: bool, quiet_pass: bool) {
+    if json || (quiet_pass && res.status == "pass") {
+        return;
+    }
+    let tag = if res.cached { " (cached)" } else { "" };
+    println!(
+        "{} {} ({}s){tag}",
+        res.status.to_ascii_uppercase(),
+        res.name,
+        format_secs(res.elapsed_ms)
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_checks(
+    parallel: Vec<GateCheckSpec>,
+    workers: usize,
+    repo: &Path,
+    merge_base: &str,
+    cache_dir: Option<PathBuf>,
+    tracked: Vec<String>,
+    dirty: Vec<String>,
+    abort_slow: &Arc<AtomicBool>,
+    json: bool,
+    quiet_pass: bool,
+) -> Vec<GateCheckResult> {
+    if parallel.is_empty() {
+        return Vec::new();
+    }
+    let queue = Arc::new(Mutex::new(parallel.into_iter()));
+    let collected = Arc::new(Mutex::new(Vec::<GateCheckResult>::new()));
+    let tracked_arc = Arc::new(tracked);
+    let dirty_arc = Arc::new(dirty);
+    let cache_arc = Arc::new(cache_dir);
+    let repo_arc = Arc::new(repo.to_path_buf());
+    let base_arc = Arc::new(merge_base.to_owned());
+
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let q_handle = Arc::clone(&queue);
+        let out_handle = Arc::clone(&collected);
+        let tracked_handle = Arc::clone(&tracked_arc);
+        let dirty_handle = Arc::clone(&dirty_arc);
+        let cache_handle = Arc::clone(&cache_arc);
+        let repo_handle = Arc::clone(&repo_arc);
+        let base_handle = Arc::clone(&base_arc);
+        let abort_handle = Arc::clone(abort_slow);
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let next = q_handle.lock().ok().and_then(|mut guard| guard.next());
+                let Some(spec) = next else {
+                    break;
+                };
+                let res = run_one_check(
+                    &repo_handle,
+                    &spec,
+                    &base_handle,
+                    cache_handle.as_deref(),
+                    &tracked_handle,
+                    &dirty_handle,
+                    &abort_handle,
+                );
+                if res.status == "fail" {
+                    abort_handle.store(true, Ordering::Relaxed);
+                }
+                print_check_line(&res, json, quiet_pass);
+                if let Ok(mut guard) = out_handle.lock() {
+                    guard.push(res);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    collected
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
+pub(crate) fn cmd_gate_validate(repo: &Path, config_rel: &str, json: bool) -> Result<()> {
+    let (cfg_path, cfg) = load_gate_config(repo, config_rel)?;
+    let specs = cfg.resolve_checks()?;
+    let tracked = git_lines(repo, &["ls-files"])?;
+    let errors = validate_gate_inputs(&specs, &tracked);
+    let ok = errors.is_empty();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": ok,
+                "config": cfg_path.display().to_string(),
+                "checks": specs.len(),
+                "errors": errors,
+            }))?
+        );
+    } else if ok {
+        println!(
+            "fleet gate validate: PASS ({} checks, {} tracked files in {})",
+            specs.len(),
+            tracked.len(),
+            cfg_path.display()
+        );
+    } else {
+        for err in &errors {
+            eprintln!("FAIL {err}");
+        }
+    }
+    if !ok {
+        anyhow::bail!("checks.toml validation failed ({} error(s))", errors.len());
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_gate_list(
+    repo: &Path,
+    config_rel: &str,
+    tier_raw: &str,
+    base: &str,
+    run_all: bool,
+    json: bool,
+) -> Result<()> {
+    let (_, cfg) = load_gate_config(repo, config_rel)?;
+    let specs = cfg.resolve_checks()?;
+    let tier = GateTier::parse(tier_raw)?;
+    let merge_base = resolve_merge_base(repo, base);
+    let changed = collect_changed_files(repo, &merge_base);
+    let selected = select_gate_checks(&specs, tier, &changed, run_all)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&selected)?);
+    } else {
+        println!(
+            "fleet gate list: tier={} selected={} changed_files={}",
+            tier.as_str(),
+            selected.len(),
+            changed.len()
+        );
+        for s in &selected {
+            println!(
+                "  [{:10}] {:28} cache={:?} cost={}s cwd={} :: {}",
+                s.tier.as_str(),
+                s.name,
+                s.cache,
+                s.cost_hint_s,
+                s.cwd,
+                s.run
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_gate_run(
+    repo: &Path,
+    config_rel: &str,
+    tier_raw: &str,
+    base: &str,
+    run_all: bool,
+    quiet_pass: bool,
+    workers_opt: Option<usize>,
+    cache_dir_opt: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let started = Instant::now();
+    let (cfg_path, cfg) = load_gate_config(repo, config_rel)?;
+    let specs = cfg.resolve_checks()?;
+    let tier = GateTier::parse(tier_raw)?;
+    let merge_base = resolve_merge_base(repo, base);
+    let changed = collect_changed_files(repo, &merge_base);
+    let selected = select_gate_checks(&specs, tier, &changed, run_all)?;
+    let tracked = git_lines(repo, &["ls-files"]).unwrap_or_default();
+    let dirty = collect_dirty_files(repo);
+    let effective_quiet = quiet_pass || cfg.defaults.quiet_pass;
+    let cache_dir = Some(default_gate_cache_dir(
+        repo,
+        cache_dir_opt.or(cfg.defaults.cache_dir.as_deref()),
+    ));
+    let workers = workers_opt
+        .or(cfg.defaults.workers)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .min(12)
+        })
+        .max(1);
+
+    let abort_slow = Arc::new(AtomicBool::new(false));
+    let mut results = Vec::with_capacity(selected.len());
+    let (exclusive, parallel): (Vec<_>, Vec<_>) = selected.into_iter().partition(|s| s.exclusive);
+
+    for spec in &exclusive {
+        let res = run_one_check(
+            repo,
+            spec,
+            &merge_base,
+            cache_dir.as_deref(),
+            &tracked,
+            &dirty,
+            &abort_slow,
+        );
+        if res.status == "fail" {
+            abort_slow.store(true, Ordering::Relaxed);
+        }
+        print_check_line(&res, json, effective_quiet);
+        results.push(res);
+    }
+    results.extend(run_parallel_checks(
+        parallel,
+        workers,
+        repo,
+        &merge_base,
+        cache_dir,
+        tracked,
+        dirty,
+        &abort_slow,
+        json,
+        effective_quiet,
+    ));
+
+    let failed = results.iter().filter(|r| r.status == "fail").count();
+    let cache_hits = results.iter().filter(|r| r.cached).count();
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    let report = GateRunReport {
+        ok: failed == 0,
+        tier,
+        config: cfg_path.display().to_string(),
+        changed_files: changed.len(),
+        checks_run: results.len(),
+        cache_hits,
+        failed,
+        elapsed_ms,
+        results,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for failed_item in report.results.iter().filter(|r| r.status == "fail") {
+            println!("\n===== FAIL {} =====", failed_item.name);
+            let lines: Vec<&str> = failed_item.output.trim_end().lines().collect();
+            for line in &lines[lines.len().saturating_sub(40)..] {
+                println!("{line}");
+            }
+        }
+        let elapsed_str = format_secs(report.elapsed_ms);
+        if report.ok {
+            println!(
+                "fleet gate ({}): PASS ({} checks, {} cached, {elapsed_str}s)",
+                tier.as_str(),
+                report.checks_run,
+                report.cache_hits
+            );
+        } else {
+            println!(
+                "\nfleet gate ({}): FAILED ({} failed / {} checks, {elapsed_str}s)",
+                tier.as_str(),
+                report.failed,
+                report.checks_run
+            );
+        }
+    }
+
+    if !report.ok {
+        anyhow::bail!("fleet gate failed ({failed} check(s))");
+    }
+    Ok(())
+}
+
+fn detect_repo_stacks(repo: &Path, explicit: Option<&str>) -> (Vec<String>, bool, bool) {
+    let has_workflows = repo.join(".github/workflows").is_dir();
+    let has_sim_toml = repo.join("sim.toml").is_file();
+    if let Some(raw) = explicit {
+        let stacks = raw
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return (stacks, has_workflows, has_sim_toml);
+    }
+    let mut stacks = Vec::new();
+    if repo.join("Cargo.toml").is_file() {
+        stacks.push("rust".to_owned());
+    }
+    if repo.join("pyproject.toml").is_file()
+        || repo.join("requirements.txt").is_file()
+        || repo.join("be/pyproject.toml").is_file()
+    {
+        stacks.push("python".to_owned());
+    }
+    if repo.join("ui/package.json").is_file() {
+        stacks.push("nextjs".to_owned());
+    }
+    if repo.join("Dockerfile").is_file() || repo.join("docker-compose.yml").is_file() {
+        stacks.push("docker".to_owned());
+    }
+    (stacks, has_workflows, has_sim_toml)
+}
+
+pub(crate) fn cmd_gate_init(
+    repo: &Path,
+    stack_opt: Option<&str>,
+    write: bool,
+    force: bool,
+) -> Result<()> {
+    let (stacks_owned, has_workflows, has_sim_toml) = detect_repo_stacks(repo, stack_opt);
+    let stack_refs: Vec<&str> = stacks_owned.iter().map(String::as_str).collect();
+    let (checks_toml, tg_toml) = scaffold_gate_files(&stack_refs, has_workflows, has_sim_toml);
+
+    if !write {
+        println!("# --- checks.toml ---\n{checks_toml}");
+        println!("# --- .test-guard.toml ---\n{tg_toml}");
+        println!("# Pass --write to save both files into {}", repo.display());
+        return Ok(());
+    }
+
+    for (rel, body) in [("checks.toml", checks_toml), (".test-guard.toml", tg_toml)] {
+        let path = repo.join(rel);
+        if path.exists() && !force {
+            println!(
+                "exists (kept, pass --force to overwrite): {}",
+                path.display()
+            );
+        } else {
+            std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+            println!("wrote {}", path.display());
+        }
+    }
+    Ok(())
+}

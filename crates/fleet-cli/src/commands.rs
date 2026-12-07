@@ -1,0 +1,2303 @@
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use fleet_adapters::clock::{Clock, SystemClock};
+use fleet_adapters::sandbox::{LocalDirSandboxProvider, SandboxProvider, SshDirSandboxProvider};
+use fleet_adapters::session_host::{JsonSessionHost, SessionHost, TmuxSessionHost};
+use fleet_adapters::transport::Transport;
+use fleet_core::config::{BackendConfig, FleetConfig, SandboxProviderKind, SessionHostAdapter};
+use fleet_core::scheduler::{
+    JobActivityObservation, PlacementRequest, Priority, SizingVerdict, classify_job_health,
+    recommend_sizing,
+};
+use fleet_core::signals::FleetSignal;
+use fleet_core::state::{AttemptId, JobState, LeaseEpoch};
+use fleet_dispatch::watch::{SystemWatchProbe, WatchEngine};
+use fleet_job::JobEngine;
+use fleet_scheduler::rebalance::RunningWorkload;
+use fleet_scheduler::telemetry::{merge_warm_bases, probe_all_backends};
+use fleet_scheduler::{ProfileSizingReport, SchedulerEngine, build_sizing_report};
+use fleet_store::{FleetStore, SandboxTaskRecord, SandboxTaskState};
+
+pub(crate) fn probe_tool(bin: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub(crate) fn default_config_path() -> PathBuf {
+    if let Ok(path) = std::env::var("FLEET_CONFIG") {
+        return PathBuf::from(path);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".config/fleet/fleet.toml")
+}
+
+pub(crate) fn default_state_dir() -> PathBuf {
+    if let Ok(path) = std::env::var("FLEET_STATE_DIR") {
+        return PathBuf::from(path);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".local/state/fleet")
+}
+
+pub(crate) fn default_db_path() -> PathBuf {
+    if let Ok(path) = std::env::var("FLEET_DB") {
+        return PathBuf::from(path);
+    }
+    default_state_dir().join("fleet.db")
+}
+
+pub(crate) fn ssh_control_dir() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR").map_or_else(
+        |_| default_state_dir().join("ssh"),
+        |d| PathBuf::from(d).join("fleet-ssh"),
+    )
+}
+
+pub(crate) fn load_config_or_default() -> FleetConfig {
+    let path = default_config_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return FleetConfig::default();
+    };
+    match FleetConfig::from_toml(&raw) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("fleet: warning: failed to parse {}: {err}", path.display());
+            FleetConfig::default()
+        }
+    }
+}
+
+pub(crate) fn configured_backends_or_local(cfg: &FleetConfig) -> BTreeMap<String, BackendConfig> {
+    if !cfg.backends.is_empty() {
+        return cfg.backends.clone();
+    }
+    let cpus =
+        u32::try_from(std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get))
+            .unwrap_or(4);
+    let mut map = BTreeMap::new();
+    map.insert(
+        "local".to_owned(),
+        BackendConfig {
+            provider: SandboxProviderKind::Local,
+            cpus,
+            memory_mb: 16_384,
+            max_jobs: None,
+            host_reserve_mb: 2_048,
+            ssh: None,
+            capabilities: Vec::new(),
+            enabled: true,
+        },
+    );
+    map
+}
+
+fn collect_sizing_reports(
+    store: &FleetStore,
+    repo_filter: Option<&str>,
+) -> Vec<ProfileSizingReport> {
+    let Ok(keys) = store.list_sample_keys() else {
+        return Vec::new();
+    };
+    let mut reports = Vec::new();
+    for (repo, check_name) in keys {
+        if repo_filter.is_some_and(|want| want != repo) {
+            continue;
+        }
+        let Ok(samples) = store.recent_resource_samples(&repo, &check_name, 50) else {
+            continue;
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        let (cfg_cpus, cfg_mem) = store
+            .latest_task_config(&repo, &check_name)
+            .ok()
+            .flatten()
+            .unwrap_or((2, 2048));
+        reports.push(build_sizing_report(
+            &repo,
+            &check_name,
+            cfg_cpus,
+            cfg_mem,
+            &samples,
+        ));
+    }
+    reports
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedTelemetryFile {
+    ts_ms: i64,
+    telemetry: Vec<fleet_core::scheduler::BackendTelemetry>,
+}
+
+fn telemetry_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("telemetry-cache.json")
+}
+
+fn write_telemetry_cache(
+    state_dir: &Path,
+    cache_path: &Path,
+    ts_ms: i64,
+    telemetry: &[fleet_core::scheduler::BackendTelemetry],
+) {
+    if let Ok(encoded) = serde_json::to_string(&CachedTelemetryFile {
+        ts_ms,
+        telemetry: telemetry.to_vec(),
+    }) {
+        let _ = std::fs::create_dir_all(state_dir);
+        let tmp = state_dir.join(format!("telemetry-cache.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, encoded).is_ok() {
+            let _ = std::fs::rename(&tmp, cache_path);
+        }
+    }
+}
+
+fn probe_or_cached_telemetry(
+    backends_cfg: &BTreeMap<String, BackendConfig>,
+    state_dir: &Path,
+    control_dir: &Path,
+    draining: &BTreeSet<String>,
+    warm_bases: &BTreeMap<String, BTreeSet<String>>,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Vec<fleet_core::scheduler::BackendTelemetry> {
+    let cache_path = telemetry_cache_path(state_dir);
+    if max_age_ms > 0
+        && let Ok(raw) = std::fs::read_to_string(&cache_path)
+        && let Ok(cached) = serde_json::from_str::<CachedTelemetryFile>(&raw)
+        && now_ms.saturating_sub(cached.ts_ms) <= max_age_ms
+        && cached.telemetry.len() == backends_cfg.len()
+        && cached
+            .telemetry
+            .iter()
+            .all(|t| backends_cfg.contains_key(&t.name))
+    {
+        let mut list = cached.telemetry;
+        let mut warm_changed = false;
+        for t in &mut list {
+            let is_enabled = backends_cfg
+                .get(&t.name)
+                .map_or_else(|| t.is_enabled(), |b| b.enabled);
+            t.availability = fleet_core::scheduler::BackendAvailability::from_flags(
+                is_enabled,
+                t.is_online(),
+                draining.contains(&t.name),
+            );
+            t.used_jobs = 0;
+            t.used_cpus = 0;
+            t.used_memory_mb = 0;
+            t.starting_unresident_mb = 0;
+            let expected = warm_bases.get(&t.name);
+            let matches_expected = match expected {
+                Some(set) => &t.warm_bases == set,
+                None => t.warm_bases.is_empty(),
+            };
+            if !matches_expected {
+                warm_changed = true;
+            }
+        }
+        merge_warm_bases(&mut list, warm_bases);
+        if warm_changed {
+            write_telemetry_cache(state_dir, &cache_path, cached.ts_ms, &list);
+        }
+        return list;
+    }
+
+    let mut fresh = probe_all_backends(backends_cfg, state_dir, control_dir, draining);
+    merge_warm_bases(&mut fresh, warm_bases);
+    write_telemetry_cache(state_dir, &cache_path, now_ms, &fresh);
+    fresh
+}
+
+pub(crate) fn build_live_snapshot(cfg: &FleetConfig) -> fleet_scheduler::FleetSnapshot {
+    build_live_snapshot_with_max_age(cfg, 0)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_live_snapshot_with_max_age(
+    cfg: &FleetConfig,
+    max_age_ms: i64,
+) -> fleet_scheduler::FleetSnapshot {
+    let state_dir = default_state_dir();
+    let control_dir = ssh_control_dir();
+    let backends_cfg = configured_backends_or_local(cfg);
+    let now_ms = SystemClock.now_ms();
+    let db_path = default_db_path();
+    let store = if db_path.is_file() {
+        FleetStore::open(&db_path).ok()
+    } else {
+        None
+    };
+    let draining = store
+        .as_ref()
+        .and_then(|s| s.draining_backends().ok())
+        .unwrap_or_default();
+    let warm_bases = store
+        .as_ref()
+        .and_then(|s| s.warm_bases_by_backend().ok())
+        .unwrap_or_default();
+    let tasks: Vec<SandboxTaskRecord> = store
+        .as_ref()
+        .and_then(|s| s.list_sandbox_tasks().ok())
+        .unwrap_or_default();
+    let sizing = store
+        .as_ref()
+        .map_or_else(Vec::new, |s| collect_sizing_reports(s, None));
+
+    let mut telemetry = probe_or_cached_telemetry(
+        &backends_cfg,
+        &state_dir,
+        &control_dir,
+        &draining,
+        &warm_bases,
+        now_ms,
+        max_age_ms,
+    );
+    let mut workloads = Vec::new();
+    let mut job_classes = Vec::new();
+    let mut queued_jobs = 0_u32;
+
+    for task in &tasks {
+        match task.state {
+            SandboxTaskState::Queued => {
+                queued_jobs = queued_jobs.saturating_add(1);
+            }
+            SandboxTaskState::Starting | SandboxTaskState::Running => {
+                if let Some(backend_name) = &task.backend {
+                    if let Some(node) = telemetry.iter_mut().find(|b| &b.name == backend_name) {
+                        node.used_jobs = node.used_jobs.saturating_add(1);
+                        node.used_cpus = node.used_cpus.saturating_add(task.cpus);
+                        node.used_memory_mb = node.used_memory_mb.saturating_add(task.memory_mb);
+                        if task.state == SandboxTaskState::Starting {
+                            node.starting_unresident_mb =
+                                node.starting_unresident_mb.saturating_add(task.memory_mb);
+                        }
+                    }
+                    workloads.push(RunningWorkload {
+                        job_id: task.id.clone(),
+                        backend: backend_name.clone(),
+                        cpus: task.cpus,
+                        memory_mb: task.memory_mb,
+                        base_key: None,
+                        capabilities: BTreeSet::new(),
+                        portable: true,
+                    });
+                }
+                let idle_secs =
+                    u64::try_from(now_ms.saturating_sub(task.updated_at_ms).max(0) / 1000)
+                        .unwrap_or(0);
+                let host_online = task
+                    .backend
+                    .as_deref()
+                    .and_then(|name| telemetry.iter().find(|b| b.name == name))
+                    .is_none_or(fleet_core::scheduler::BackendTelemetry::is_online);
+                job_classes.push(classify_job_health(
+                    &JobActivityObservation {
+                        process_alive: true,
+                        host_online,
+                        waiting_on_external: false,
+                        queued_secs: 0,
+                        secs_since_progress: idle_secs,
+                        repeated_failed_cmd_count: 0,
+                    },
+                    &cfg.throughput,
+                ));
+            }
+            SandboxTaskState::Stopping
+            | SandboxTaskState::Succeeded
+            | SandboxTaskState::Failed
+            | SandboxTaskState::Cancelled => {}
+        }
+    }
+
+    let active_leases = store
+        .as_ref()
+        .and_then(|s| {
+            s.list_active_leases(now_ms, fleet_store::is_local_pid_alive)
+                .ok()
+        })
+        .unwrap_or_default();
+    for lease in &active_leases {
+        if let Some(node) = telemetry.iter_mut().find(|b| b.name == lease.backend) {
+            node.used_jobs = node.used_jobs.saturating_add(1);
+            node.used_cpus = node.used_cpus.saturating_add(lease.cpus);
+            node.used_memory_mb = node.used_memory_mb.saturating_add(lease.memory_mb);
+        }
+        workloads.push(RunningWorkload {
+            job_id: format!("lease:{}", lease.id),
+            backend: lease.backend.clone(),
+            cpus: lease.cpus,
+            memory_mb: lease.memory_mb,
+            base_key: None,
+            capabilities: BTreeSet::new(),
+            portable: false,
+        });
+    }
+
+    let engine = SchedulerEngine::new(cfg.throughput.clone());
+    engine.snapshot_with_sizing(
+        now_ms,
+        &telemetry,
+        &workloads,
+        &job_classes,
+        queued_jobs,
+        sizing,
+    )
+}
+
+pub(crate) fn cmd_init(write: bool) -> Result<()> {
+    let mut cfg = FleetConfig::default();
+    if (probe_tool("hc") || probe_tool("herdr-core")) && cfg!(feature = "herdr") {
+        cfg.session_host.adapter = SessionHostAdapter::Herdr;
+        "hc".clone_into(&mut cfg.session_host.command);
+    } else {
+        cfg.session_host.adapter = SessionHostAdapter::Tmux;
+    }
+    let provider = if probe_tool("msb") {
+        SandboxProviderKind::Microsandbox
+    } else if probe_tool("docker") {
+        SandboxProviderKind::Docker
+    } else {
+        SandboxProviderKind::Local
+    };
+    let cpus =
+        u32::try_from(std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get))
+            .unwrap_or(4);
+    cfg.backends.insert(
+        "local".to_owned(),
+        BackendConfig {
+            provider,
+            cpus,
+            memory_mb: 16_384,
+            max_jobs: Some(4),
+            host_reserve_mb: 2_048,
+            ssh: None,
+            capabilities: if probe_tool("docker") {
+                vec!["docker".to_owned()]
+            } else {
+                Vec::new()
+            },
+            enabled: true,
+        },
+    );
+    let rendered = toml::to_string_pretty(&cfg)?;
+    if write {
+        let dest = default_config_path();
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &rendered)?;
+        println!("Wrote {}", dest.display());
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_status(json: bool) -> Result<()> {
+    let store = FleetStore::open(&default_db_path())?;
+    let jobs = store.list_open_jobs()?;
+    let tasks = store.list_sandbox_tasks()?;
+    let draining = store.draining_backends()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "jobs": jobs,
+                "sandbox_tasks": tasks,
+                "draining_backends": draining,
+            }))?
+        );
+    } else {
+        println!("Open agent jobs: {}", jobs.len());
+        for j in &jobs {
+            println!(
+                "  {} [{:?}] attempt={} epoch={} branch={} note={}",
+                j.id,
+                j.state,
+                j.attempt.0,
+                j.lease_epoch.0,
+                j.branch,
+                j.note.as_deref().unwrap_or("-"),
+            );
+        }
+        println!("Sandbox tasks: {}", tasks.len());
+        for t in &tasks {
+            println!(
+                "  {} [{:?}] attempt={} check={} backend={} exit={}",
+                t.id,
+                t.state,
+                t.attempt,
+                t.check_name,
+                t.backend.as_deref().unwrap_or("-"),
+                t.exit_code
+                    .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+            );
+        }
+        if !draining.is_empty() {
+            println!(
+                "Draining backends: {}",
+                draining.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_progress(id: &str, attempt: u64, epoch: u64, note: &str) -> Result<()> {
+    let mut store = FleetStore::open(&default_db_path())?;
+    let updated = store
+        .record_progress(
+            id,
+            AttemptId(attempt),
+            LeaseEpoch(epoch),
+            note,
+            SystemClock.now_ms(),
+        )
+        .context("attempt-fenced progress update rejected")?;
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "id": updated.id,
+            "attempt": updated.attempt.0,
+            "lease_epoch": updated.lease_epoch.0,
+            "note": updated.note,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn cmd_deliver(id: &str, attempt: u64, epoch: u64, proof: &str) -> Result<()> {
+    let mut store = FleetStore::open(&default_db_path())?;
+    let updated = store
+        .transition_job(
+            id,
+            JobState::Delivered,
+            AttemptId(attempt),
+            LeaseEpoch(epoch),
+            Some(proof),
+            SystemClock.now_ms(),
+        )
+        .context("attempt-fenced delivery rejected")?;
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "id": updated.id,
+            "state": updated.state,
+            "proof": updated.proof,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn cmd_lease_acquire(
+    backend: &str,
+    cpus: u32,
+    memory_mb: u64,
+    owner: &str,
+    ttl_secs: u64,
+    pid: Option<u32>,
+    json: bool,
+) -> Result<()> {
+    static LEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let store = FleetStore::open(&default_db_path())?;
+    let now_ms = SystemClock.now_ms();
+    let ttl_ms = i64::try_from(ttl_secs.max(1).saturating_mul(1000)).unwrap_or(900_000);
+    let seq = LEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lease_id = format!("lease-{now_ms}-{}-{seq}", std::process::id());
+    let record = fleet_store::LeaseRecord {
+        id: lease_id.clone(),
+        backend: backend.to_owned(),
+        cpus,
+        memory_mb,
+        owner: owner.to_owned(),
+        pid,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(ttl_ms),
+    };
+    store.acquire_lease(&record)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "lease_id": record.id,
+                "backend": record.backend,
+                "cpus": record.cpus,
+                "memory_mb": record.memory_mb,
+                "owner": record.owner,
+                "pid": record.pid,
+                "created_at_ms": record.created_at_ms,
+                "expires_at_ms": record.expires_at_ms,
+            }))?
+        );
+    } else {
+        println!("{lease_id}");
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_lease_release(lease_id: &str, json: bool) -> Result<()> {
+    let store = FleetStore::open(&default_db_path())?;
+    let released = store.release_lease(lease_id)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "lease_id": lease_id,
+                "released": released,
+            }))?
+        );
+    } else if released {
+        println!("Released lease {lease_id}");
+    } else {
+        println!("Lease {lease_id} not found (already released or expired)");
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_lease_ls(json: bool) -> Result<()> {
+    let store = FleetStore::open(&default_db_path())?;
+    let now_ms = SystemClock.now_ms();
+    let leases = store.list_active_leases(now_ms, fleet_store::is_local_pid_alive)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&leases)?);
+        return Ok(());
+    }
+    if leases.is_empty() {
+        println!("No active leases.");
+        return Ok(());
+    }
+    println!(
+        "{:<44} {:<10} {:>4} {:>8} {:<18} {:>8} {:>8}",
+        "LEASE_ID", "BACKEND", "CPUS", "MEM_MB", "OWNER", "PID", "TTL_S"
+    );
+    for l in &leases {
+        let rem_s = l.expires_at_ms.saturating_sub(now_ms).max(0) / 1000;
+        let pid_str = l.pid.map_or_else(|| "-".to_owned(), |p| p.to_string());
+        println!(
+            "{:<44} {:<10} {:>4} {:>8} {:<18} {:>8} {:>8}",
+            l.id, l.backend, l.cpus, l.memory_mb, l.owner, pid_str, rem_s
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_drain(backend: &str, draining: bool) -> Result<()> {
+    let store = FleetStore::open(&default_db_path())?;
+    store.set_backend_draining(backend, draining, SystemClock.now_ms())?;
+    let cfg = load_config_or_default();
+    let snap = build_live_snapshot(&cfg);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "backend": backend,
+            "draining": draining,
+            "rebalance_actions": snap.rebalance_actions,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn cmd_route(
+    cpus: u32,
+    memory_mb: u64,
+    base_key: Option<String>,
+    capabilities: Vec<String>,
+    fresh: bool,
+    json: bool,
+) -> Result<()> {
+    let cfg = load_config_or_default();
+    let max_age_ms = if fresh { 0 } else { 3_000 };
+    let snap = build_live_snapshot_with_max_age(&cfg, max_age_ms);
+    let backends: Vec<_> = snap.nodes.iter().map(|n| n.telemetry.clone()).collect();
+    let req = PlacementRequest {
+        cpus,
+        memory_mb,
+        base_key,
+        required_capabilities: capabilities.into_iter().collect::<BTreeSet<_>>(),
+        priority: Priority::Interactive,
+        queued_secs: 0,
+        pinned_backend: None,
+    };
+    let engine = SchedulerEngine::new(cfg.throughput);
+    let decision = engine.place(&backends, &req);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "decision": decision,
+                "nodes": snap.nodes,
+            }))?
+        );
+    } else {
+        match &decision.selected {
+            Some(name) => println!(
+                "SELECTED {name} (score={:.2}, warm_base={})",
+                decision.score.unwrap_or(0.0),
+                decision.warm_base_hit
+            ),
+            None => println!("NO BACKEND AVAILABLE"),
+        }
+        for (name, reason) in &decision.rejections {
+            println!("  rejected {name}: {reason}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_signal(session_id: &str, kind: &str, detail: &str) -> Result<()> {
+    let cfg = load_config_or_default();
+    let signal = match kind {
+        "timebox" => FleetSignal::TimeboxWarning {
+            pct_elapsed: 75,
+            remaining_secs: 300,
+        },
+        "quota" => FleetSignal::QuotaHandoff {
+            account: "current".to_owned(),
+            reason: detail.to_owned(),
+        },
+        "wake" => FleetSignal::EventWake {
+            event_id: format!("ev-{}", SystemClock.now_ms()),
+            summary: detail.to_owned(),
+        },
+        "stall" => FleetSignal::StallNudge {
+            reason: detail.to_owned(),
+            repeated_count: 3,
+        },
+        "drain" => FleetSignal::HostDraining {
+            backend: detail.to_owned(),
+            grace_secs: 60,
+        },
+        other => {
+            anyhow::bail!("unknown signal kind '{other}'; choose timebox|quota|wake|stall|drain")
+        }
+    };
+    let host: Box<dyn SessionHost> = build_session_host(&cfg);
+    host.send_signal(session_id, &signal)?;
+    println!("Sent signal {:?} to {session_id} via {}", kind, host.name());
+    Ok(())
+}
+
+pub(crate) fn build_session_host(cfg: &FleetConfig) -> Box<dyn SessionHost> {
+    match cfg.session_host.adapter {
+        SessionHostAdapter::Json if !cfg.session_host.command.is_empty() => {
+            Box::new(JsonSessionHost::new(cfg.session_host.command.clone()))
+        }
+        #[cfg(feature = "herdr")]
+        SessionHostAdapter::Herdr => Box::new(fleet_host_herdr::HerdrSessionHost::from_config(
+            cfg.session_host.extra_path.clone(),
+            cfg.session_host.bot_state_path.as_deref(),
+        )),
+        _ => Box::new(TmuxSessionHost::default()),
+    }
+}
+
+pub(crate) struct JobRunOpts {
+    pub(crate) id: Option<String>,
+    pub(crate) repo: Option<String>,
+    pub(crate) check: Option<String>,
+    pub(crate) backend_override: Option<String>,
+    pub(crate) workdir: Option<String>,
+    pub(crate) base_key: Option<String>,
+    pub(crate) cache_key: Option<String>,
+    pub(crate) capabilities: BTreeSet<String>,
+    pub(crate) cpus: u32,
+    pub(crate) memory_mb: u64,
+    pub(crate) timeout_secs: u64,
+    pub(crate) auto_size: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) json: bool,
+    pub(crate) command: Vec<String>,
+}
+
+pub(crate) fn resolve_auto_size(
+    store: &FleetStore,
+    repo: &str,
+    check_name: &str,
+    cpus: u32,
+    memory_mb: u64,
+) -> (u32, u64, bool) {
+    let Ok(samples) = store.recent_resource_samples(repo, check_name, 50) else {
+        return (cpus, memory_mb, false);
+    };
+    match recommend_sizing(cpus, memory_mb, &samples) {
+        SizingVerdict::Oversized {
+            recommended_memory_mb,
+            recommended_cpus,
+            ..
+        }
+        | SizingVerdict::Undersized {
+            recommended_memory_mb,
+            recommended_cpus,
+            ..
+        } => (recommended_cpus, recommended_memory_mb, true),
+        SizingVerdict::WellSized | SizingVerdict::InsufficientData => (cpus, memory_mb, false),
+    }
+}
+
+struct JobRunReport<'a> {
+    done: &'a SandboxTaskRecord,
+    backend: &'a str,
+    auto_sized: bool,
+    cached: bool,
+    wall_ms: u64,
+    sample: Option<&'a fleet_core::scheduler::ResourceSample>,
+    json: bool,
+}
+
+fn emit_job_run_result(rep: &JobRunReport<'_>) -> Result<()> {
+    if rep.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": rep.done.id,
+                "repo": rep.done.repo,
+                "check": rep.done.check_name,
+                "backend": rep.backend,
+                "cpus": rep.done.cpus,
+                "memory_mb": rep.done.memory_mb,
+                "auto_sized": rep.auto_sized,
+                "cached": rep.cached,
+                "exit_code": rep.done.exit_code,
+                "wall_ms": rep.wall_ms,
+                "sample": rep.sample,
+            }))?
+        );
+    } else {
+        if let Some(stdout) = &rep.done.stdout
+            && !stdout.is_empty()
+        {
+            print!("{stdout}");
+        }
+        if let Some(stderr) = &rep.done.stderr
+            && !stderr.is_empty()
+        {
+            eprint!("{stderr}");
+        }
+    }
+    let code = rep.done.exit_code.unwrap_or(1);
+    if code != 0 {
+        anyhow::bail!(
+            "sandbox command on '{}' exited with code {code}",
+            rep.backend
+        );
+    }
+    Ok(())
+}
+
+fn format_rejections(rejections: &[(String, String)]) -> String {
+    if rejections.is_empty() {
+        "no eligible backend telemetry".to_owned()
+    } else {
+        rejections
+            .iter()
+            .map(|(b, r)| format!("{b}: {r}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+fn select_job_backend(
+    backend_override: Option<&str>,
+    backends_cfg: &BTreeMap<String, BackendConfig>,
+    telemetry: &[fleet_core::scheduler::BackendTelemetry],
+    scheduler: &SchedulerEngine,
+    req: &PlacementRequest,
+) -> Result<fleet_core::scheduler::PlacementDecision> {
+    if let Some(explicit) = backend_override
+        && !backends_cfg.contains_key(explicit)
+    {
+        anyhow::bail!("unknown backend '{explicit}'");
+    }
+    let decision = scheduler.place(telemetry, req);
+    if decision.selected.is_none() {
+        anyhow::bail!(
+            "no backend admitted job ({})",
+            format_rejections(&decision.rejections)
+        );
+    }
+    Ok(decision)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fast_cache_hit(
+    store: &FleetStore,
+    opts: &JobRunOpts,
+    repo_name: &str,
+    check_name: &str,
+    eff_cpus: u32,
+    eff_mem_mb: u64,
+    auto_sized: bool,
+    started: std::time::Instant,
+) -> Result<bool> {
+    let Some(digest) = opts.cache_key.as_deref() else {
+        return Ok(false);
+    };
+    let Some(hit) = store.get_check_cache(repo_name, check_name, digest)? else {
+        return Ok(false);
+    };
+    let backend_label = format!("cache:{}", hit.backend);
+    let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let synthetic = SandboxTaskRecord {
+        id: opts
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("cache-{}", SystemClock.now_ms())),
+        repo: repo_name.to_owned(),
+        check_name: check_name.to_owned(),
+        command: opts.command.clone(),
+        cpus: eff_cpus,
+        memory_mb: eff_mem_mb,
+        state: SandboxTaskState::Succeeded,
+        backend: Some(backend_label.clone()),
+        sandbox_name: None,
+        attempt: 0,
+        exit_code: Some(0),
+        stdout: Some(hit.stdout),
+        stderr: Some(String::new()),
+        created_at_ms: SystemClock.now_ms(),
+        updated_at_ms: SystemClock.now_ms(),
+    };
+    emit_job_run_result(&JobRunReport {
+        done: &synthetic,
+        backend: &backend_label,
+        auto_sized,
+        cached: true,
+        wall_ms,
+        sample: None,
+        json: opts.json,
+    })?;
+    Ok(true)
+}
+
+fn resolve_repo_name(opts: &JobRunOpts) -> String {
+    opts.repo.clone().unwrap_or_else(|| {
+        opts.workdir
+            .as_deref()
+            .and_then(|w| {
+                Path::new(w)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            })
+            .unwrap_or_else(|| "repo".to_owned())
+    })
+}
+
+pub(crate) fn build_sandbox_provider(chosen_cfg: &BackendConfig) -> Box<dyn SandboxProvider> {
+    match &chosen_cfg.ssh {
+        Some(ssh_host) => Box::new(SshDirSandboxProvider::new(
+            ssh_host.clone(),
+            ssh_control_dir(),
+        )),
+        None => Box::new(LocalDirSandboxProvider::new(
+            default_state_dir().join("sandboxes"),
+        )),
+    }
+}
+
+fn interactive_placement_request(
+    cpus: u32,
+    memory_mb: u64,
+    base_key: Option<String>,
+    required_capabilities: BTreeSet<String>,
+    pinned_backend: Option<String>,
+) -> PlacementRequest {
+    PlacementRequest {
+        cpus,
+        memory_mb,
+        base_key,
+        required_capabilities,
+        priority: Priority::Interactive,
+        queued_secs: 0,
+        pinned_backend,
+    }
+}
+
+pub(crate) fn is_local_only_workdir(
+    workdir: &str,
+    home_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    local_only_paths: &[String],
+) -> bool {
+    let trimmed = workdir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("~/.cache/") || trimmed == "~/.cache" {
+        return false;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        home_dir.map_or_else(|| PathBuf::from(trimmed), |h| h.join(rest))
+    } else if trimmed == "~" {
+        home_dir.map_or_else(|| PathBuf::from(trimmed), Path::to_path_buf)
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_relative() {
+            cwd.map_or(p, |c| c.join(trimmed))
+        } else {
+            p
+        }
+    };
+    let resolved = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+    let as_str = resolved.to_string_lossy();
+    if as_str.contains("/.cache/") || as_str.ends_with("/.cache") {
+        return false;
+    }
+    if as_str.contains("/.worktrees/") || as_str.ends_with("/.worktrees") {
+        return true;
+    }
+    for raw_prefix in local_only_paths {
+        let p = raw_prefix.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let expanded_prefix = if let Some(rest) = p.strip_prefix("~/") {
+            match home_dir {
+                Some(h) => h.join(rest),
+                None => continue,
+            }
+        } else if p == "~" {
+            match home_dir {
+                Some(h) => h.to_path_buf(),
+                None => continue,
+            }
+        } else {
+            PathBuf::from(p)
+        };
+        let resolved_prefix = std::fs::canonicalize(&expanded_prefix).unwrap_or(expanded_prefix);
+        if resolved.starts_with(&resolved_prefix) && resolved.exists() {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_local_backend_name(backends_cfg: &BTreeMap<String, BackendConfig>) -> Option<String> {
+    backends_cfg
+        .iter()
+        .find(|(_, b)| b.ssh.is_none() && b.enabled)
+        .map(|(name, _)| name.clone())
+}
+
+pub(crate) fn resolve_job_backend_override(
+    explicit_backend: Option<&str>,
+    workdir: Option<&str>,
+    backends_cfg: &BTreeMap<String, BackendConfig>,
+    home_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    local_only_paths: &[String],
+) -> (Option<String>, Option<String>) {
+    if let Some(explicit) = explicit_backend {
+        return (Some(explicit.to_owned()), None);
+    }
+    let Some(wd) = workdir else {
+        return (None, None);
+    };
+    if !is_local_only_workdir(wd, home_dir, cwd, local_only_paths) {
+        return (None, None);
+    }
+    if let Some(name) = find_local_backend_name(backends_cfg) {
+        let notice = format!(
+            "local-only workdir detected; routing to {name} (use ~/.cache/... for remote hosts)"
+        );
+        return (Some(name), Some(notice));
+    }
+    (None, None)
+}
+
+fn validate_dry_run_workdir(
+    workdir: Option<&str>,
+    chosen_name: &str,
+    chosen_cfg: &BackendConfig,
+    backends_cfg: &BTreeMap<String, BackendConfig>,
+    local_only_paths: &[String],
+) -> Result<()> {
+    let Some(wd) = workdir else {
+        return Ok(());
+    };
+    let trimmed = wd.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--workdir must not be empty");
+    }
+    let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    if chosen_cfg.ssh.is_none() {
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if !expanded.is_dir() {
+            anyhow::bail!("local workdir does not exist: {}", expanded.display());
+        }
+    } else if is_local_only_workdir(
+        trimmed,
+        home_dir.as_deref(),
+        cwd.as_deref(),
+        local_only_paths,
+    ) {
+        let local_hint = find_local_backend_name(backends_cfg).map_or_else(
+            || "--backend <local-backend>".to_owned(),
+            |n| format!("--backend {n}"),
+        );
+        anyhow::bail!(
+            "remote backend '{chosen_name}' cannot access local-only workdir '{trimmed}' (use a path present on remote nodes, e.g. ~/.cache/..., or pass {local_hint})"
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_job_dry_run(
+    opts: &JobRunOpts,
+    repo_name: &str,
+    check_name: &str,
+    chosen_name: &str,
+    decision: &fleet_core::scheduler::PlacementDecision,
+    eff_cpus: u32,
+    eff_mem_mb: u64,
+    auto_sized: bool,
+) -> Result<()> {
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": true,
+                "repo": repo_name,
+                "check": check_name,
+                "selected_backend": chosen_name,
+                "score": decision.score,
+                "warm_base_hit": decision.warm_base_hit,
+                "cpus": eff_cpus,
+                "memory_mb": eff_mem_mb,
+                "auto_sized": auto_sized,
+                "required_capabilities": opts.capabilities,
+                "workdir": opts.workdir,
+                "command": opts.command,
+                "rejections": decision.rejections,
+            }))?
+        );
+    } else {
+        let caps_list: Vec<&str> = opts.capabilities.iter().map(String::as_str).collect();
+        println!(
+            "DRY-RUN selected={chosen_name} score={:.2} cpus={eff_cpus} memory_mb={eff_mem_mb} caps=[{}] workdir={} cmd={}",
+            decision.score.unwrap_or(0.0),
+            caps_list.join(","),
+            opts.workdir.as_deref().unwrap_or("."),
+            opts.command.join(" "),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_reserved_job(
+    store: &mut FleetStore,
+    opts: JobRunOpts,
+    repo_name: &str,
+    check_name: &str,
+    chosen_name: &str,
+    chosen_cfg: &BackendConfig,
+    reserved_task: SandboxTaskRecord,
+    scheduler: &SchedulerEngine,
+    auto_sized: bool,
+    started: std::time::Instant,
+) -> Result<()> {
+    let provider = build_sandbox_provider(chosen_cfg);
+    let engine = JobEngine::new(provider.as_ref(), scheduler, &SystemClock);
+    let done = engine.run_reserved_task(
+        store,
+        reserved_task,
+        "local",
+        opts.workdir,
+        opts.cache_key.as_deref(),
+        opts.base_key.as_deref(),
+        Duration::from_secs(opts.timeout_secs.max(1)),
+    )?;
+    let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let latest_sample = store
+        .recent_resource_samples(repo_name, check_name, 1)
+        .ok()
+        .and_then(|mut v| v.pop());
+    let cached = done
+        .backend
+        .as_deref()
+        .is_some_and(|b| b.starts_with("cache:"));
+
+    emit_job_run_result(&JobRunReport {
+        done: &done,
+        backend: chosen_name,
+        auto_sized,
+        cached,
+        wall_ms,
+        sample: latest_sample.as_ref(),
+        json: opts.json,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
+    let started = std::time::Instant::now();
+    let cfg = load_config_or_default();
+    let backends_cfg = configured_backends_or_local(&cfg);
+    let repo_name = resolve_repo_name(&opts);
+    let check_name = opts.check.clone().unwrap_or_else(|| "adhoc".to_owned());
+
+    let (eff_cpus, eff_mem_mb, auto_sized) = if opts.auto_size {
+        FleetStore::open(&default_db_path()).map_or((opts.cpus, opts.memory_mb, false), |s| {
+            resolve_auto_size(&s, &repo_name, &check_name, opts.cpus, opts.memory_mb)
+        })
+    } else {
+        (opts.cpus, opts.memory_mb, false)
+    };
+
+    let snap = build_live_snapshot_with_max_age(&cfg, 3_000);
+    let telemetry: Vec<_> = snap.nodes.into_iter().map(|n| n.telemetry).collect();
+    let scheduler = SchedulerEngine::new(cfg.throughput.clone());
+    let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    let (effective_backend_override, guard_notice) = resolve_job_backend_override(
+        opts.backend_override.as_deref(),
+        opts.workdir.as_deref(),
+        &backends_cfg,
+        home_dir.as_deref(),
+        cwd.as_deref(),
+        &cfg.throughput.local_only_paths,
+    );
+    if let Some(notice) = guard_notice {
+        eprintln!("{notice}");
+    }
+    let req = interactive_placement_request(
+        eff_cpus,
+        eff_mem_mb,
+        opts.base_key.clone(),
+        opts.capabilities.clone(),
+        effective_backend_override.clone(),
+    );
+
+    if opts.dry_run {
+        let decision = select_job_backend(
+            effective_backend_override.as_deref(),
+            &backends_cfg,
+            &telemetry,
+            &scheduler,
+            &req,
+        )?;
+        let chosen_name = decision
+            .selected
+            .clone()
+            .context("no backend admitted job")?;
+        let chosen_cfg = backends_cfg
+            .get(&chosen_name)
+            .context("selected backend missing from config")?;
+        validate_dry_run_workdir(
+            opts.workdir.as_deref(),
+            &chosen_name,
+            chosen_cfg,
+            &backends_cfg,
+            &cfg.throughput.local_only_paths,
+        )?;
+        return emit_job_dry_run(
+            &opts,
+            &repo_name,
+            &check_name,
+            &chosen_name,
+            &decision,
+            eff_cpus,
+            eff_mem_mb,
+            auto_sized,
+        );
+    }
+
+    let mut store = FleetStore::open(&default_db_path())?;
+    if try_fast_cache_hit(
+        &store,
+        &opts,
+        &repo_name,
+        &check_name,
+        eff_cpus,
+        eff_mem_mb,
+        auto_sized,
+        started,
+    )? {
+        return Ok(());
+    }
+
+    // Atomically place and reserve a Starting slot inside a BEGIN IMMEDIATE transaction
+    // so concurrent processes stripe cleanly across hosts and never oversubscribe max_jobs.
+    let now_ms = SystemClock.now_ms();
+    let task_id = opts
+        .id
+        .clone()
+        .unwrap_or_else(|| format!("run-{now_ms}-{}", std::process::id()));
+    let mut task = SandboxTaskRecord {
+        id: task_id,
+        repo: repo_name.clone(),
+        check_name: check_name.clone(),
+        command: opts.command.clone(),
+        cpus: eff_cpus,
+        memory_mb: eff_mem_mb,
+        state: SandboxTaskState::Queued,
+        backend: None,
+        sandbox_name: None,
+        attempt: 0,
+        exit_code: None,
+        stdout: None,
+        stderr: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let decision = store.reserve_sandbox_task(&mut task, &telemetry, |live_backends| {
+        if let Some(pinned) = effective_backend_override.as_deref()
+            && !backends_cfg.contains_key(pinned)
+        {
+            return fleet_core::scheduler::PlacementDecision {
+                selected: None,
+                score: None,
+                warm_base_hit: false,
+                rejections: vec![(pinned.to_owned(), "unknown backend".to_owned())],
+            };
+        }
+        scheduler.place(live_backends, &req)
+    })?;
+    let Some(chosen_name) = decision.selected.clone() else {
+        let reasons = decision
+            .rejections
+            .iter()
+            .map(|(n, r)| format!("{n}: {r}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!("no backend admitted job ({reasons})");
+    };
+    let chosen_cfg = backends_cfg
+        .get(&chosen_name)
+        .context("selected backend missing from config")?;
+    if let Err(err) = validate_dry_run_workdir(
+        opts.workdir.as_deref(),
+        &chosen_name,
+        chosen_cfg,
+        &backends_cfg,
+        &cfg.throughput.local_only_paths,
+    ) {
+        task.state = SandboxTaskState::Failed;
+        task.stderr = Some(err.to_string());
+        task.updated_at_ms = SystemClock.now_ms();
+        let _ = store.update_sandbox_task(&task);
+        return Err(err);
+    }
+
+    execute_reserved_job(
+        &mut store,
+        opts,
+        &repo_name,
+        &check_name,
+        &chosen_name,
+        chosen_cfg,
+        task,
+        &scheduler,
+        auto_sized,
+        started,
+    )
+}
+
+pub(crate) fn cmd_sizing(repo_filter: Option<&str>, json: bool) -> Result<()> {
+    let store = FleetStore::open(&default_db_path())?;
+    let reports = collect_sizing_reports(&store, repo_filter);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+        return Ok(());
+    }
+    if reports.is_empty() {
+        println!("No resource samples recorded yet.");
+        return Ok(());
+    }
+    for r in &reports {
+        let verdict_str = match &r.verdict {
+            SizingVerdict::WellSized => "well-sized".to_owned(),
+            SizingVerdict::InsufficientData => {
+                format!("insufficient-data ({}/5 samples)", r.sample_count)
+            }
+            SizingVerdict::Oversized {
+                recommended_memory_mb,
+                recommended_cpus,
+                reclaimable_memory_mb,
+            } => format!(
+                "OVERSIZED -> recommend {recommended_cpus}c/{recommended_memory_mb}MB (reclaim {reclaimable_memory_mb}MB)"
+            ),
+            SizingVerdict::Undersized {
+                recommended_memory_mb,
+                recommended_cpus,
+                oom_events,
+            } => format!(
+                "UNDERSIZED (ooms={oom_events}) -> promote to {recommended_cpus}c/{recommended_memory_mb}MB"
+            ),
+        };
+        println!(
+            "{}/{} n={} cfg={}c/{}MB p50={}MB p95={}MB max={}MB p95_cpu={:.2} p50_dur={}s => {}",
+            r.repo,
+            r.check_name,
+            r.sample_count,
+            r.configured_cpus,
+            r.configured_memory_mb,
+            r.p50_memory_mb,
+            r.p95_memory_mb,
+            r.max_memory_mb,
+            r.p95_cpus,
+            r.p50_duration_secs,
+            verdict_str,
+        );
+    }
+    Ok(())
+}
+
+struct TaskHistorySummary {
+    total: u64,
+    succeeded: u64,
+    failed: u64,
+    waste_secs: u64,
+    p50_dur: u64,
+    p90_dur: u64,
+    host_counts: BTreeMap<String, u64>,
+}
+
+fn summarize_task_history(tasks: &[SandboxTaskRecord]) -> TaskHistorySummary {
+    let mut total = 0_u64;
+    let mut succeeded = 0_u64;
+    let mut failed = 0_u64;
+    let mut waste_secs = 0_u64;
+    let mut host_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut durations: Vec<u64> = Vec::new();
+    for t in tasks {
+        total += 1;
+        if let Some(b) = &t.backend {
+            *host_counts.entry(b.clone()).or_insert(0) += 1;
+        }
+        let dur_s = u64::try_from(t.updated_at_ms.saturating_sub(t.created_at_ms).max(0) / 1000)
+            .unwrap_or(0);
+        match t.state {
+            SandboxTaskState::Succeeded => {
+                succeeded += 1;
+                durations.push(dur_s);
+            }
+            SandboxTaskState::Failed => {
+                failed += 1;
+                waste_secs = waste_secs.saturating_add(dur_s);
+                durations.push(dur_s);
+            }
+            SandboxTaskState::Queued
+            | SandboxTaskState::Starting
+            | SandboxTaskState::Running
+            | SandboxTaskState::Stopping
+            | SandboxTaskState::Cancelled => {}
+        }
+    }
+    durations.sort_unstable();
+    let p50_dur = durations.get(durations.len() / 2).copied().unwrap_or(0);
+    let p90_dur = durations
+        .get(
+            ((durations.len() * 90).div_ceil(100))
+                .saturating_sub(1)
+                .min(durations.len().saturating_sub(1)),
+        )
+        .copied()
+        .unwrap_or(0);
+    TaskHistorySummary {
+        total,
+        succeeded,
+        failed,
+        waste_secs,
+        p50_dur,
+        p90_dur,
+        host_counts,
+    }
+}
+
+pub(crate) fn cmd_throughput(json: bool) -> Result<()> {
+    let cfg = load_config_or_default();
+    let snap = build_live_snapshot(&cfg);
+    let store = FleetStore::open(&default_db_path())?;
+    let tasks = store.list_sandbox_tasks()?;
+    let hist = summarize_task_history(&tasks);
+    let reclaimable_mb: u64 = snap
+        .sizing
+        .iter()
+        .map(|s| match s.verdict {
+            SizingVerdict::Oversized {
+                reclaimable_memory_mb,
+                ..
+            } => reclaimable_memory_mb,
+            _ => 0,
+        })
+        .sum();
+    let (cache_entries, cache_hits, cache_saved_ms) =
+        store.check_cache_stats().unwrap_or((0, 0, 0));
+    let near_oom_profiles: Vec<String> = snap
+        .sizing
+        .iter()
+        .filter(|s| {
+            s.configured_memory_mb > 0
+                && s.p95_memory_mb.saturating_mul(100) >= s.configured_memory_mb.saturating_mul(85)
+        })
+        .map(|s| {
+            format!(
+                "{}/{} (p95={}MB / cfg={}MB)",
+                s.repo, s.check_name, s.p95_memory_mb, s.configured_memory_mb
+            )
+        })
+        .collect();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "summary": snap.summary,
+                "tasks": {
+                    "total": hist.total,
+                    "succeeded": hist.succeeded,
+                    "failed": hist.failed,
+                    "waste_secs": hist.waste_secs,
+                    "p50_duration_secs": hist.p50_dur,
+                    "p90_duration_secs": hist.p90_dur,
+                    "by_backend": hist.host_counts,
+                },
+                "check_cache": {
+                    "entries": cache_entries,
+                    "hits": cache_hits,
+                    "saved_ms": cache_saved_ms,
+                },
+                "near_oom_profiles": near_oom_profiles,
+                "reclaimable_memory_mb": reclaimable_mb,
+                "sizing": snap.sizing,
+                "rebalance_actions": snap.rebalance_actions,
+                "nodes": snap.nodes,
+            }))?
+        );
+        return Ok(());
+    }
+
+    print_snapshot(&snap, false)?;
+    println!(
+        "Tasks: total={} succeeded={} failed={} waste={}s p50={}s p90={}s",
+        hist.total, hist.succeeded, hist.failed, hist.waste_secs, hist.p50_dur, hist.p90_dur
+    );
+    if cache_entries > 0 || cache_hits > 0 {
+        println!("Check cache: entries={cache_entries} hits={cache_hits} saved={cache_saved_ms}ms");
+    }
+    if !near_oom_profiles.is_empty() {
+        println!(
+            "Near-OOM risk (>=85% RAM): {}",
+            near_oom_profiles.join(", ")
+        );
+    }
+    if !hist.host_counts.is_empty() {
+        let shares: Vec<String> = hist
+            .host_counts
+            .iter()
+            .map(|(h, c)| format!("{h}={c}"))
+            .collect();
+        println!("Placement distribution: {}", shares.join(" "));
+    }
+    if reclaimable_mb > 0 {
+        println!("Auto-sizing reclaimable RAM across profiles: {reclaimable_mb} MB");
+    }
+    for action in &snap.rebalance_actions {
+        println!("  rebalance: {action:?}");
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_measure(command: &[String]) -> Result<()> {
+    let argv: Vec<&str> = command.iter().map(String::as_str).collect();
+    let out = Transport::Local.run(&argv, None, None, Duration::from_secs(3600))?;
+    if !out.stdout.is_empty() {
+        print!("{}", out.stdout);
+    }
+    if !out.stderr.is_empty() {
+        eprint!("{}", out.stderr);
+        if !out.stderr.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    eprintln!(
+        "__FLEET_METRICS__={}",
+        serde_json::json!({
+            "peak_memory_mb": out.peak_memory_mb,
+            "peak_cpus": out.peak_cpus,
+            "duration_ms": out.duration_ms,
+        })
+    );
+    std::process::exit(out.code);
+}
+
+pub(crate) fn cmd_job_ls(json: bool) -> Result<()> {
+    let store = FleetStore::open(&default_db_path())?;
+    let tasks = store.list_sandbox_tasks()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&tasks)?);
+    } else {
+        for t in &tasks {
+            println!(
+                "{}\t{:?}\tattempt={}\tbackend={}\texit={}",
+                t.id,
+                t.state,
+                t.attempt,
+                t.backend.as_deref().unwrap_or("-"),
+                t.exit_code
+                    .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reconcile_orphan_sessions(host: &dyn SessionHost) -> usize {
+    match host.attach_orphans(None) {
+        Ok(repaired) => {
+            for s in &repaired {
+                println!(
+                    "Auto-attached orphan session {} (parent={}) -> space={} tab={} name={}",
+                    s.id,
+                    s.parent_id.as_deref().unwrap_or("-"),
+                    s.workspace_id().unwrap_or("-"),
+                    s.tab_id().unwrap_or("-"),
+                    if s.label.is_empty() { "-" } else { &s.label },
+                );
+            }
+            repaired.len()
+        }
+        Err(err) => {
+            eprintln!("fleet serve: orphan reconciliation warning: {err}");
+            0
+        }
+    }
+}
+
+const ZOMBIE_REAP_MIN_AGE_MS: i64 = 60_000;
+
+fn local_proc_has_cmdline_substr(needle: &str) -> bool {
+    let my_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true; // fail safe: never reap when /proc is unreadable
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+        if cmdline.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a sandbox task's OS process is definitively dead (`Some(true)` = dead,
+/// `Some(false)` = alive, `None` = indeterminate probe error, never reap).
+fn probe_sandbox_process_dead(
+    backend_cfg: &BackendConfig,
+    needle: &str,
+    control_dir: &Path,
+) -> Option<bool> {
+    if let Some(ssh_host) = backend_cfg.ssh.as_deref() {
+        let transport = Transport::Ssh {
+            host: ssh_host.to_owned(),
+            control_dir: control_dir.to_path_buf(),
+            extra_opts: Vec::new(),
+        };
+        let escaped = needle.replace('\'', "'\\''");
+        let cmd = format!(
+            "if ps -eo args= | grep -F '{escaped}' | grep -v grep >/dev/null 2>&1; then echo ALIVE; else echo DEAD; fi"
+        );
+        let out = transport
+            .run(&["sh", "-c", &cmd], None, None, Duration::from_secs(6))
+            .ok()?;
+        if out.code != 0 {
+            return None;
+        }
+        match out.stdout.trim() {
+            "DEAD" => Some(true),
+            "ALIVE" => Some(false),
+            _ => None,
+        }
+    } else {
+        Some(!local_proc_has_cmdline_substr(needle))
+    }
+}
+
+fn cleanup_sandbox_dir(
+    backend_cfg: &BackendConfig,
+    sandbox_name: &str,
+    state_dir: &Path,
+    control_dir: &Path,
+) {
+    if sandbox_name.is_empty()
+        || !sandbox_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return;
+    }
+    if let Some(ssh_host) = backend_cfg.ssh.as_deref() {
+        let transport = Transport::Ssh {
+            host: ssh_host.to_owned(),
+            control_dir: control_dir.to_path_buf(),
+            extra_opts: Vec::new(),
+        };
+        let cmd = format!("rm -rf \"$HOME/.local/state/fleet/sandboxes/{sandbox_name}\"");
+        let _ = transport.run(&["sh", "-c", &cmd], None, None, Duration::from_secs(6));
+    } else {
+        let _ = std::fs::remove_dir_all(state_dir.join("sandboxes").join(sandbox_name));
+    }
+}
+
+pub(crate) fn reap_dead_running_tasks(
+    cfg: &FleetConfig,
+    store: &mut FleetStore,
+    state_dir: &Path,
+    control_dir: &Path,
+    min_age_ms: i64,
+) -> Result<Vec<String>> {
+    let now_ms = SystemClock.now_ms();
+    let backends_cfg = configured_backends_or_local(cfg);
+    let tasks = store.list_sandbox_tasks()?;
+    let mut reaped = Vec::new();
+    for mut task in tasks {
+        if !matches!(
+            task.state,
+            SandboxTaskState::Starting | SandboxTaskState::Running | SandboxTaskState::Stopping
+        ) {
+            continue;
+        }
+        if now_ms.saturating_sub(task.updated_at_ms) < min_age_ms {
+            continue;
+        }
+        let Some(backend_name) = task.backend.clone() else {
+            continue;
+        };
+        let Some(target_cfg) = backends_cfg.get(&backend_name) else {
+            continue;
+        };
+        let sandbox_name = task
+            .sandbox_name
+            .clone()
+            .unwrap_or_else(|| format!("job-{}-a{}", task.id, task.attempt.max(1)));
+        if probe_sandbox_process_dead(target_cfg, &sandbox_name, control_dir) == Some(true) {
+            cleanup_sandbox_dir(target_cfg, &sandbox_name, state_dir, control_dir);
+            task.state = SandboxTaskState::Failed;
+            task.stderr = Some(format!(
+                "reaped: sandbox process exited or lost on backend {backend_name}"
+            ));
+            task.updated_at_ms = now_ms;
+            store.update_sandbox_task(&task)?;
+            reaped.push(task.id);
+        }
+    }
+    Ok(reaped)
+}
+
+pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()> {
+    let cfg = load_config_or_default();
+    let state_dir = default_state_dir();
+    let control_dir = ssh_control_dir();
+    let host = build_session_host(&cfg);
+    let mut watch_engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
+    let mut store = FleetStore::open(&default_db_path())?;
+    let mut ticks = 0_u64;
+    loop {
+        let _ = reconcile_orphan_sessions(host.as_ref());
+        match reap_dead_running_tasks(
+            &cfg,
+            &mut store,
+            &state_dir,
+            &control_dir,
+            ZOMBIE_REAP_MIN_AGE_MS,
+        ) {
+            Ok(reaped) if !reaped.is_empty() => {
+                println!("Reaped dead sandbox tasks: {}", reaped.join(", "));
+            }
+            Err(err) => {
+                eprintln!("fleet serve: zombie reaper warning: {err}");
+            }
+            Ok(_) => {}
+        }
+        match store.reap_stale_leases(SystemClock.now_ms(), fleet_store::is_local_pid_alive) {
+            Ok(reaped) if !reaped.is_empty() => {
+                println!("Reaped stale leases: {}", reaped.join(", "));
+            }
+            Err(err) => {
+                eprintln!("fleet serve: lease reaper warning: {err}");
+            }
+            Ok(_) => {}
+        }
+        for ev in watch_engine.poll_once(&mut store)? {
+            println!(
+                "Watch {} -> {} (session={} woke={} label_cleared={})",
+                ev.watch_id, ev.state, ev.session_id, ev.woke, ev.label_cleared
+            );
+        }
+        // Keep telemetry cache warm for CLI routing/top calls without hijacking CLI-owned jobs.
+        let _ = build_live_snapshot(&cfg);
+        ticks += 1;
+        if max_ticks.is_some_and(|limit| ticks >= limit) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(interval_secs.max(1)));
+    }
+    Ok(())
+}
+
+pub(crate) fn print_snapshot(snap: &fleet_scheduler::FleetSnapshot, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(snap)?);
+    } else {
+        println!(
+            "flow={} bottleneck={:?} backends={}/{} queued={} stuck={}",
+            snap.summary.flow_score,
+            snap.summary.bottleneck,
+            snap.summary.online_backends,
+            snap.summary.total_backends,
+            snap.summary.queued_jobs,
+            snap.summary.stuck_jobs,
+        );
+        for node in &snap.nodes {
+            println!(
+                "  {} [{:?}{}] cpu={:.1}% avail={}MB disk={}GB psi(c={:.1}% m={:.1}% io={:.1}%) rtt={}ms temp={}",
+                node.telemetry.name,
+                node.health,
+                if node.telemetry.is_draining() {
+                    ",DRAINING"
+                } else {
+                    ""
+                },
+                node.telemetry.cpu_pct,
+                node.telemetry.available_memory_mb,
+                node.telemetry.disk_free_mb / 1024,
+                node.telemetry.cpu_pressure,
+                node.telemetry.memory_pressure,
+                node.telemetry.io_pressure,
+                node.telemetry.ssh_rtt_ms.unwrap_or(0),
+                node.telemetry.temp_c.map_or_else(
+                    || "-".to_owned(),
+                    |t| {
+                        node.telemetry
+                            .temp_crit_c
+                            .map_or_else(|| format!("{t:.0}C"), |crit| format!("{t:.0}/{crit:.0}C"))
+                    }
+                ),
+            );
+        }
+        if !snap.rebalance_actions.is_empty() {
+            println!("Rebalance actions: {}", snap.rebalance_actions.len());
+        }
+    }
+    Ok(())
+}
+
+const RUNNER_UNITS: [&str; 3] = [
+    "github-runners-light.service",
+    "github-runners-med.service",
+    "github-runners.service",
+];
+
+const LEGACY_RUNNER_UNITS: [&str; 3] = [
+    "job-github-runners-light.service",
+    "job-github-runners-med.service",
+    "job-github-runners.service",
+];
+
+fn probe_systemd_user_unit(unit: &str) -> String {
+    match Command::new("systemctl")
+        .args(["--user", "is-active", unit])
+        .output()
+    {
+        Ok(out) => {
+            let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if state.is_empty() {
+                "unknown".to_owned()
+            } else {
+                state
+            }
+        }
+        Err(_) => "unavailable".to_owned(),
+    }
+}
+
+pub(crate) fn evaluate_github_runners(
+    gh_actions_exists: bool,
+    unit_files_present: bool,
+    unit_states: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    let runner_host = gh_actions_exists || unit_files_present;
+    let healthy = !runner_host
+        || RUNNER_UNITS
+            .iter()
+            .all(|unit| unit_states.get(*unit).map(String::as_str) == Some("active"));
+    serde_json::json!({
+        "runner_host": runner_host,
+        "healthy": healthy,
+        "units": unit_states,
+    })
+}
+
+pub(crate) fn probe_github_runners() -> serde_json::Value {
+    let home = std::env::var("HOME").map_or_else(|_| PathBuf::from("."), PathBuf::from);
+    let gh_actions_exists = home.join(".config/gh-actions").is_dir();
+    let user_units_dir = home.join(".config/systemd/user");
+    let unit_files_present = RUNNER_UNITS
+        .iter()
+        .chain(LEGACY_RUNNER_UNITS.iter())
+        .any(|unit| user_units_dir.join(unit).exists());
+    let mut unit_states = BTreeMap::new();
+    for unit in RUNNER_UNITS {
+        unit_states.insert((*unit).to_owned(), probe_systemd_user_unit(unit));
+    }
+    evaluate_github_runners(gh_actions_exists, unit_files_present, &unit_states)
+}
+
+pub(crate) fn evaluate_daemon_topology(
+    fleet_service_state: &str,
+    db_exists: bool,
+    active_watches: usize,
+    queued_tasks: usize,
+    db_path: &Path,
+) -> serde_json::Value {
+    let daemon_active = fleet_service_state == "active";
+    let (healthy, status, warning) = if daemon_active {
+        (true, "ok", None)
+    } else if active_watches > 0 || queued_tasks > 0 {
+        (
+            false,
+            "unwatched_work",
+            Some(format!(
+                "local {} has {active_watches} active watch(es) and {queued_tasks} queued task(s), but fleet.service is '{fleet_service_state}'; start fleet.service or run `fleet serve`",
+                db_path.display()
+            )),
+        )
+    } else if db_exists {
+        (
+            false,
+            "no_local_daemon",
+            Some(format!(
+                "local {} exists while fleet.service is '{fleet_service_state}'; local watches and queued tasks will not be processed automatically without an active daemon",
+                db_path.display()
+            )),
+        )
+    } else {
+        (true, "idle_client", None)
+    };
+    serde_json::json!({
+        "fleet_service_state": fleet_service_state,
+        "daemon_active": daemon_active,
+        "db_path": db_path,
+        "db_exists": db_exists,
+        "active_watches": active_watches,
+        "queued_tasks": queued_tasks,
+        "status": status,
+        "healthy": healthy,
+        "warning": warning,
+    })
+}
+
+pub(crate) fn probe_daemon_topology() -> serde_json::Value {
+    let service_state = probe_systemd_user_unit("fleet.service");
+    let db_path = default_db_path();
+    let db_exists = db_path.is_file();
+    let (active_watches, queued_tasks) = if db_exists {
+        match FleetStore::open(&db_path) {
+            Ok(store) => {
+                let watches = store.list_watches(true).map_or(0, |v| v.len());
+                let queued = store.list_sandbox_tasks().map_or(0, |v| {
+                    v.iter()
+                        .filter(|t| t.state == SandboxTaskState::Queued)
+                        .count()
+                });
+                (watches, queued)
+            }
+            Err(_) => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+    evaluate_daemon_topology(
+        &service_state,
+        db_exists,
+        active_watches,
+        queued_tasks,
+        &db_path,
+    )
+}
+
+fn probe_orphaned_msb_vms(github_runners: &serde_json::Value) -> serde_json::Value {
+    let runner_host = github_runners["runner_host"].as_bool().unwrap_or(false);
+    let mut vms = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let cmd = String::from_utf8_lossy(&bytes).replace('\0', " ");
+            if cmd.contains("msb machine") {
+                vms.push(cmd.trim().to_owned());
+            }
+        }
+    }
+    let orphaned = if runner_host { Vec::new() } else { vms };
+    serde_json::json!({
+        "healthy": orphaned.is_empty(),
+        "orphaned_count": orphaned.len(),
+        "orphaned_vms": orphaned,
+    })
+}
+
+pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
+    let cfg_path = default_config_path();
+    let daemon_topology = probe_daemon_topology();
+    let github_runners = probe_github_runners();
+    let orphaned_msb_vms = probe_orphaned_msb_vms(&github_runners);
+    let report = serde_json::json!({
+        "config_path": cfg_path,
+        "config_exists": check_path_exists(&cfg_path),
+        "herdr_feature_enabled": cfg!(feature = "herdr"),
+        "github_runners": github_runners,
+        "orphaned_msb_vms": orphaned_msb_vms,
+        "daemon_topology": daemon_topology,
+        "tools": {
+            "git": probe_tool("git"),
+            "tmux": probe_tool("tmux"),
+            "herdr_core": probe_tool("herdr-core"),
+            "docker": probe_tool("docker"),
+            "microsandbox": probe_tool("msb"),
+            "claude": probe_tool("claude"),
+            "codex": probe_tool("codex"),
+            "cursor_agent": probe_tool("cursor-agent"),
+            "opencode": probe_tool("opencode"),
+        }
+    });
+    let pretty = serde_json::to_string_pretty(&report)?;
+    if json {
+        println!("{pretty}");
+    } else {
+        println!("Fleet doctor:\n{pretty}");
+        if let Some(warn) = report["daemon_topology"]["warning"].as_str() {
+            eprintln!("WARNING: {warn}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_stream(interval_secs: u64, count: Option<u64>) -> Result<()> {
+    let cfg = load_config_or_default();
+    let mut emitted = 0_u64;
+    loop {
+        let snap = build_live_snapshot(&cfg);
+        println!("{}", serde_json::to_string(&snap)?);
+        emitted += 1;
+        if count.is_some_and(|limit| emitted >= limit) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(interval_secs.max(1)));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_path_exists(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_runners_non_runner_host_is_healthy_by_default() {
+        let val = evaluate_github_runners(false, false, &BTreeMap::new());
+        assert_eq!(val["runner_host"], false);
+        assert_eq!(val["healthy"], true);
+    }
+
+    #[test]
+    fn github_runners_host_requires_all_three_units_active() {
+        let states = BTreeMap::from([
+            (
+                "github-runners-light.service".to_owned(),
+                "active".to_owned(),
+            ),
+            (
+                "github-runners-med.service".to_owned(),
+                "inactive".to_owned(),
+            ),
+            ("github-runners.service".to_owned(), "active".to_owned()),
+        ]);
+        let unhealthy = evaluate_github_runners(true, true, &states);
+        assert_eq!(unhealthy["runner_host"], true);
+        assert_eq!(unhealthy["healthy"], false);
+
+        let healthy_states = BTreeMap::from([
+            (
+                "github-runners-light.service".to_owned(),
+                "active".to_owned(),
+            ),
+            ("github-runners-med.service".to_owned(), "active".to_owned()),
+            ("github-runners.service".to_owned(), "active".to_owned()),
+        ]);
+        let healthy = evaluate_github_runners(true, false, &healthy_states);
+        assert_eq!(healthy["runner_host"], true);
+        assert_eq!(healthy["healthy"], true);
+    }
+
+    #[test]
+    fn daemon_topology_warns_when_local_db_active_without_daemon() {
+        let p = Path::new("/tmp/fleet.db");
+        let ok = evaluate_daemon_topology("active", true, 2, 1, p);
+        assert_eq!(ok["healthy"], true);
+        assert_eq!(ok["status"], "ok");
+
+        let unwatched = evaluate_daemon_topology("inactive", true, 1, 0, p);
+        assert_eq!(unwatched["healthy"], false);
+        assert_eq!(unwatched["status"], "unwatched_work");
+        assert!(unwatched["warning"].as_str().is_some());
+
+        let db_only = evaluate_daemon_topology("inactive", true, 0, 0, p);
+        assert_eq!(db_only["healthy"], false);
+        assert_eq!(db_only["status"], "no_local_daemon");
+
+        let idle = evaluate_daemon_topology("inactive", false, 0, 0, p);
+        assert_eq!(idle["healthy"], true);
+        assert_eq!(idle["status"], "idle_client");
+    }
+
+    #[test]
+    fn telemetry_cache_merges_and_persists_sqlite_warm_bases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "local".to_owned(),
+            BackendConfig {
+                provider: SandboxProviderKind::Local,
+                cpus: 4,
+                memory_mb: 8192,
+                max_jobs: Some(4),
+                host_reserve_mb: 1024,
+                ssh: None,
+                capabilities: Vec::new(),
+                enabled: true,
+            },
+        );
+        let draining = BTreeSet::new();
+        let warm1 = BTreeMap::from([("local".to_owned(), BTreeSet::from(["base-1".to_owned()]))]);
+        let res1 = probe_or_cached_telemetry(
+            &backends,
+            dir.path(),
+            dir.path(),
+            &draining,
+            &warm1,
+            10_000,
+            0,
+        );
+        assert!(res1[0].warm_bases.contains("base-1"));
+
+        // Confirm telemetry-cache.json on disk persisted base-1.
+        let raw1 = std::fs::read_to_string(telemetry_cache_path(dir.path()))?;
+        let parsed1: CachedTelemetryFile = serde_json::from_str(&raw1)?;
+        assert!(parsed1.telemetry[0].warm_bases.contains("base-1"));
+
+        // Cached hit with updated SQLite warm_bases must merge AND rewrite cache file.
+        let warm2 = BTreeMap::from([(
+            "local".to_owned(),
+            BTreeSet::from(["base-1".to_owned(), "base-2".to_owned()]),
+        )]);
+        let res2 = probe_or_cached_telemetry(
+            &backends,
+            dir.path(),
+            dir.path(),
+            &draining,
+            &warm2,
+            10_500,
+            5_000,
+        );
+        assert!(res2[0].warm_bases.contains("base-2"));
+        let raw2 = std::fs::read_to_string(telemetry_cache_path(dir.path()))?;
+        let parsed2: CachedTelemetryFile = serde_json::from_str(&raw2)?;
+        assert!(parsed2.telemetry[0].warm_bases.contains("base-2"));
+        Ok(())
+    }
+
+    #[test]
+    fn reap_dead_running_tasks_marks_stale_dead_local_task_failed_and_cleans_sandbox() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let state_dir = dir.path().join("state");
+        let sbx_name = "job-zombie-test-a1";
+        let sbx_dir = state_dir.join("sandboxes").join(sbx_name);
+        std::fs::create_dir_all(&sbx_dir)?;
+
+        let mut store = FleetStore::open_in_memory()?;
+        let now_ms = SystemClock.now_ms();
+        let stale_task = SandboxTaskRecord {
+            id: "zombie-test".to_owned(),
+            repo: "demo".to_owned(),
+            check_name: "check".to_owned(),
+            command: vec!["true".to_owned()],
+            cpus: 2,
+            memory_mb: 2048,
+            state: SandboxTaskState::Running,
+            backend: Some("local".to_owned()),
+            sandbox_name: Some(sbx_name.to_owned()),
+            attempt: 1,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            created_at_ms: now_ms - 120_000,
+            updated_at_ms: now_ms - 120_000,
+        };
+        let fresh_task = SandboxTaskRecord {
+            id: "fresh-test".to_owned(),
+            sandbox_name: Some("job-fresh-test-a1".to_owned()),
+            created_at_ms: now_ms - 5_000,
+            updated_at_ms: now_ms - 5_000,
+            ..stale_task.clone()
+        };
+        store.submit_sandbox_task(&stale_task)?;
+        store.submit_sandbox_task(&fresh_task)?;
+
+        let cfg = FleetConfig::default();
+        let reaped = reap_dead_running_tasks(&cfg, &mut store, &state_dir, dir.path(), 60_000)?;
+        assert_eq!(reaped, vec!["zombie-test".to_owned()]);
+        assert!(!sbx_dir.exists());
+
+        let all = store.list_sandbox_tasks()?;
+        let stale_after = all
+            .iter()
+            .find(|t| t.id == "zombie-test")
+            .context("missing stale task")?;
+        assert_eq!(stale_after.state, SandboxTaskState::Failed);
+        assert!(
+            stale_after
+                .stderr
+                .as_deref()
+                .unwrap_or("")
+                .contains("reaped: sandbox process exited or lost")
+        );
+        let fresh_after = all
+            .iter()
+            .find(|t| t.id == "fresh-test")
+            .context("missing fresh task")?;
+        assert_eq!(fresh_after.state, SandboxTaskState::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn local_workdir_guard_routes_worktrees_to_lab_and_allows_cache_remote() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let work_repo = home.join("Work").join("demo");
+        let worktree = work_repo.join(".worktrees").join("w1-test");
+        std::fs::create_dir_all(&worktree)?;
+
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "local".to_owned(),
+            BackendConfig {
+                provider: SandboxProviderKind::Local,
+                cpus: 12,
+                memory_mb: 32_768,
+                max_jobs: Some(3),
+                host_reserve_mb: 4_096,
+                ssh: None,
+                capabilities: Vec::new(),
+                enabled: true,
+            },
+        );
+        backends.insert(
+            "worker-b".to_owned(),
+            BackendConfig {
+                provider: SandboxProviderKind::Local,
+                cpus: 32,
+                memory_mb: 98_304,
+                max_jobs: Some(8),
+                host_reserve_mb: 4_096,
+                ssh: Some("worker-b".to_owned()),
+                capabilities: Vec::new(),
+                enabled: true,
+            },
+        );
+        let local_paths = vec!["~/Work".to_owned()];
+
+        let (backend, notice) = resolve_job_backend_override(
+            None,
+            Some(&worktree.to_string_lossy()),
+            &backends,
+            Some(home),
+            None,
+            &local_paths,
+        );
+        assert_eq!(backend.as_deref(), Some("local"));
+        assert!(
+            notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("local-only workdir detected; routing to local")
+        );
+
+        let (backend_work, _) = resolve_job_backend_override(
+            None,
+            Some(&work_repo.to_string_lossy()),
+            &backends,
+            Some(home),
+            None,
+            &local_paths,
+        );
+        assert_eq!(backend_work.as_deref(), Some("local"));
+
+        let (backend_cache, notice_cache) = resolve_job_backend_override(
+            None,
+            Some("~/.cache/land-verify/demo"),
+            &backends,
+            Some(home),
+            None,
+            &local_paths,
+        );
+        assert!(backend_cache.is_none());
+        assert!(notice_cache.is_none());
+
+        let remote_cfg = &backends["worker-b"];
+        let Err(err) = validate_dry_run_workdir(
+            Some(&worktree.to_string_lossy()),
+            "worker-b",
+            remote_cfg,
+            &backends,
+            &local_paths,
+        ) else {
+            anyhow::bail!("explicit remote backend with .worktrees path must fail fast");
+        };
+        assert!(err.to_string().contains("local-only workdir"));
+        assert!(err.to_string().contains("--backend local"));
+        Ok(())
+    }
+}

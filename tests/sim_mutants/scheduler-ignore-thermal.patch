@@ -1,0 +1,21 @@
+diff --git a/crates/fleet-core/src/scheduler.rs b/crates/fleet-core/src/scheduler.rs
+--- a/crates/fleet-core/src/scheduler.rs
++++ b/crates/fleet-core/src/scheduler.rs
+@@ -163,17 +163,6 @@ fn check_admission_guards(
+             return Err(format!("missing capability '{cap}'"));
+         }
+     }
+-    if limits.thermal_guard
+-        && !is_pinned
+-        && let Some(headroom) = thermal_headroom_c(backend)
+-        && headroom <= THERMAL_REJECT_HEADROOM_C
+-    {
+-        let temp = backend.temp_c.unwrap_or(0.0);
+-        let crit = effective_temp_crit_c(backend);
+-        return Err(format!(
+-            "thermal headroom {headroom:.1}C <= {THERMAL_REJECT_HEADROOM_C:.1}C ({temp:.1}C / crit {crit:.1}C)"
+-        ));
+-    }
+     if let Some(max_jobs) = backend.max_jobs
+         && backend.used_jobs >= max_jobs
+     {
