@@ -304,8 +304,94 @@ fn is_registered_git_worktree(repo_root: &Path, candidate: &Path) -> bool {
     false
 }
 
+fn infer_repo_name(explicit: Option<&str>, cwd: &Path) -> String {
+    if let Some(repo) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return repo.to_owned();
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
+        .output()
+        && out.status.success()
+    {
+        let top = String::from_utf8_lossy(&out.stdout);
+        let top_trimmed = top.trim();
+        if !top_trimmed.is_empty()
+            && let Some(base) = Path::new(top_trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+        {
+            return base.to_owned();
+        }
+    }
+    cwd.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "workspace".to_owned(), str::to_owned)
+}
+
+fn infer_branch_name(explicit: Option<&str>, cwd: &Path, fallback_name: &str) -> String {
+    if let Some(branch) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return branch.to_owned();
+    }
+    for args in [
+        [
+            "-C",
+            &cwd.to_string_lossy(),
+            "symbolic-ref",
+            "--short",
+            "HEAD",
+        ]
+        .as_slice(),
+        [
+            "-C",
+            &cwd.to_string_lossy(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ]
+        .as_slice(),
+    ] {
+        if let Ok(out) = std::process::Command::new("git").args(args).output()
+            && out.status.success()
+        {
+            let br = String::from_utf8_lossy(&out.stdout);
+            let br_trimmed = br.trim();
+            if !br_trimmed.is_empty() && br_trimmed != "HEAD" {
+                return br_trimmed.to_owned();
+            }
+        }
+    }
+    fallback_name.to_owned()
+}
+
+fn seed_worker_job(
+    store: &mut FleetStore,
+    name: &str,
+    repo: &str,
+    branch: &str,
+    session_id: &str,
+    trace_id: Option<String>,
+    now_ms: i64,
+) -> Result<Option<JobRecord>> {
+    if let Some(existing) = store.get_job(name)? {
+        if existing.state.is_closed() {
+            let reopened =
+                store.start_next_attempt(name, Some(session_id.to_owned()), None, now_ms)?;
+            return Ok(Some(reopened));
+        }
+        // Keep active jobs fenced rather than overwriting in-flight ownership.
+        return Ok(None);
+    }
+    let mut rec = JobRecord::new(name, name, repo, branch, now_ms);
+    rec.session_id = Some(session_id.to_owned());
+    rec.trace_id = trace_id;
+    store.insert_job(&rec)?;
+    Ok(Some(rec))
+}
+
 #[allow(clippy::too_many_lines)]
-pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
+pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
     let host = commands::build_session_host(&cfg)?;
     let registry = ClientRegistry::with_overrides(&cfg.clients);
@@ -520,14 +606,22 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
         );
     }
 
-    if let Some(repo) = opts.repo {
+    if opts.role == SpawnRole::Worker {
         let mut store = FleetStore::open(&commands::default_db_path())?;
         let now_ms = SystemClock.now_ms();
-        let branch = opts.branch.unwrap_or_else(|| name.clone());
-        let mut rec = JobRecord::new(&name, &name, &repo, &branch, now_ms);
-        rec.session_id = Some(created.id.clone());
-        rec.trace_id = trace_id;
-        let _ = store.insert_job(&rec);
+        let repo = infer_repo_name(opts.repo.as_deref(), &cwd);
+        let branch = infer_branch_name(opts.branch.as_deref(), &cwd, &name);
+        if let Err(err) = seed_worker_job(
+            &mut store,
+            &name,
+            &repo,
+            &branch,
+            &created.id,
+            trace_id,
+            now_ms,
+        ) {
+            eprintln!("warning: failed to seed worker job '{name}': {err}");
+        }
     }
 
     let open_done = caller_session
@@ -1335,6 +1429,65 @@ mod tests {
         assert!(remaining.contains(&lead.id));
         assert!(remaining.contains(&w2.id));
         assert!(!remaining.contains(&w3.id));
+        Ok(())
+    }
+
+    #[test]
+    fn seed_worker_job_registers_fences_active_and_reopens_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+        let seeded = seed_worker_job(
+            &mut store,
+            "w-k10",
+            "fleet",
+            "feat/k10",
+            "t100",
+            Some("tr-1".to_owned()),
+            1_000,
+        )?
+        .ok_or("expected initial seed")?;
+        assert_eq!(seeded.attempt.0, 1);
+        assert_eq!(seeded.lease_epoch.0, 1);
+        assert_eq!(seeded.session_id.as_deref(), Some("t100"));
+        assert_eq!(seeded.trace_id.as_deref(), Some("tr-1"));
+
+        // Active job stays fenced on duplicate spawn name.
+        let dup = seed_worker_job(
+            &mut store,
+            "w-k10",
+            "fleet",
+            "feat/k10",
+            "t101",
+            Some("tr-2".to_owned()),
+            2_000,
+        )?;
+        assert!(dup.is_none());
+        let active = store.get_job("w-k10")?.ok_or("job exists")?;
+        assert_eq!(active.session_id.as_deref(), Some("t100"));
+
+        // Deliver job -> terminal state, then re-spawning with same name advances attempt/epoch.
+        store.transition_job(
+            "w-k10",
+            fleet_core::state::JobState::Delivered,
+            fleet_core::state::AttemptId(1),
+            fleet_core::state::LeaseEpoch(1),
+            Some("/tmp/proof.md"),
+            3_000,
+        )?;
+        let reopened = seed_worker_job(
+            &mut store,
+            "w-k10",
+            "fleet",
+            "feat/k10",
+            "t102",
+            Some("tr-3".to_owned()),
+            4_000,
+        )?
+        .ok_or("expected reopened job")?;
+        assert_eq!(reopened.state, fleet_core::state::JobState::Running);
+        assert_eq!(reopened.attempt.0, 2);
+        assert_eq!(reopened.lease_epoch.0, 2);
+        assert_eq!(reopened.session_id.as_deref(), Some("t102"));
         Ok(())
     }
 }

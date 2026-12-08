@@ -863,8 +863,42 @@ fn rewrite_multicall_args() -> Vec<String> {
     args
 }
 
-#[allow(clippy::too_many_lines)]
+fn install_broken_pipe_handler() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.contains("failed printing to stdout")
+            && (msg.contains("Broken pipe") || msg.contains("os error 32"))
+        {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 fn main() -> Result<()> {
+    install_broken_pipe_handler();
+    match run() {
+        Err(err) if is_broken_pipe(&err) => Ok(()),
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run() -> Result<()> {
     let raw_args = rewrite_multicall_args();
     if let Err(err) = fleet_core::cli_guard::validate_cli_argv(&raw_args) {
         eprintln!("error: {err}");
@@ -1014,7 +1048,7 @@ fn main() -> Result<()> {
             dry_run,
             json,
             extra_args,
-        } => session::cmd_spawn(session::SpawnOpts {
+        } => session::cmd_spawn(&session::SpawnOpts {
             name,
             cwd,
             space,

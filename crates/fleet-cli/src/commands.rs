@@ -797,22 +797,37 @@ impl StopLossPolicy {
     }
 }
 
-pub(crate) fn prepend_trace_env(command: &[String], trace_id: Option<&str>) -> Vec<String> {
-    let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return command.to_vec();
-    };
+pub(crate) fn prepend_job_env(
+    command: &[String],
+    task_id: Option<&str>,
+    trace_id: Option<&str>,
+) -> Vec<String> {
     if command.is_empty() {
         return Vec::new();
     }
-    let already_has = command.iter().any(|arg| arg.starts_with("FLEET_TRACE_ID="));
-    if already_has {
+    let mut vars = Vec::new();
+    if let Some(id) = task_id.map(str::trim).filter(|s| !s.is_empty())
+        && !command.iter().any(|arg| arg.starts_with("JOB_TASK="))
+    {
+        vars.push(format!("JOB_TASK={id}"));
+    }
+    if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty())
+        && !command.iter().any(|arg| arg.starts_with("FLEET_TRACE_ID="))
+    {
+        vars.push(format!("FLEET_TRACE_ID={tid}"));
+    }
+    if vars.is_empty() {
         return command.to_vec();
     }
-    let mut out = Vec::with_capacity(command.len() + 2);
+    let mut out = Vec::with_capacity(command.len() + vars.len() + 1);
     out.push("env".to_owned());
-    out.push(format!("FLEET_TRACE_ID={tid}"));
+    out.extend(vars);
     out.extend(command.iter().cloned());
     out
+}
+
+pub(crate) fn prepend_trace_env(command: &[String], trace_id: Option<&str>) -> Vec<String> {
+    prepend_job_env(command, None, trace_id)
 }
 
 pub(crate) struct JobRunOpts {
@@ -1462,7 +1477,8 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         .id
         .clone()
         .unwrap_or_else(|| format!("run-{now_ms}-{}", std::process::id()));
-    let propagated_command = prepend_trace_env(&opts.command, trace_id.as_deref());
+    let propagated_command =
+        prepend_job_env(&opts.command, Some(task_id.as_str()), trace_id.as_deref());
     let mut task = SandboxTaskRecord {
         id: task_id,
         repo: repo_name.clone(),
@@ -2548,5 +2564,66 @@ mod tests {
         assert!(err.to_string().contains("local-only workdir"));
         assert!(err.to_string().contains("--backend local"));
         Ok(())
+    }
+
+    #[test]
+    fn prepend_job_env_injects_job_task_and_trace_id_and_respects_overrides() {
+        let cmd: Vec<String> = ["sh", "-c", "echo ok"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(
+            prepend_job_env(&cmd, Some("run-42"), Some("tr-99")),
+            vec![
+                "env",
+                "JOB_TASK=run-42",
+                "FLEET_TRACE_ID=tr-99",
+                "sh",
+                "-c",
+                "echo ok"
+            ]
+        );
+        assert_eq!(
+            prepend_job_env(&cmd, Some("run-42"), None),
+            vec!["env", "JOB_TASK=run-42", "sh", "-c", "echo ok"]
+        );
+        assert_eq!(
+            prepend_trace_env(&cmd, Some("tr-99")),
+            vec!["env", "FLEET_TRACE_ID=tr-99", "sh", "-c", "echo ok"]
+        );
+
+        // Respect explicit caller JOB_TASK= override while still injecting FLEET_TRACE_ID.
+        let explicit_task: Vec<String> = ["env", "JOB_TASK=custom-1", "sh", "-c", "echo ok"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(
+            prepend_job_env(&explicit_task, Some("run-42"), Some("tr-99")),
+            vec![
+                "env",
+                "FLEET_TRACE_ID=tr-99",
+                "env",
+                "JOB_TASK=custom-1",
+                "sh",
+                "-c",
+                "echo ok"
+            ]
+        );
+        // When both are already present, command is untouched.
+        let explicit_both: Vec<String> = [
+            "env",
+            "JOB_TASK=custom-1",
+            "FLEET_TRACE_ID=tr-explicit",
+            "sh",
+            "-c",
+            "echo ok",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            prepend_job_env(&explicit_both, Some("run-42"), Some("tr-99")),
+            explicit_both
+        );
     }
 }

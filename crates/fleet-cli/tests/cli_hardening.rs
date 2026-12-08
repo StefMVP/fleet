@@ -1284,3 +1284,178 @@ max_jobs = 4
     assert!(lead_json["metadata"].get("fleet.client").is_none());
     Ok(())
 }
+
+#[test]
+fn cli_broken_pipe_on_stdout_exits_cleanly_without_panic() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let state_dir = dir.path().join("state");
+    let db_path = state_dir.join("fleet.db");
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::write(&cfg_path, "[owner]\nname = \"test\"\n")?;
+
+    // Seed enough jobs in fleet.db so `fleet status` writes well over a pipe buffer (>128 KB).
+    {
+        let mut store = fleet_store::FleetStore::open(&db_path)?;
+        for i in 0..1500 {
+            let mut rec = fleet_core::state::JobRecord::new(
+                format!("pipe-job-{i:04}"),
+                format!("Pipe stress job number {i:04} with padding text to overflow stdout pipe"),
+                "demo/repo",
+                "main",
+                1_700_000_000_000 + i,
+            );
+            rec.note = Some("x".repeat(120));
+            store.insert_job(&rec)?;
+        }
+    }
+
+    let mut child = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_DB", &db_path)
+        .args(["status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // Read a single byte and immediately close the read end to trigger EPIPE.
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 1];
+        let _ = stdout.read(&mut buf);
+        drop(stdout);
+    }
+
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+    let _status = child.wait()?;
+
+    assert!(
+        !stderr_text.contains("panicked") && !stderr_text.contains("Broken pipe"),
+        "expected zero panic output on closed stdout pipe, got stderr: {stderr_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_worker_spawn_without_repo_seeds_job_and_deliver_succeeds_with_auto_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let state_dir = dir.path().join("state");
+    let db_path = state_dir.join("fleet.db");
+    let repo_dir = dir.path().join("my-sample-repo");
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::create_dir_all(&repo_dir)?;
+
+    // Initialize a real git repo on a named branch so repo & branch inference are exercised.
+    let git_init = Command::new("git")
+        .args(["init", "-b", "feat/k10-test"])
+        .current_dir(&repo_dir)
+        .output()?;
+    assert!(git_init.status.success(), "git init failed");
+
+    // Minimal JSON session host stub script.
+    let host_script = dir.path().join("fake-host.sh");
+    std::fs::write(
+        &host_script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+payload="$(cat)"
+if [[ "$payload" == *'"workspaces.create"'* ]]; then
+  echo '{"session":{"id":"s-worker-1","workspace":"sp-test","tab":"tab-1"}}'
+elif [[ "$payload" == *'"sessions.list"'* ]]; then
+  echo '{"sessions":[{"id":"s-worker-1","workspace":"sp-test","tab":"tab-1","cwd":".","label":"w-auto-seed"}]}'
+elif [[ "$payload" == *'"sessions.close"'* ]]; then
+  echo '{"ok":true}'
+else
+  echo '{}'
+fi
+"#,
+    )?;
+    std::fs::set_permissions(&host_script, std::fs::Permissions::from_mode(0o755))?;
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[owner]\nname = \"test\"\n\n[session_host]\nadapter = \"json\"\ncommand = \"{}\"\n",
+            host_script.display()
+        ),
+    )?;
+
+    // 1. Spawn worker WITHOUT `--repo` or `--branch`.
+    let spawn = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_DB", &db_path)
+        .env("FLEET_TRACE_ID", "tr-k10-seed")
+        .env_remove("HC_TERMINAL_ID")
+        .args([
+            "spawn",
+            "--name",
+            "w-auto-seed",
+            "--cwd",
+            &repo_dir.to_string_lossy(),
+            "--space",
+            "sp-test",
+            "--client",
+            "agy",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        spawn.status.success(),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&spawn.stderr)
+    );
+
+    // 2. Verify tracked job row was seeded in FleetStore with session_id, trace_id, inferred repo & branch.
+    let store = fleet_store::FleetStore::open(&db_path)?;
+    let job = store
+        .get_job("w-auto-seed")?
+        .ok_or("worker spawn without --repo must seed a JobRecord")?;
+    assert_eq!(job.session_id.as_deref(), Some("s-worker-1"));
+    assert_eq!(job.trace_id.as_deref(), Some("tr-k10-seed"));
+    assert_eq!(job.repo, "my-sample-repo");
+    assert_eq!(job.branch, "feat/k10-test");
+
+    // 3. Deliver the job and verify auto_close_requested is true.
+    let deliver = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_DB", &db_path)
+        .env_remove("HC_TERMINAL_ID")
+        .args([
+            "deliver",
+            "--id",
+            "w-auto-seed",
+            "--attempt",
+            "1",
+            "--epoch",
+            "1",
+            "--proof",
+            "/tmp/k10-proof.md",
+        ])
+        .output()?;
+    assert!(
+        deliver.status.success(),
+        "deliver failed: {}",
+        String::from_utf8_lossy(&deliver.stderr)
+    );
+    let deliver_json: serde_json::Value = serde_json::from_slice(&deliver.stdout)?;
+    assert_eq!(deliver_json["id"], "w-auto-seed");
+    assert_eq!(deliver_json["state"], "delivered");
+    assert_eq!(deliver_json["session_id"], "s-worker-1");
+    assert_eq!(deliver_json["auto_close_requested"], true);
+    Ok(())
+}

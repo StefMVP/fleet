@@ -87,16 +87,94 @@ fn strip_list_prefix(line: &str) -> &str {
     trimmed
 }
 
+fn strip_surrounding_md(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let mut changed = false;
+        for delim in ["**", "__", "`", "*"] {
+            if let Some(inner) = trimmed
+                .strip_prefix(delim)
+                .and_then(|rest| rest.strip_suffix(delim))
+            {
+                s = inner;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return trimmed;
+        }
+    }
+}
+
 fn match_field_header<'a>(line: &'a str, names: &[&str]) -> Option<&'a str> {
-    let stripped = strip_list_prefix(line);
-    let lower = stripped.to_ascii_lowercase();
+    let mut s = strip_list_prefix(line);
+    let mut open_delims: Vec<&'static str> = Vec::new();
+    loop {
+        let mut matched = false;
+        for delim in ["**", "__", "`", "*"] {
+            if let Some(rest) = s.strip_prefix(delim) {
+                open_delims.push(delim);
+                s = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+
+    let lower = s.to_ascii_lowercase();
     for name in names {
         if let Some(after_name) = lower.strip_prefix(name) {
-            let trimmed_after = after_name.trim_start();
-            if let Some(after_colon) = trimmed_after.strip_prefix(':') {
-                let offset = stripped.len() - after_colon.len();
-                return Some(stripped[offset..].trim());
+            let offset = s.len() - after_name.len();
+            let mut rest = &s[offset..];
+            let mut remaining = open_delims.clone();
+
+            // Close any delimiters immediately before `:` (e.g. `**report file**: val`).
+            while let Some(&delim) = remaining.last() {
+                if let Some(after_delim) = rest.strip_prefix(delim) {
+                    rest = after_delim;
+                    remaining.pop();
+                } else {
+                    break;
+                }
             }
+
+            let Some(mut after_colon) = rest.trim_start().strip_prefix(':') else {
+                continue;
+            };
+
+            // Close any delimiters immediately after `:` (e.g. `**report file:** val`).
+            while let Some(&delim) = remaining.last() {
+                if let Some(after_delim) = after_colon.strip_prefix(delim) {
+                    after_colon = after_delim;
+                    remaining.pop();
+                } else {
+                    break;
+                }
+            }
+
+            // Close any remaining delimiters wrapping the entire line (e.g. `**report file: val**`).
+            if !remaining.is_empty() {
+                let mut tail = after_colon.trim_end();
+                while let Some(&delim) = remaining.last() {
+                    if let Some(before_delim) = tail.strip_suffix(delim) {
+                        tail = before_delim;
+                        remaining.pop();
+                    } else {
+                        break;
+                    }
+                }
+                after_colon = tail;
+            }
+
+            if !remaining.is_empty() {
+                continue;
+            }
+
+            return Some(strip_surrounding_md(after_colon));
         }
     }
     None
@@ -107,7 +185,7 @@ fn match_markdown_heading(line: &str, names: &[&str]) -> bool {
     if !trimmed.starts_with('#') {
         return false;
     }
-    let rest = trimmed.trim_start_matches('#').trim_start();
+    let rest = strip_surrounding_md(trimmed.trim_start_matches('#').trim_start());
     let lower = rest.to_ascii_lowercase();
     names.iter().any(|name| {
         if let Some(after) = lower.strip_prefix(name) {
@@ -275,7 +353,13 @@ fn has_owns_scope(text: &str) -> bool {
 
 fn has_timebox(text: &str) -> bool {
     for line in text.lines() {
-        if let Some(val) = match_field_header(line, &["timebox"]) {
+        if let Some(raw_val) = match_field_header(line, &["timebox"]) {
+            // Also unwrap a leading inline markdown token like `` `40m` (hard cap) ``.
+            let val = ["**", "__", "`", "*"]
+                .iter()
+                .find_map(|delim| raw_val.strip_prefix(delim))
+                .unwrap_or(raw_val)
+                .trim_start();
             let bytes = val.as_bytes();
             let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
             if digits == 0 {
@@ -429,5 +513,58 @@ timebox: 45m
 report file: ~/reports/out.md (notify t6d0)
 ";
         assert_eq!(lint_brief(brief, None), Vec::new());
+    }
+
+    #[test]
+    fn accepts_markdown_wrapped_field_headers_and_values() {
+        let brief = "\
+- **goal:** Fix markdown header parsing
+- **inputs:** `/home/example/work/fleet/crates/fleet-core/src/brief_lint.rs`
+- **owns:** `src/`
+- **do not touch:** `docs/`
+- **timebox:** `40m`
+- **report file:** `/home/example/reports/foo.md` (notify t6d0)
+- **done:** `all tests pass`
+";
+        assert_eq!(lint_brief(brief, Some("t6d0")), Vec::new());
+
+        let alt = "\
+**report file**: `/home/example/reports/bar.md`
+__timebox:__ **25m**
+*owns:* `crates/fleet-core`
+`done`: `verified`
+- inputs: `/home/example/work/fleet/Cargo.toml`
+";
+        assert_eq!(lint_brief(alt, None), Vec::new());
+    }
+
+    #[test]
+    fn markdown_wrapped_headers_still_reject_missing_report_or_timebox() {
+        let missing_report = "\
+- **inputs:** `/home/example/work/fleet/Cargo.toml`
+- **owns:** `src/`
+- **do not touch:** `docs/`
+- **timebox:** `40m`
+- **report file:** `no-extension-or-path`
+- **done:** `shipped`
+";
+        let rules: Vec<&str> = lint_brief(missing_report, None)
+            .iter()
+            .map(|i| i.rule)
+            .collect();
+        assert_eq!(rules, vec!["report"]);
+
+        let missing_timebox = "\
+- **inputs:** `/home/example/work/fleet/Cargo.toml`
+- **owns:** `src/`
+- **report file:** `/home/example/reports/foo.md`
+- **timebox:** `soon`
+- **done:** `shipped`
+";
+        let rules2: Vec<&str> = lint_brief(missing_timebox, None)
+            .iter()
+            .map(|i| i.rule)
+            .collect();
+        assert_eq!(rules2, vec!["timebox"]);
     }
 }
