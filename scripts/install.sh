@@ -6,7 +6,10 @@ cd "$ROOT"
 
 echo "==> Building release fleet binary"
 BUILD_FEATURES="${FLEET_FEATURES:-}"
-if [ -z "$BUILD_FEATURES" ] && command -v hc >/dev/null 2>&1; then
+if [ -z "$BUILD_FEATURES" ] && {
+    command -v hc >/dev/null 2>&1 ||
+        grep -Eq '^[[:space:]]*adapter[[:space:]]*=[[:space:]]*"herdr-core"' "$HOME/.config/fleet/fleet.toml" 2>/dev/null
+}; then
     BUILD_FEATURES="herdr"
 fi
 if [ -n "$BUILD_FEATURES" ]; then
