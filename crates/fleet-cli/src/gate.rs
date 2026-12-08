@@ -599,6 +599,94 @@ pub(crate) fn cmd_gate_run(
     Ok(())
 }
 
+pub(crate) fn cmd_gate_fix(
+    repo: &Path,
+    config_rel: &str,
+    tier_raw: &str,
+    base: &str,
+    run_all: bool,
+    json: bool,
+) -> Result<()> {
+    let started = Instant::now();
+    let (cfg_path, cfg) = load_gate_config(repo, config_rel)?;
+    let specs = cfg.resolve_checks()?;
+    let tier = GateTier::parse(tier_raw)?;
+    let merge_base = resolve_merge_base(repo, base);
+    let changed = collect_changed_files(repo, &merge_base);
+    let selected: Vec<_> = select_gate_checks(&specs, tier, &changed, run_all)?
+        .into_iter()
+        .filter(|s| s.autofix.is_some())
+        .collect();
+
+    let mut results = Vec::with_capacity(selected.len());
+    for spec in &selected {
+        let Some(cmd_raw) = spec.autofix.as_deref() else {
+            continue;
+        };
+        let cmd_str = cmd_raw.replace("{base}", &merge_base);
+        let work_dir = repo.join(&spec.cwd);
+        let t0 = Instant::now();
+        let mut command = Command::new("bash");
+        command.arg("-lc").arg(&cmd_str).current_dir(&work_dir);
+        for (k, v) in &spec.env {
+            command.env(k, v);
+        }
+        let out = command.output();
+        let duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(0);
+        let (ok, output) = match out {
+            Ok(o) => {
+                let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&o.stderr));
+                (o.status.success(), combined)
+            }
+            Err(e) => (false, format!("spawn failed: {e}")),
+        };
+        if !json {
+            let status = if ok { "FIXED" } else { "FAIL" };
+            println!("[{status}] {} ({}s)", spec.name, format_secs(duration_ms));
+            if !ok {
+                println!("{}", output.trim_end());
+            }
+        }
+        results.push(serde_json::json!({
+            "name": spec.name,
+            "ok": ok,
+            "duration_ms": duration_ms,
+            "autofix": cmd_str,
+            "output": output,
+        }));
+    }
+
+    let failed = results.iter().filter(|r| r["ok"] != true).count();
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": failed == 0,
+                "tier": tier,
+                "config": cfg_path.display().to_string(),
+                "fixed": results.len().saturating_sub(failed),
+                "failed": failed,
+                "elapsed_ms": elapsed_ms,
+                "results": results,
+            }))?
+        );
+    } else {
+        println!(
+            "fleet gate fix ({}): {} ({} autofix check(s), {}s)",
+            tier.as_str(),
+            if failed == 0 { "OK" } else { "FAILED" },
+            results.len(),
+            format_secs(elapsed_ms)
+        );
+    }
+    if failed > 0 {
+        anyhow::bail!("fleet gate fix failed ({failed} check(s))");
+    }
+    Ok(())
+}
+
 fn detect_repo_stacks(repo: &Path, explicit: Option<&str>) -> (Vec<String>, bool, bool) {
     let has_workflows = repo.join(".github/workflows").is_dir();
     let has_sim_toml = repo.join("sim.toml").is_file();

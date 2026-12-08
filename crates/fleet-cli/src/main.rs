@@ -311,6 +311,7 @@ enum Commands {
     },
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, clap::Args)]
 struct JobRunArgs {
     #[arg(long)]
@@ -346,6 +347,9 @@ struct JobRunArgs {
     timeout_secs: u64,
     #[arg(long)]
     auto_size: bool,
+    /// Disable automatic learned p95 resource sizing (enabled by default).
+    #[arg(long)]
+    no_auto_size: bool,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -401,6 +405,21 @@ enum GateCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Run declarative autofix commands from checks.toml for selected checks.
+    Fix {
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long, default_value = "checks.toml")]
+        config: String,
+        #[arg(long, default_value = "pre-submit")]
+        tier: String,
+        #[arg(long, default_value = "origin/main")]
+        base: String,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Scaffold starter checks.toml and .test-guard.toml by auto-detecting repo stacks.
     Init {
         #[arg(long, default_value = ".")]
@@ -451,6 +470,14 @@ fn dispatch_gate(command: GateCommands) -> Result<()> {
             cache_dir.as_deref(),
             json,
         ),
+        GateCommands::Fix {
+            repo,
+            config,
+            tier,
+            base,
+            all,
+            json,
+        } => gate::cmd_gate_fix(Path::new(&repo), &config, &tier, &base, all, json),
         GateCommands::Init {
             repo,
             stack,
@@ -741,7 +768,7 @@ fn dispatch_job(command: JobCommands) -> Result<()> {
             cpus: args.cpus,
             memory_mb: args.memory_mb,
             timeout_secs: args.timeout_secs,
-            auto_size: args.auto_size,
+            auto_size: args.auto_size || !args.no_auto_size,
             dry_run: args.dry_run,
             json: args.json,
             command: args.command,

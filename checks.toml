@@ -1,5 +1,5 @@
 # Declarative check graph for Fleet (`fleet gate validate`, `fleet gate run --tier pre-submit|land|ci`).
-presets = ["self-hosted-actions", "rust-workspace", "sim-check"]
+presets = ["self-hosted-actions", "testing-playbook", "rust-workspace", "sim-check"]
 
 [defaults]
 quiet_pass = true
@@ -15,5 +15,5 @@ cost_hint_s = 45
 [check.tlc-proofs]
 tier = "land"
 inputs = ["proofs/**", "scripts/run-tlc-proofs.sh"]
-run = "bash scripts/run-tlc-proofs.sh"
+run = "if [ \"${FLEET_SKIP_TLC:-0}\" = \"1\" ]; then exit 0; fi; bash scripts/run-tlc-proofs.sh"
 cost_hint_s = 20

@@ -1265,13 +1265,14 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         },
     );
 
-    let (eff_cpus, eff_mem_mb, auto_sized) = if opts.auto_size {
-        FleetStore::open(&default_db_path()).map_or((opts.cpus, opts.memory_mb, false), |s| {
-            resolve_auto_size(&s, &repo_name, &check_name, opts.cpus, opts.memory_mb)
-        })
-    } else {
-        (opts.cpus, opts.memory_mb, false)
-    };
+    let (eff_cpus, eff_mem_mb, auto_sized) =
+        if opts.auto_size && (!opts.dry_run || default_db_path().exists()) {
+            FleetStore::open(&default_db_path()).map_or((opts.cpus, opts.memory_mb, false), |s| {
+                resolve_auto_size(&s, &repo_name, &check_name, opts.cpus, opts.memory_mb)
+            })
+        } else {
+            (opts.cpus, opts.memory_mb, false)
+        };
 
     let snap = build_live_snapshot_with_max_age(&cfg, 3_000);
     let telemetry: Vec<_> = snap.nodes.into_iter().map(|n| n.telemetry).collect();
@@ -1571,6 +1572,7 @@ pub(crate) fn cmd_throughput(json: bool) -> Result<()> {
         .iter()
         .filter(|s| {
             s.configured_memory_mb > 0
+                && (s.sample_count >= 5 || s.oom_events > 0)
                 && s.p95_memory_mb.saturating_mul(100) >= s.configured_memory_mb.saturating_mul(85)
         })
         .map(|s| {

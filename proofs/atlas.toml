@@ -1,0 +1,71 @@
+# Formal TLA+ proof registry for Fleet (`test-guard` formal-sim check + `scripts/run-tlc-proofs.sh`).
+
+[[model]]
+kind = "tla"
+module = "DispatchAttemptFencing"
+safe = "dispatch-fencing/safe.cfg"
+unsafe = ["dispatch-fencing/unsafe-no-fence.cfg"]
+
+[[model]]
+kind = "tla"
+module = "SchedulerDrainRebalance"
+safe = "scheduler-rebalance/safe.cfg"
+unsafe = [
+  "scheduler-rebalance/unsafe-admit-draining.cfg",
+  "scheduler-rebalance/unsafe-double-place.cfg",
+]
+sources = [
+  { path = "crates/fleet-core/src/scheduler.rs", sha256 = "8a70e8643d85e94b5a428251e69deef2831cdf969fabd6e26e03b4e6ead22a9c" },
+]
+
+[[model]]
+kind = "tla"
+module = "JobSandboxCleanup"
+safe = "job-lifecycle/safe.cfg"
+unsafe = [
+  "job-lifecycle/unsafe-no-error-cleanup.cfg",
+  "job-lifecycle/unsafe-poison-sample.cfg",
+]
+
+[[model]]
+kind = "tla"
+module = "SessionAttachment"
+safe = "session-attach/safe.cfg"
+unsafe = [
+  "session-attach/unsafe-no-space-label.cfg",
+  "session-attach/unsafe-skip-verify.cfg",
+  "session-attach/unsafe-skip-daemon-reconcile.cfg",
+]
+
+[[model]]
+kind = "tla"
+module = "WatchLifecycle"
+safe = "watch-lifecycle/safe.cfg"
+unsafe = [
+  "watch-lifecycle/unsafe-double-wake.cfg",
+  "watch-lifecycle/unsafe-stale-label.cfg",
+]
+sources = [
+  { path = "crates/fleet-core/src/watch.rs", sha256 = "a6f91dbc2620e1469437e7d9f3ff2aa8aa23bb6a65c3eeb167c1e82cd0de0de0" },
+]
+
+[[model]]
+kind = "tla"
+module = "SchedulerAdmission"
+safe = "scheduler-admission/safe.cfg"
+unsafe = [
+  "scheduler-admission/unsafe-skip-cap.cfg",
+  "scheduler-admission/unsafe-skip-thermal.cfg",
+]
+sources = [
+  { path = "crates/fleet-core/src/scheduler.rs", sha256 = "8a70e8643d85e94b5a428251e69deef2831cdf969fabd6e26e03b4e6ead22a9c" },
+]
+
+[[model]]
+kind = "tla"
+module = "LeaseLifecycle"
+safe = "lease-lifecycle/safe.cfg"
+unsafe = [
+  "lease-lifecycle/unsafe-double-lease.cfg",
+  "lease-lifecycle/unsafe-skip-expiry.cfg",
+]

@@ -86,6 +86,8 @@ pub struct GateCheckOverride {
     #[serde(default)]
     pub run: Option<String>,
     #[serde(default)]
+    pub autofix: Option<String>,
+    #[serde(default)]
     pub cache: Option<GateCacheMode>,
     #[serde(default)]
     pub exclusive: Option<bool>,
@@ -146,6 +148,8 @@ pub struct GateCheckSpec {
     pub cwd: String,
     pub inputs: Vec<String>,
     pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofix: Option<String>,
     pub cache: GateCacheMode,
     pub exclusive: bool,
     pub abort_on_fast_fail: bool,
@@ -178,6 +182,7 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
         cwd: cwd.to_owned(),
         inputs: inputs.iter().map(|s| (*s).to_owned()).collect(),
         run: run.to_owned(),
+        autofix: None,
         cache,
         exclusive,
         abort_on_fast_fail,
@@ -208,8 +213,8 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
             false,
             2,
         )]),
-        "rust-workspace" => Ok(vec![
-            spec(
+        "rust-workspace" => {
+            let mut fmt = spec(
                 "rust-fmt",
                 GateTier::PreSubmit,
                 ".",
@@ -219,54 +224,58 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
                 false,
                 false,
                 1,
-            ),
-            spec(
-                "rust-machete",
-                GateTier::PreSubmit,
-                ".",
-                &["Cargo.toml", "**/Cargo.toml"],
-                "if command -v cargo-machete >/dev/null 2>&1; then cargo machete; fi",
-                GateCacheMode::TreeHash,
-                false,
-                false,
-                1,
-            ),
-            spec(
-                "rust-clippy",
-                GateTier::Land,
-                ".",
-                &["Cargo.toml", "Cargo.lock", "**/*.rs"],
-                "cargo clippy --workspace --all-targets -- -D warnings",
-                GateCacheMode::None,
-                false,
-                true,
-                25,
-            ),
-            spec(
-                "rust-test",
-                GateTier::Land,
-                ".",
-                &["Cargo.toml", "Cargo.lock", "**/*.rs"],
-                "if cargo nextest --version >/dev/null 2>&1; then cargo nextest run --workspace; else cargo test --workspace; fi",
-                GateCacheMode::None,
-                false,
-                true,
-                30,
-            ),
-            spec(
-                "rust-deny",
-                GateTier::Land,
-                ".",
-                &["Cargo.toml", "Cargo.lock"],
-                "if [ -f deny.toml ] && command -v cargo-deny >/dev/null 2>&1; then cargo deny check; fi",
-                GateCacheMode::TreeHash,
-                false,
-                false,
-                2,
-            ),
-        ]),
-        "python-ruff" => Ok(vec![
-            spec(
+            );
+            fmt.autofix = Some("cargo fmt --all".to_owned());
+            Ok(vec![
+                fmt,
+                spec(
+                    "rust-machete",
+                    GateTier::PreSubmit,
+                    ".",
+                    &["Cargo.toml", "**/Cargo.toml"],
+                    "if command -v cargo-machete >/dev/null 2>&1; then cargo machete; fi",
+                    GateCacheMode::TreeHash,
+                    false,
+                    false,
+                    1,
+                ),
+                spec(
+                    "rust-clippy",
+                    GateTier::Land,
+                    ".",
+                    &["Cargo.toml", "Cargo.lock", "**/*.rs"],
+                    "cargo clippy --workspace --all-targets -- -D warnings",
+                    GateCacheMode::None,
+                    false,
+                    true,
+                    25,
+                ),
+                spec(
+                    "rust-test",
+                    GateTier::Land,
+                    ".",
+                    &["Cargo.toml", "Cargo.lock", "**/*.rs"],
+                    "if cargo nextest --version >/dev/null 2>&1; then cargo nextest run --workspace; else cargo test --workspace; fi",
+                    GateCacheMode::None,
+                    false,
+                    true,
+                    30,
+                ),
+                spec(
+                    "rust-deny",
+                    GateTier::Land,
+                    ".",
+                    &["Cargo.toml", "Cargo.lock"],
+                    "if [ -f deny.toml ] && command -v cargo-deny >/dev/null 2>&1; then cargo deny check; fi",
+                    GateCacheMode::TreeHash,
+                    false,
+                    false,
+                    2,
+                ),
+            ])
+        }
+        "python-ruff" => {
+            let mut ruff = spec(
                 "python-ruff",
                 GateTier::PreSubmit,
                 ".",
@@ -276,21 +285,25 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
                 false,
                 false,
                 2,
-            ),
-            spec(
-                "python-test",
-                GateTier::Land,
-                ".",
-                &["**/*.py"],
-                "if command -v pytest >/dev/null 2>&1; then pytest -q; else python3 -m unittest discover -s tests -q; fi",
-                GateCacheMode::None,
-                false,
-                true,
-                15,
-            ),
-        ]),
-        "nextjs-biome" => Ok(vec![
-            spec(
+            );
+            ruff.autofix = Some("ruff check --fix . && ruff format .".to_owned());
+            Ok(vec![
+                ruff,
+                spec(
+                    "python-test",
+                    GateTier::Land,
+                    ".",
+                    &["**/*.py"],
+                    "if command -v pytest >/dev/null 2>&1; then pytest -q; else python3 -m unittest discover -s tests -q; fi",
+                    GateCacheMode::None,
+                    false,
+                    true,
+                    15,
+                ),
+            ])
+        }
+        "nextjs-biome" => {
+            let mut biome = spec(
                 "ui-biome",
                 GateTier::PreSubmit,
                 "ui",
@@ -300,19 +313,23 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
                 true,
                 false,
                 3,
-            ),
-            spec(
-                "ui-tsc",
-                GateTier::Land,
-                "ui",
-                &["ui/**"],
-                "bunx tsc --noEmit",
-                GateCacheMode::None,
-                false,
-                true,
-                10,
-            ),
-        ]),
+            );
+            biome.autofix = Some("bunx biome check --write .".to_owned());
+            Ok(vec![
+                biome,
+                spec(
+                    "ui-tsc",
+                    GateTier::Land,
+                    "ui",
+                    &["ui/**"],
+                    "bunx tsc --noEmit",
+                    GateCacheMode::None,
+                    false,
+                    true,
+                    10,
+                ),
+            ])
+        }
         "sim-check" => Ok(vec![spec(
             "sim-check",
             GateTier::Land,
@@ -380,6 +397,10 @@ impl GateConfig {
                 if let Some(ref r) = ov.run {
                     existing.run.clone_from(r);
                 }
+                if let Some(ref fx) = ov.autofix {
+                    let trimmed = fx.trim();
+                    existing.autofix = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
                 if let Some(c) = ov.cache {
                     existing.cache = c;
                 }
@@ -415,6 +436,12 @@ impl GateConfig {
                         cwd: ov.cwd.clone().unwrap_or_else(|| ".".to_owned()),
                         inputs: ov.inputs.clone().unwrap_or_default(),
                         run,
+                        autofix: ov
+                            .autofix
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
                         cache: ov.cache.unwrap_or(GateCacheMode::None),
                         exclusive: ov.exclusive.unwrap_or(false),
                         abort_on_fast_fail: ov.abort_on_fast_fail.unwrap_or(false),
@@ -737,6 +764,39 @@ presets = ["design-lint"]
             false,
         )?;
         assert_eq!(unmatched.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn autofix_inherits_from_presets_and_allows_override() -> Result<(), GateConfigError> {
+        let cfg = GateConfig::from_toml(
+            r#"
+presets = ["rust-workspace", "python-ruff"]
+
+[check.python-ruff]
+autofix = "ruff check --fix --unsafe-fixes ."
+
+[check.custom-gen]
+tier = "pre-submit"
+run = "python3 scripts/check.py"
+autofix = "python3 scripts/check.py --fix"
+"#,
+        )?;
+        let specs = cfg.resolve_checks()?;
+        let by_name: BTreeMap<&str, &GateCheckSpec> =
+            specs.iter().map(|s| (s.name.as_str(), s)).collect();
+        assert_eq!(
+            by_name["rust-fmt"].autofix.as_deref(),
+            Some("cargo fmt --all")
+        );
+        assert_eq!(
+            by_name["python-ruff"].autofix.as_deref(),
+            Some("ruff check --fix --unsafe-fixes .")
+        );
+        assert_eq!(
+            by_name["custom-gen"].autofix.as_deref(),
+            Some("python3 scripts/check.py --fix")
+        );
         Ok(())
     }
 }

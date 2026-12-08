@@ -22,6 +22,7 @@ pub const JOB_RUN_VALUE_FLAGS: &[&str] = &[
 /// Known boolean / help flags accepted by `fleet job run` (and `job run`).
 pub const JOB_RUN_BOOL_FLAGS: &[&str] = &[
     "--auto-size",
+    "--no-auto-size",
     "--dry-run",
     "--json",
     "-h",
