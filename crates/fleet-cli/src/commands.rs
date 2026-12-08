@@ -482,7 +482,13 @@ pub(crate) fn cmd_progress(id: &str, attempt: u64, epoch: u64, note: &str) -> Re
     Ok(())
 }
 
-pub(crate) fn cmd_deliver(id: &str, attempt: u64, epoch: u64, proof: &str) -> Result<()> {
+pub(crate) fn cmd_deliver(
+    id: &str,
+    attempt: u64,
+    epoch: u64,
+    proof: &str,
+    keep_open: bool,
+) -> Result<()> {
     let mut store = FleetStore::open(&default_db_path())?;
     let updated = store
         .transition_job(
@@ -494,14 +500,35 @@ pub(crate) fn cmd_deliver(id: &str, attempt: u64, epoch: u64, proof: &str) -> Re
             SystemClock.now_ms(),
         )
         .context("attempt-fenced delivery rejected")?;
+
+    let target_session = updated.session_id.clone().or_else(|| {
+        std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    let close_now = !keep_open && target_session.is_some();
+
     println!(
         "{}",
         serde_json::to_string(&serde_json::json!({
             "id": updated.id,
             "state": updated.state,
             "proof": updated.proof,
+            "session_id": target_session,
+            "keep_open": keep_open,
+            "auto_close_requested": close_now,
         }))?
     );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    if let Some(ref sid) = target_session
+        && !keep_open
+    {
+        let cfg = load_config_or_default();
+        if let Ok(host) = build_session_host(&cfg) {
+            let _ = crate::session::close_delivered_session(host.as_ref(), sid, keep_open);
+        }
+    }
     Ok(())
 }
 

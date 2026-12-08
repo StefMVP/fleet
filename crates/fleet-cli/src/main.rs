@@ -148,6 +148,9 @@ enum Commands {
         epoch: u64,
         #[arg(long)]
         proof: String,
+        /// Keep the worker's terminal tab open instead of auto-closing it on delivery.
+        #[arg(long)]
+        keep_open: bool,
     },
     /// Spawn an interactive coding agent attached as a visible tab in the current workspace.
     Spawn {
@@ -184,6 +187,12 @@ enum Commands {
         /// Read initial interactive prompt from a file.
         #[arg(long)]
         task_file: Option<String>,
+        /// Skip automatic brief-lint validation on `--task-file`.
+        #[arg(long)]
+        no_brief_lint: bool,
+        /// Mark the spawned worker tab to stay open on `fleet deliver` / `fleet close --done`.
+        #[arg(long)]
+        keep_open: bool,
         /// Record an attempt-fenced ledger job for this repo.
         #[arg(long)]
         repo: Option<String>,
@@ -243,6 +252,9 @@ enum Commands {
         /// Close all `done` child sessions of the caller (or of `--space`).
         #[arg(long)]
         done: bool,
+        /// Keep these terminal IDs or names open when running `--done`.
+        #[arg(long = "keep-open")]
+        keep_open: Vec<String>,
         /// Target workspace / Herdr space name or ID (required with `--done` outside a lead).
         #[arg(long)]
         space: Option<String>,
@@ -903,7 +915,8 @@ fn main() -> Result<()> {
             attempt,
             epoch,
             proof,
-        } => commands::cmd_deliver(&id, attempt, epoch, &proof)?,
+            keep_open,
+        } => commands::cmd_deliver(&id, attempt, epoch, &proof, keep_open)?,
         Commands::Spawn {
             name,
             cwd,
@@ -916,6 +929,8 @@ fn main() -> Result<()> {
             job_class,
             task,
             task_file,
+            no_brief_lint,
+            keep_open,
             repo,
             branch,
             no_parent,
@@ -936,6 +951,8 @@ fn main() -> Result<()> {
             job_class,
             task,
             task_file,
+            no_brief_lint,
+            keep_open,
             repo,
             branch,
             no_parent,
@@ -967,6 +984,7 @@ fn main() -> Result<()> {
         Commands::Close {
             terminals,
             done,
+            keep_open,
             space,
             force,
             dry_run,
@@ -974,6 +992,7 @@ fn main() -> Result<()> {
         } => session::cmd_close(&session::CloseOpts {
             terminals,
             done,
+            keep_open,
             space,
             force,
             dry_run,
@@ -1121,6 +1140,7 @@ mod tests {
             Commands::Close {
                 ref terminals,
                 done: true,
+                keep_open: _,
                 space: Some(ref sp),
                 force: false,
                 dry_run: true,

@@ -34,6 +34,8 @@ pub(crate) struct SpawnOpts {
     pub(crate) job_class: Option<String>,
     pub(crate) task: Option<String>,
     pub(crate) task_file: Option<String>,
+    pub(crate) no_brief_lint: bool,
+    pub(crate) keep_open: bool,
     pub(crate) repo: Option<String>,
     pub(crate) branch: Option<String>,
     pub(crate) no_parent: bool,
@@ -56,11 +58,15 @@ pub(crate) struct AttachOpts {
 pub(crate) struct CloseOpts {
     pub(crate) terminals: Vec<String>,
     pub(crate) done: bool,
+    pub(crate) keep_open: Vec<String>,
     pub(crate) space: Option<String>,
     pub(crate) force: bool,
     pub(crate) dry_run: bool,
     pub(crate) json: bool,
 }
+
+/// Session label marking a worker tab to stay open on `fleet deliver` and `fleet close --done`.
+pub(crate) const KEEP_OPEN_LABEL_KEY: &str = "fleet.keep_open";
 
 const fn status_str(status: AgentStatus) -> &'static str {
     match status {
@@ -364,7 +370,21 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
     )?;
 
     let raw_prompt = if let Some(ref tf) = opts.task_file {
-        Some(std::fs::read_to_string(expand_tilde(tf)).with_context(|| format!("read {tf}"))?)
+        let expanded = expand_tilde(tf);
+        let text = std::fs::read_to_string(&expanded).with_context(|| format!("read {tf}"))?;
+        if !opts.no_brief_lint {
+            let issues = fleet_core::brief_lint::lint_brief(&text, caller_session.as_deref());
+            if !issues.is_empty() {
+                let details: Vec<String> = issues.iter().map(|i| format!("  - {i}")).collect();
+                bail!(
+                    "brief-lint failed for {} ({} issue(s)):\n{}\n(pass --no-brief-lint to bypass)",
+                    expanded.display(),
+                    issues.len(),
+                    details.join("\n"),
+                );
+            }
+        }
+        Some(text)
     } else {
         opts.task.clone()
     };
@@ -412,6 +432,9 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
     metadata.insert("fleet.client".to_owned(), profile.id.clone());
     if opts.hidden {
         metadata.insert("fleet.hidden".to_owned(), "1".to_owned());
+    }
+    if opts.keep_open {
+        metadata.insert(KEEP_OPEN_LABEL_KEY.to_owned(), "1".to_owned());
     }
 
     if opts.dry_run {
@@ -701,6 +724,19 @@ fn select_close_targets(
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
 
+    let mut keep_open_ids = BTreeSet::new();
+    for raw in &opts.keep_open {
+        let needle = raw.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        if let Ok(target) = resolve_session_ref(sessions, needle, caller_session) {
+            keep_open_ids.insert(target.id.clone());
+        } else {
+            keep_open_ids.insert(needle.to_owned());
+        }
+    }
+
     if opts.done {
         if let Some(space_id) = resolved_space {
             for s in sessions {
@@ -709,6 +745,7 @@ fn select_close_targets(
                     && s.parent_id.is_some()
                     && s.status == AgentStatus::Done
                     && caller_session.is_none_or(|c| s.id != c)
+                    && !keep_open_ids.contains(&s.id)
                     && seen.insert(s.id.clone())
                 {
                     selected.push(s.clone());
@@ -720,6 +757,7 @@ fn select_close_targets(
                     && s.parent_id.as_deref() == Some(caller)
                     && s.status == AgentStatus::Done
                     && s.id != caller
+                    && !keep_open_ids.contains(&s.id)
                     && seen.insert(s.id.clone())
                 {
                     selected.push(s.clone());
@@ -790,7 +828,16 @@ fn run_close_with_host(
         None => None,
     };
     let sessions = host.list_all_sessions()?;
-    let targets = select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
+    let mut targets =
+        select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
+    if opts.done && !opts.force {
+        let explicit: BTreeSet<&str> = opts.terminals.iter().map(String::as_str).collect();
+        targets.retain(|t| {
+            explicit.contains(t.id.as_str())
+                || explicit.contains(t.label.as_str())
+                || !has_keep_open_label(host, &t.id)
+        });
+    }
     if !opts.dry_run {
         for target in &targets {
             host.close_session(&target.id)
@@ -798,6 +845,35 @@ fn run_close_with_host(
         }
     }
     Ok(targets)
+}
+
+fn has_keep_open_label(host: &dyn SessionHost, session_id: &str) -> bool {
+    matches!(
+        host.get_label(session_id, KEEP_OPEN_LABEL_KEY),
+        Ok(Some(v)) if matches!(v.trim(), "1" | "true" | "yes")
+    )
+}
+
+/// Closes a delivered worker's child session cleanly unless `--keep-open` or `fleet.keep_open=1`
+/// is set, or the session is a top-level lead/owner session (`parent_id.is_none()`).
+pub(crate) fn close_delivered_session(
+    host: &dyn SessionHost,
+    session_id: &str,
+    keep_open: bool,
+) -> bool {
+    if keep_open || session_id.trim().is_empty() || has_keep_open_label(host, session_id) {
+        return false;
+    }
+    let Ok(sessions) = host.list_all_sessions() else {
+        return false;
+    };
+    let Some(target) = sessions.iter().find(|s| s.id == session_id) else {
+        return false;
+    };
+    if !target.is_live() || target.parent_id.is_none() {
+        return false;
+    }
+    host.close_session(session_id).is_ok()
 }
 
 pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
@@ -916,6 +992,7 @@ mod tests {
         CloseOpts {
             terminals: Vec::new(),
             done: false,
+            keep_open: Vec::new(),
             space: None,
             force: false,
             dry_run: false,
@@ -1167,6 +1244,71 @@ mod tests {
         let picked = select_close_targets(&sessions, &opts, Some("t6cr"), None)?;
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].id, "t6dh");
+        Ok(())
+    }
+
+    #[test]
+    fn close_done_and_deliver_honor_keep_open_flag_and_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = SimSessionHost::new();
+        let lead = host.create_session(&CreateSessionRequest {
+            label: "lead".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp1".to_owned()),
+            parent_session: None,
+            command: vec!["agy".to_owned()],
+            metadata: BTreeMap::new(),
+        })?;
+        let w1 = host.create_session(&CreateSessionRequest {
+            label: "w1".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp1".to_owned()),
+            parent_session: Some(lead.id.clone()),
+            command: vec!["agy".to_owned()],
+            metadata: BTreeMap::new(),
+        })?;
+        let w2 = host.create_session(&CreateSessionRequest {
+            label: "w2-keep".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp1".to_owned()),
+            parent_session: Some(lead.id.clone()),
+            command: vec!["agy".to_owned()],
+            metadata: BTreeMap::new(),
+        })?;
+        let w3 = host.create_session(&CreateSessionRequest {
+            label: "w3-flag".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp1".to_owned()),
+            parent_session: Some(lead.id.clone()),
+            command: vec!["agy".to_owned()],
+            metadata: BTreeMap::new(),
+        })?;
+
+        host.set_session_state(&w1.id, AgentStatus::Done, Some(1))?;
+        host.set_session_state(&w2.id, AgentStatus::Done, Some(1))?;
+        host.set_session_state(&w3.id, AgentStatus::Done, Some(1))?;
+        host.set_label(&w2.id, KEEP_OPEN_LABEL_KEY, Some("1"))?;
+
+        // `--done --keep-open w3-flag` closes only w1 (w2 has label, w3 excluded by CLI flag).
+        let mut opts = base_opts();
+        opts.done = true;
+        opts.keep_open = vec!["w3-flag".to_owned()];
+        let closed = run_close_with_host(&host, &opts, Some(&lead.id))?;
+        let closed_ids: Vec<&str> = closed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(closed_ids, vec![w1.id.as_str()]);
+
+        // `close_delivered_session` honors keep_open=true, honors fleet.keep_open=1 label,
+        // refuses to close top-level lead, and closes eligible child w3 cleanly.
+        assert!(!close_delivered_session(&host, &w3.id, true));
+        assert!(!close_delivered_session(&host, &w2.id, false));
+        assert!(!close_delivered_session(&host, &lead.id, false));
+        assert!(close_delivered_session(&host, &w3.id, false));
+
+        // w3 is gone, lead and w2 remain open.
+        let remaining: Vec<String> = host.list_sessions()?.into_iter().map(|s| s.id).collect();
+        assert!(remaining.contains(&lead.id));
+        assert!(remaining.contains(&w2.id));
+        assert!(!remaining.contains(&w3.id));
         Ok(())
     }
 }

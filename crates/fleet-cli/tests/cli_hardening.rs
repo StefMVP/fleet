@@ -989,3 +989,101 @@ fn cli_spawn_dry_run_exposes_trust_strategy_without_mutating_config_and_clients_
     }
     Ok(())
 }
+
+#[test]
+fn cli_spawn_enforces_brief_lint_on_task_file_with_escape_hatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work)?;
+    std::fs::write(
+        &cfg_path,
+        "[owner]\nname = \"test\"\n\n[session_host]\nadapter = \"tmux\"\n",
+    )?;
+
+    let bad_brief = dir.path().join("bad-brief.md");
+    std::fs::write(&bad_brief, "goal: do stuff\ncoordinate with sibling t6fb\n")?;
+
+    let good_brief = dir.path().join("good-brief.md");
+    std::fs::write(
+        &good_brief,
+        "goal: verify guard\ndone:\n- guard passes\ninputs:\n- /home/example/work/fleet/README.md\nowns: fleet only\ntimebox: 20m\nreport file: /tmp/report.md; send to t6d0\n",
+    )?;
+
+    let bin = env!("CARGO_BIN_EXE_fleet");
+
+    // 1. Invalid brief fails fast before spawning.
+    let fail = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("HC_TERMINAL_ID", "t6d0")
+        .args([
+            "spawn",
+            "--name",
+            "w-bad",
+            "--client",
+            "claude",
+            "--cwd",
+            &work.to_string_lossy(),
+            "--task-file",
+            &bad_brief.to_string_lossy(),
+            "--dry-run",
+        ])
+        .output()?;
+    assert!(!fail.status.success(), "expected brief-lint rejection");
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("brief-lint failed"), "stderr={stderr}");
+    assert!(stderr.contains("t6fb"), "stderr={stderr}");
+    assert!(stderr.contains("--no-brief-lint"), "stderr={stderr}");
+
+    // 2. Explicit `--no-brief-lint` escape hatch allows dry-run to proceed.
+    let bypass = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("HC_TERMINAL_ID", "t6d0")
+        .args([
+            "spawn",
+            "--name",
+            "w-bypass",
+            "--client",
+            "claude",
+            "--cwd",
+            &work.to_string_lossy(),
+            "--task-file",
+            &bad_brief.to_string_lossy(),
+            "--no-brief-lint",
+            "--dry-run",
+        ])
+        .output()?;
+    assert!(
+        bypass.status.success(),
+        "expected --no-brief-lint bypass to succeed: {}",
+        String::from_utf8_lossy(&bypass.stderr)
+    );
+
+    // 3. Valid brief passes brief-lint cleanly (works across clients: claude, codex, agy).
+    for client in ["claude", "codex", "agy"] {
+        let ok = Command::new(bin)
+            .env("FLEET_CONFIG", &cfg_path)
+            .env("HC_TERMINAL_ID", "t6d0")
+            .args([
+                "spawn",
+                "--name",
+                "w-good",
+                "--client",
+                client,
+                "--cwd",
+                &work.to_string_lossy(),
+                "--task-file",
+                &good_brief.to_string_lossy(),
+                "--dry-run",
+            ])
+            .output()?;
+        assert!(
+            ok.status.success(),
+            "valid brief failed for client {client}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    Ok(())
+}
