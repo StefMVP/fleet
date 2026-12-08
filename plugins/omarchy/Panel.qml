@@ -475,32 +475,62 @@ BarWidget {
   }
 
   readonly property bool showLocalUsage: opened && activeView === "hosts"
+  readonly property var usageHostNames: root.hosts
+    .map(function(h) { return h && h.name ? String(h.name) : "" })
+    .filter(function(n) { return n.length > 0 && n !== "local" })
+  readonly property string usageHostKey: usageHostNames.join(",")
   property var localUsage: null
+
+  function triggerLocalUsage() {
+    if (!root.showLocalUsage) return
+    var names = root.usageHostNames.length > 0 ? root.usageHostNames : Fleet.Store.hostList
+    if (!names || names.length === 0) return
+    if (usageProcess.running) return
+    usageProcess.command = [
+      "python3",
+      Qt.resolvedUrl("local_usage.py").toString().replace(/^file:\/\//, "")
+    ].concat(names)
+    usageProcess.running = true
+  }
+
   onShowLocalUsageChanged: {
-    root.localUsage = null
     if (showLocalUsage) {
-      usageProcess.running = true
+      root.localUsage = null
+      triggerLocalUsage()
+    } else {
+      root.localUsage = null
+    }
+  }
+
+  onUsageHostKeyChanged: {
+    if (root.showLocalUsage && root.usageHostNames.length > 0 && !root.localUsage) {
+      triggerLocalUsage()
     }
   }
 
   Process {
     id: usageProcess
-    command: ["python3", Qt.resolvedUrl("local_usage.py").toString().replace(/^file:\/\//, "")].concat(Fleet.Store.hostList)
+    command: ["python3", Qt.resolvedUrl("local_usage.py").toString().replace(/^file:\/\//, "")]
     stdout: SplitParser {
       onRead: function(line) {
-        try { root.localUsage = JSON.parse(line) } catch (error) { root.localUsage = null }
+        try {
+          var parsed = JSON.parse(line)
+          if (parsed && typeof parsed === "object") root.localUsage = parsed
+        } catch (error) {
+          root.localUsage = ({})
+        }
       }
     }
     onExited: (exitCode, exitStatus) => {
-      if (exitCode !== 0 || !root.localUsage) root.localUsage = ({})
+      if (exitCode !== 0 && !root.localUsage) root.localUsage = ({})
     }
   }
 
   Timer {
-    interval: 15000
+    interval: 8000
     repeat: true
     running: root.showLocalUsage
-    onTriggered: usageProcess.running = true
+    onTriggered: root.triggerLocalUsage()
   }
 
   // ── Click PopupCard ──────────────────────────────────────────────────

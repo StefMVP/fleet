@@ -137,13 +137,25 @@ function summarizeFleet(snapshot) {
 function cpuSubline(host) {
   if (!host || !host.cpu) return ""
   var parts = []
-  if (host.jobs && host.jobs.available && host.jobs.budgetCpus > 0) {
-    parts.push(host.jobs.usedCpus + "/" + host.jobs.budgetCpus + " vCPU")
+  if (host.jobs && host.jobs.available && host.jobs.budgetCpus > 0 && host.jobs.usedCpus > 0) {
+    parts.push(host.jobs.usedCpus + "/" + host.jobs.budgetCpus + "c")
+  } else {
+    parts.push(host.cpu.cores + "c")
   }
-  parts.push(host.cpu.cores + " cores")
   if (Number(host.cpu.wait) >= 0.5) {
-    parts.push(Number(host.cpu.wait).toFixed(1) + "% CPU pressure (10s)")
+    parts.push(Math.round(Number(host.cpu.wait)) + "% pressure")
   }
+  return parts.join(" · ")
+}
+
+function gpuMetaLine(gpu) {
+  if (!gpu || !gpu.available) return ""
+  var parts = []
+  if (gpu.memTotalMb > 0) {
+    parts.push(formatMbShort(gpu.memUsedMb) + "/" + formatMbShort(gpu.memTotalMb))
+  }
+  var temp = formatTemp(gpu.tempC)
+  if (temp) parts.push(temp)
   return parts.join(" · ")
 }
 

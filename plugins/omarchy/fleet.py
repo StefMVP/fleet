@@ -12,6 +12,8 @@ import json
 import os
 import select
 import shutil
+import sqlite3
+import statistics
 import subprocess
 import sys
 import time
@@ -19,6 +21,7 @@ import time
 MIB = 1024 * 1024
 HEALTH_TO_LEVEL = {"normal": 0, "busy": 1, "warning": 2, "critical": 3}
 SLOT_TIERS = ((1, 2), (2, 4), (4, 8))
+DEFAULT_FLEET_DB = os.path.expanduser("~/.local/state/fleet/fleet.db")
 
 
 def resolve_fleet_bin(explicit: str | None) -> str:
@@ -76,9 +79,205 @@ def compute_slots(tel: dict) -> list[dict]:
     return out
 
 
-def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
+def read_db_stats(db_path: str, window_sec: int, now_sec: float | None = None) -> dict:
+    """Read active/queued jobs and recent window flow stats from fleet.db in read-only mode."""
+    empty = {
+        "available": False,
+        "active_by_host": {},
+        "queued_by_host": {},
+        "done": 0,
+        "failed": 0,
+        "active": 0,
+        "queued": 0,
+        "p50_run_sec": None,
+        "host_work_sec": {},
+        "host_waste_sec": {},
+        "host_jobs": {},
+        "failing_checks": [],
+        "slowest_checks": [],
+        "recent_failures": [],
+    }
+    if not db_path or not os.path.isfile(db_path):
+        return empty
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return empty
+
+    now_ms = int((now_sec if now_sec is not None else time.time()) * 1000)
+    cutoff_ms = now_ms - max(60, int(window_sec)) * 1000
+
+    active_by_host: dict[str, list[dict]] = {}
+    queued_by_host: dict[str, int] = {}
+    done_cnt = 0
+    failed_cnt = 0
+    active_cnt = 0
+    queued_cnt = 0
+    run_durations: list[float] = []
+    host_work_sec: dict[str, float] = {}
+    host_waste_sec: dict[str, float] = {}
+    host_jobs: dict[str, int] = {}
+    fail_groups: dict[str, dict] = {}
+    check_durations: dict[str, list[float]] = {}
+    recent_failures: list[dict] = []
+
+    try:
+        live_rows = conn.execute(
+            """
+            SELECT id, repo, check_name, cpus, memory_mb, state, backend, sandbox_name, created_at_ms, trace_id
+            FROM sandbox_tasks
+            WHERE state IN ('running', 'queued')
+            ORDER BY created_at_ms ASC
+            """
+        ).fetchall()
+        for row in live_rows:
+            state = str(row["state"] or "")
+            backend = str(row["backend"] or "")
+            created_ms = int(row["created_at_ms"] or now_ms)
+            age_sec = max(0, int((now_ms - created_ms) / 1000))
+            if state == "running":
+                active_cnt += 1
+            elif state == "queued":
+                queued_cnt += 1
+                if backend:
+                    queued_by_host[backend] = queued_by_host.get(backend, 0) + 1
+            if backend:
+                repo = str(row["repo"] or "")
+                check = str(row["check_name"] or "")
+                mem_mb = int(row["memory_mb"] or 0)
+                active_by_host.setdefault(backend, []).append({
+                    "id": str(row["id"]),
+                    "repo": repo,
+                    "check": check,
+                    "profile": repo,
+                    "app": check,
+                    "sandbox": str(row["sandbox_name"] or row["id"]),
+                    "state": state,
+                    "cpus": int(row["cpus"] or 0),
+                    "memoryMb": mem_mb,
+                    "residentMb": mem_mb,
+                    "ageSec": age_sec,
+                    "traceId": str(row["trace_id"] or ""),
+                })
+
+        win_rows = conn.execute(
+            """
+            SELECT id, repo, check_name, state, backend, exit_code, created_at_ms, updated_at_ms
+            FROM sandbox_tasks
+            WHERE state IN ('succeeded', 'failed', 'cancelled')
+              AND updated_at_ms >= ?
+            ORDER BY updated_at_ms DESC
+            """,
+            (cutoff_ms,),
+        ).fetchall()
+        for row in win_rows:
+            state = str(row["state"] or "")
+            backend = str(row["backend"] or "")
+            repo_raw = str(row["repo"] or "").strip()
+            repo = os.path.basename(repo_raw.rstrip("/")) if "/" in repo_raw else repo_raw
+            check = str(row["check_name"] or "")
+            label = f"{repo} · {check}" if repo and check else (check or repo or str(row["id"]))
+            created_ms = int(row["created_at_ms"] or 0)
+            updated_ms = int(row["updated_at_ms"] or created_ms)
+            dur_sec = max(0.0, (updated_ms - created_ms) / 1000.0) if created_ms > 0 else 0.0
+
+            if state == "succeeded":
+                done_cnt += 1
+                if dur_sec > 0:
+                    run_durations.append(dur_sec)
+                    check_durations.setdefault(label, []).append(dur_sec)
+                if backend:
+                    host_work_sec[backend] = host_work_sec.get(backend, 0.0) + dur_sec
+                    host_jobs[backend] = host_jobs.get(backend, 0) + 1
+            elif state == "failed":
+                failed_cnt += 1
+                if dur_sec > 0:
+                    check_durations.setdefault(label, []).append(dur_sec)
+                if backend:
+                    host_waste_sec[backend] = host_waste_sec.get(backend, 0.0) + dur_sec
+                    host_jobs[backend] = host_jobs.get(backend, 0) + 1
+                grp = fail_groups.get(label)
+                if grp is None:
+                    fail_groups[label] = {"name": label, "count": 1, "wasteSec": dur_sec}
+                else:
+                    grp["count"] += 1
+                    grp["wasteSec"] += dur_sec
+                if len(recent_failures) < 5:
+                    recent_failures.append({
+                        "name": label,
+                        "backend": backend,
+                        "exitCode": row["exit_code"],
+                        "durationSec": round(dur_sec, 1),
+                        "ageSec": max(0, int((now_ms - updated_ms) / 1000)),
+                    })
+    except sqlite3.Error:
+        conn.close()
+        return empty
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    failing_checks = sorted(
+        (
+            {"name": g["name"], "count": g["count"], "wasteSec": round(g["wasteSec"], 1)}
+            for g in fail_groups.values()
+        ),
+        key=lambda x: (-x["wasteSec"], -x["count"], x["name"]),
+    )[:5]
+
+    slowest_checks = sorted(
+        (
+            {
+                "name": name,
+                "avgSec": round(sum(durs) / len(durs), 1),
+                "maxSec": round(max(durs), 1),
+                "totalSec": round(sum(durs), 1),
+            }
+            for name, durs in check_durations.items()
+            if durs
+        ),
+        key=lambda x: (-x["totalSec"], -x["maxSec"], x["name"]),
+    )[:5]
+
+    p50_run = round(statistics.median(run_durations), 1) if run_durations else None
+
+    return {
+        "available": True,
+        "active_by_host": active_by_host,
+        "queued_by_host": queued_by_host,
+        "done": done_cnt,
+        "failed": failed_cnt,
+        "active": active_cnt,
+        "queued": queued_cnt,
+        "p50_run_sec": p50_run,
+        "host_work_sec": host_work_sec,
+        "host_waste_sec": host_waste_sec,
+        "host_jobs": host_jobs,
+        "failing_checks": failing_checks,
+        "slowest_checks": slowest_checks,
+        "recent_failures": recent_failures,
+    }
+
+
+def format_snapshot(
+    snap: dict,
+    scheduler_host: str,
+    window_sec: int,
+    db_stats: dict | None = None,
+) -> dict:
     summary = snap.get("summary", {})
     ts_sec = float(snap.get("ts_ms", int(time.time() * 1000))) / 1000.0
+    stats = db_stats or {}
+    active_by_host = stats.get("active_by_host", {})
+    queued_by_host = stats.get("queued_by_host", {})
+    host_work_sec = stats.get("host_work_sec", {})
+    host_waste_sec = stats.get("host_waste_sec", {})
+    host_jobs = stats.get("host_jobs", {})
+    total_work_sec = sum(host_work_sec.values()) + sum(host_waste_sec.values())
+
     hosts = []
     flow_hosts = []
     total_used_cpus = 0
@@ -119,6 +318,12 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
         slots = compute_slots(tel)
         is_local = tel.get("ssh_rtt_ms") == 0
         slot_total = int(max_jobs) if max_jobs is not None else max(1, cores // 4)
+        host_items = active_by_host.get(name, [])
+        host_queued = max(int(row.get("queued_jobs", 0)), int(queued_by_host.get(name, 0)))
+        h_work_sec = round(float(host_work_sec.get(name, 0.0)), 1)
+        h_waste_sec = round(float(host_waste_sec.get(name, 0.0)), 1)
+        h_share = round(100.0 * (h_work_sec + h_waste_sec) / total_work_sec, 1) if total_work_sec > 0 else 0
+
         hosts.append(
             {
                 "name": name,
@@ -173,7 +378,7 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
                     "slots": slots,
                     "work": used_jobs,
                     "runners": 0,
-                    "queued": int(row.get("queued_jobs", 0)),
+                    "queued": host_queued,
                     "draining": draining,
                     "usedCpus": used_cpus,
                     "budgetCpus": cores,
@@ -181,7 +386,7 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
                     "budgetMemoryMb": int(tel.get("budget_memory_mb", 0)),
                     "hostError": "" if online else "unreachable",
                     "waitReasons": [],
-                    "items": [],
+                    "items": host_items,
                     "level": level,
                 },
             }
@@ -199,11 +404,11 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
                 "usedCpus": used_cpus,
                 "budgetCpus": cores,
                 "activeJobs": used_jobs,
-                "queuedJobs": int(row.get("queued_jobs", 0)),
-                "workSec1h": 0,
-                "wasteSec1h": 0,
-                "sharePct": 0,
-                "jobs1h": 0,
+                "queuedJobs": host_queued,
+                "workSec1h": h_work_sec,
+                "wasteSec1h": h_waste_sec,
+                "sharePct": h_share,
+                "jobs1h": int(host_jobs.get(name, 0)),
                 "runners1h": 0,
                 "lands1h": 0,
                 "failedLands1h": 0,
@@ -213,12 +418,19 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
 
     flow_score = int(summary.get("flow_score", 100))
     flow_level = 0 if flow_score >= 85 else (1 if flow_score >= 70 else (2 if flow_score >= 50 else 3))
-    queued_jobs = int(summary.get("queued_jobs", 0))
+    queued_jobs = max(int(summary.get("queued_jobs", 0)), int(stats.get("queued", 0)))
+    active_jobs_total = max(total_active_jobs, int(stats.get("active", 0)))
     bottleneck = str(summary.get("bottleneck", "healthy"))
-    if bottleneck == "healthy" and total_active_jobs == 0 and queued_jobs == 0:
+    if bottleneck == "healthy" and active_jobs_total == 0 and queued_jobs == 0:
         bottleneck_text = f"Idle · 0 queued · {summary.get('online_backends', 0)}/{summary.get('total_backends', 0)} online"
     else:
         bottleneck_text = f"{bottleneck} · {queued_jobs} queued"
+
+    wf_work_sec = round(sum(host_work_sec.values()), 1)
+    wf_waste_sec = round(sum(host_waste_sec.values()), 1)
+    wf_total_sec = round(wf_work_sec + wf_waste_sec, 1)
+    wf_work_pct = round(100.0 * wf_work_sec / wf_total_sec, 1) if wf_total_sec > 0 else 0
+    wf_waste_pct = round(100.0 * wf_waste_sec / wf_total_sec, 1) if wf_total_sec > 0 else 0
 
     return {
         "ts": ts_sec,
@@ -227,8 +439,8 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
             "ok": int(summary.get("online_backends", 0)) > 0,
             "draining": any(h["jobs"]["draining"] for h in hosts),
             "error": "",
-            "activeJobs": total_active_jobs,
-            "workJobs": total_active_jobs,
+            "activeJobs": active_jobs_total,
+            "workJobs": active_jobs_total,
             "runnerJobs": 0,
             "queuedJobs": queued_jobs,
             "usedCpus": total_used_cpus,
@@ -237,24 +449,31 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
         "flow": {
             "score": flow_score,
             "level": flow_level,
-            "active": total_active_jobs > 0 or queued_jobs > 0,
+            "active": active_jobs_total > 0 or queued_jobs > 0,
             "windowSec": window_sec,
             "bottleneck": bottleneck_text,
             "primarySharePct": 100,
             "penalties": {"queue": 0, "setup": 0, "waste": 0, "routing": 0, "offline": 0},
             "waterfall": {
-                "totalSec": 0, "workSec": 0, "queueSec": 0, "setupSec": 0, "wasteSec": 0,
-                "failedJobSec": 0, "cancelledJobSec": 0, "failedLandSec": 0, "failedDeploySec": 0,
+                "totalSec": wf_total_sec, "workSec": wf_work_sec, "queueSec": 0, "setupSec": 0, "wasteSec": wf_waste_sec,
+                "failedJobSec": wf_waste_sec, "cancelledJobSec": 0, "failedLandSec": 0, "failedDeploySec": 0,
                 "largestFailedJob": None,
-                "workPct": 0, "queuePct": 0, "setupPct": 0, "wastePct": 0,
+                "workPct": wf_work_pct, "queuePct": 0, "setupPct": 0, "wastePct": wf_waste_pct,
                 "p50QueueSec": None, "maxQueueSec": None,
                 "liveQueued": queued_jobs, "liveMaxWaitSec": 0,
             },
             "hosts": flow_hosts,
             "jobs": {
-                "available": True, "done": 0, "failed": 0, "active": total_active_jobs,
-                "queued": queued_jobs, "p50QueueSec": None, "maxQueueSec": None,
-                "p50RunSec": None, "waitingEvents": 0, "topWaitReason": "",
+                "available": True,
+                "done": int(stats.get("done", 0)),
+                "failed": int(stats.get("failed", 0)),
+                "active": active_jobs_total,
+                "queued": queued_jobs,
+                "p50QueueSec": None,
+                "maxQueueSec": None,
+                "p50RunSec": stats.get("p50_run_sec"),
+                "waitingEvents": 0,
+                "topWaitReason": "",
             },
             "land": {
                 "available": False, "landed": 0, "rejected": 0, "queued": 0, "verifying": 0,
@@ -263,7 +482,10 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
                 "deployFailed1h": 0,
             },
             "diagnostics": {
-                "failingChecks": [], "slowestChecks": [], "recentFailures": [], "recurringCauses": [],
+                "failingChecks": stats.get("failing_checks", []),
+                "slowestChecks": stats.get("slowest_checks", []),
+                "recentFailures": stats.get("recent_failures", []),
+                "recurringCauses": [],
             },
             "dailyHistory": [],
         },
@@ -271,9 +493,12 @@ def format_snapshot(snap: dict, scheduler_host: str, window_sec: int) -> dict:
     }
 
 
-def fetch_once(fleet_bin: str, scheduler: str, window_sec: int) -> dict:
+def fetch_once(fleet_bin: str, scheduler: str, window_sec: int, db_path: str = DEFAULT_FLEET_DB) -> dict:
     raw = subprocess.check_output([fleet_bin, "snapshot", "--json"], text=True, timeout=15)
-    return format_snapshot(json.loads(raw), scheduler_host=scheduler, window_sec=window_sec)
+    snap = json.loads(raw)
+    ts_sec = float(snap.get("ts_ms", int(time.time() * 1000))) / 1000.0
+    db_stats = read_db_stats(db_path, window_sec, now_sec=ts_sec)
+    return format_snapshot(snap, scheduler_host=scheduler, window_sec=window_sec, db_stats=db_stats)
 
 
 def main() -> int:
