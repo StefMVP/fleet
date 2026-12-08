@@ -418,6 +418,7 @@ pub(crate) fn cmd_status(json: bool) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "trace_id": fleet_core::state::resolve_trace_id(),
                 "jobs": jobs,
                 "sandbox_tasks": tasks,
                 "draining_backends": draining,
@@ -783,6 +784,37 @@ pub(crate) fn build_session_host(cfg: &FleetConfig) -> Result<Box<dyn SessionHos
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StopLossPolicy {
+    #[default]
+    Enforce,
+    ForceOverride,
+}
+
+impl StopLossPolicy {
+    pub(crate) const fn is_forced(self) -> bool {
+        matches!(self, Self::ForceOverride)
+    }
+}
+
+pub(crate) fn prepend_trace_env(command: &[String], trace_id: Option<&str>) -> Vec<String> {
+    let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return command.to_vec();
+    };
+    if command.is_empty() {
+        return Vec::new();
+    }
+    let already_has = command.iter().any(|arg| arg.starts_with("FLEET_TRACE_ID="));
+    if already_has {
+        return command.to_vec();
+    }
+    let mut out = Vec::with_capacity(command.len() + 2);
+    out.push("env".to_owned());
+    out.push(format!("FLEET_TRACE_ID={tid}"));
+    out.extend(command.iter().cloned());
+    out
+}
+
 pub(crate) struct JobRunOpts {
     pub(crate) id: Option<String>,
     pub(crate) repo: Option<String>,
@@ -801,6 +833,7 @@ pub(crate) struct JobRunOpts {
     pub(crate) auto_size: bool,
     pub(crate) dry_run: bool,
     pub(crate) json: bool,
+    pub(crate) stop_loss: StopLossPolicy,
     pub(crate) command: Vec<String>,
 }
 
@@ -952,6 +985,8 @@ fn try_fast_cache_hit(
         stderr: Some(String::new()),
         created_at_ms: SystemClock.now_ms(),
         updated_at_ms: SystemClock.now_ms(),
+        trace_id: fleet_core::state::resolve_trace_id(),
+        rev: opts.rev.clone(),
     };
     emit_job_run_result(&JobRunReport {
         done: &synthetic,
@@ -1386,6 +1421,25 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
     }
 
     let mut store = FleetStore::open(&default_db_path())?;
+    let effective_rev = git_spec
+        .as_ref()
+        .map(|g| g.head_sha.clone())
+        .or_else(|| opts.rev.clone());
+    if let Err(err) = fleet_job::check_stop_loss(
+        &store,
+        &repo_name,
+        &check_name,
+        effective_rev.as_deref(),
+        1,
+        opts.stop_loss.is_forced(),
+    ) {
+        if let fleet_job::JobEngineError::StopLossTriggered(diag) = &err
+            && opts.json
+        {
+            println!("{}", serde_json::to_string_pretty(diag)?);
+        }
+        return Err(anyhow::Error::new(err));
+    }
     if try_fast_cache_hit(
         &store,
         &opts,
@@ -1403,15 +1457,17 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
     // Atomically place and reserve a Starting slot inside a BEGIN IMMEDIATE transaction
     // so concurrent processes stripe cleanly across hosts and never oversubscribe max_jobs.
     let now_ms = SystemClock.now_ms();
+    let trace_id = fleet_core::state::resolve_trace_id();
     let task_id = opts
         .id
         .clone()
         .unwrap_or_else(|| format!("run-{now_ms}-{}", std::process::id()));
+    let propagated_command = prepend_trace_env(&opts.command, trace_id.as_deref());
     let mut task = SandboxTaskRecord {
         id: task_id,
         repo: repo_name.clone(),
         check_name: check_name.clone(),
-        command: opts.command.clone(),
+        command: propagated_command,
         cpus: eff_cpus,
         memory_mb: eff_mem_mb,
         state: SandboxTaskState::Queued,
@@ -1423,6 +1479,8 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         stderr: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        trace_id,
+        rev: effective_rev,
     };
     let decision = store.reserve_sandbox_task(&mut task, &telemetry, |live_backends| {
         if let Some(pinned) = effective_backend_override.as_deref()
@@ -1629,9 +1687,16 @@ pub(crate) fn cmd_throughput(json: bool) -> Result<()> {
         .collect();
 
     if json {
+        let trace_ids: Vec<String> = tasks
+            .iter()
+            .rev()
+            .filter_map(|t| t.trace_id.clone())
+            .take(20)
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "trace_id": fleet_core::state::resolve_trace_id(),
                 "summary": snap.summary,
                 "tasks": {
                     "total": hist.total,
@@ -1641,6 +1706,7 @@ pub(crate) fn cmd_throughput(json: bool) -> Result<()> {
                     "p50_duration_secs": hist.p50_dur,
                     "p90_duration_secs": hist.p90_dur,
                     "by_backend": hist.host_counts,
+                    "recent_trace_ids": trace_ids,
                 },
                 "check_cache": {
                     "entries": cache_entries,
@@ -2356,6 +2422,8 @@ mod tests {
             stderr: None,
             created_at_ms: now_ms - 120_000,
             updated_at_ms: now_ms - 120_000,
+            trace_id: None,
+            rev: None,
         };
         let fresh_task = SandboxTaskRecord {
             id: "fresh-test".to_owned(),

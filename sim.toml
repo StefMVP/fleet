@@ -47,6 +47,7 @@ mutants = [
     "tests/sim_mutants/job-no-error-cleanup.patch",
     "tests/sim_mutants/job-record-unmeasured-sample.patch",
     "tests/sim_mutants/job-cache-failed-result.patch",
+    "tests/sim_mutants/job-skip-stop-loss.patch",
 ]
 
 [[target]]

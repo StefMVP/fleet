@@ -22,6 +22,14 @@ use fleet_store::FleetStore;
 use crate::commands;
 
 #[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SpawnRole {
+    #[default]
+    Worker,
+    SpaceLead,
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct SpawnOpts {
     pub(crate) name: String,
     pub(crate) cwd: Option<String>,
@@ -39,6 +47,7 @@ pub(crate) struct SpawnOpts {
     pub(crate) repo: Option<String>,
     pub(crate) branch: Option<String>,
     pub(crate) no_parent: bool,
+    pub(crate) role: SpawnRole,
     pub(crate) allow_owner: bool,
     pub(crate) hidden: bool,
     pub(crate) dry_run: bool,
@@ -315,7 +324,7 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
     }
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
-    let caller_session = if opts.no_parent {
+    let caller_session = if opts.no_parent || opts.role == SpawnRole::SpaceLead {
         None
     } else {
         std::env::var("HC_TERMINAL_ID")
@@ -428,8 +437,22 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
         argv.extend(opts.extra_args.iter().cloned());
     }
 
+    let trace_id = fleet_core::state::resolve_trace_id();
     let mut metadata = BTreeMap::new();
-    metadata.insert("fleet.client".to_owned(), profile.id.clone());
+    match opts.role {
+        SpawnRole::Worker => {
+            metadata.insert("fleet.client".to_owned(), profile.id.clone());
+        }
+        SpawnRole::SpaceLead => {
+            metadata.insert("herdr.role".to_owned(), "lead".to_owned());
+            if let Some(ref sp) = resolved_space {
+                metadata.insert("herdr.lead.space".to_owned(), sp.clone());
+            }
+        }
+    }
+    if let Some(ref tid) = trace_id {
+        metadata.insert("fleet.trace_id".to_owned(), tid.clone());
+    }
     if opts.hidden {
         metadata.insert("fleet.hidden".to_owned(), "1".to_owned());
     }
@@ -463,6 +486,8 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
                 "argv": argv,
                 "path": spawn_path,
                 "hidden": opts.hidden,
+                "trace_id": trace_id,
+                "metadata": metadata,
             }))?
         );
         return Ok(());
@@ -501,6 +526,7 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
         let branch = opts.branch.unwrap_or_else(|| name.clone());
         let mut rec = JobRecord::new(&name, &name, &repo, &branch, now_ms);
         rec.session_id = Some(created.id.clone());
+        rec.trace_id = trace_id;
         let _ = store.insert_job(&rec);
     }
 

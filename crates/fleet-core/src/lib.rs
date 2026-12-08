@@ -6,6 +6,7 @@ pub mod owner;
 pub mod paths;
 pub mod placement;
 pub mod quota;
+pub mod resident_llm;
 pub mod scheduler;
 pub mod signals;
 pub mod state;

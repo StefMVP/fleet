@@ -64,6 +64,29 @@ pub struct JobRecord {
     pub updated_at_ms: i64,
     pub finished_at_ms: Option<i64>,
     pub delivered_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+/// Resolves the unified trace ID from `FLEET_TRACE_ID`, falling back to `HC_TERMINAL_ID`.
+pub fn resolve_trace_id_from<F>(get_env: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for key in ["FLEET_TRACE_ID", "HC_TERMINAL_ID"] {
+        if let Some(val) = get_env(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the unified trace ID from the current process environment.
+pub fn resolve_trace_id() -> Option<String> {
+    resolve_trace_id_from(|k| std::env::var(k).ok())
 }
 
 impl JobRecord {
@@ -90,6 +113,7 @@ impl JobRecord {
             updated_at_ms: now_ms,
             finished_at_ms: None,
             delivered_at_ms: None,
+            trace_id: None,
         }
     }
 
@@ -190,5 +214,30 @@ impl JobRecord {
         self.backend = backend;
         self.updated_at_ms = now_ms;
         (self.attempt, self.lease_epoch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_trace_id_prefers_fleet_trace_id_then_hc_terminal_id() {
+        let both = resolve_trace_id_from(|k| match k {
+            "FLEET_TRACE_ID" => Some("tr-explicit".to_owned()),
+            "HC_TERMINAL_ID" => Some("t6fh".to_owned()),
+            _ => None,
+        });
+        assert_eq!(both.as_deref(), Some("tr-explicit"));
+
+        let fallback = resolve_trace_id_from(|k| match k {
+            "FLEET_TRACE_ID" => Some("   ".to_owned()),
+            "HC_TERMINAL_ID" => Some("t6fh".to_owned()),
+            _ => None,
+        });
+        assert_eq!(fallback.as_deref(), Some("t6fh"));
+
+        let empty = resolve_trace_id_from(|_| None);
+        assert!(empty.is_none());
     }
 }

@@ -11,6 +11,7 @@ fleet-adapters.workspace = true
 fleet-core.workspace = true
 fleet-scheduler.workspace = true
 fleet-store.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

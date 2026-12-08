@@ -45,6 +45,14 @@
       },
       "default": {}
     },
+    "resident_llm": {
+      "$ref": "#/$defs/ResidentLlmConfig",
+      "default": {
+        "enabled": true,
+        "profiles_dir": null,
+        "state_path": null
+      }
+    },
     "session_host": {
       "$ref": "#/$defs/SessionHostConfig",
       "default": {
@@ -387,6 +395,30 @@
             {
               "type": "null"
             }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResidentLlmConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "profiles_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "state_path": {
+          "type": [
+            "string",
+            "null"
           ],
           "default": null
         }

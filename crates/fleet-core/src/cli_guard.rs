@@ -24,6 +24,7 @@ pub const JOB_RUN_BOOL_FLAGS: &[&str] = &[
     "--auto-size",
     "--no-auto-size",
     "--dry-run",
+    "--force",
     "--json",
     "-h",
     "--help",

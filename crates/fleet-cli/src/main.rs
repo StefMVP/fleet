@@ -4,6 +4,7 @@ mod batch;
 mod commands;
 mod env_cmd;
 mod gate;
+mod intake;
 mod session;
 mod watch;
 
@@ -111,6 +112,9 @@ enum Commands {
         fail_fast: bool,
         #[arg(long)]
         no_auto_size: bool,
+        /// Override the 2-round consecutive failure stop-loss guard.
+        #[arg(long)]
+        force: bool,
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
         #[arg(long)]
@@ -151,6 +155,30 @@ enum Commands {
         /// Keep the worker's terminal tab open instead of auto-closing it on delivery.
         #[arg(long)]
         keep_open: bool,
+    },
+    /// Route a voice or text request to an open Herdr space or create a new space + lead.
+    Intake {
+        /// User request text to route.
+        #[arg(long)]
+        text: String,
+        /// Execute the routing decision (without this flag, plans only).
+        #[arg(long)]
+        execute: bool,
+        /// Explicitly confirm a target space ID/name or `new` to create a new space.
+        #[arg(long)]
+        confirm_space: Option<String>,
+        /// Explicit existing workspace folder override.
+        #[arg(long)]
+        folder: Option<String>,
+        /// Optional coding agent client when spawning a new lead.
+        #[arg(long)]
+        client: Option<String>,
+        /// Skip local and cloud LLM routing; use deterministic keyword/repo fallback only.
+        #[arg(long)]
+        no_llm: bool,
+        /// Emit strict machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Spawn an interactive coding agent attached as a visible tab in the current workspace.
     Spawn {
@@ -202,6 +230,9 @@ enum Commands {
         /// Do not link parent terminal.
         #[arg(long)]
         no_parent: bool,
+        /// Spawn as a space lead (implies `--no-parent`, stamps `herdr.role=lead` + `herdr.lead.space=<space>`, omits worker labels).
+        #[arg(long)]
+        lead: bool,
         /// Explicitly allow spawning inside an owner checkout.
         #[arg(long)]
         allow_owner: bool,
@@ -367,6 +398,9 @@ struct JobRunArgs {
     no_auto_size: bool,
     #[arg(long)]
     dry_run: bool,
+    /// Override the 2-round consecutive failure stop-loss guard.
+    #[arg(long)]
+    force: bool,
     #[arg(long)]
     json: bool,
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -786,6 +820,11 @@ fn dispatch_job(command: JobCommands) -> Result<()> {
             auto_size: args.auto_size || !args.no_auto_size,
             dry_run: args.dry_run,
             json: args.json,
+            stop_loss: if args.force {
+                commands::StopLossPolicy::ForceOverride
+            } else {
+                commands::StopLossPolicy::Enforce
+            },
             command: args.command,
         }),
     }
@@ -883,6 +922,7 @@ fn main() -> Result<()> {
             capabilities,
             fail_fast,
             no_auto_size,
+            force,
             timeout_secs,
             json,
             specs,
@@ -899,6 +939,11 @@ fn main() -> Result<()> {
             auto_size: !no_auto_size,
             timeout_secs,
             json,
+            stop_loss: if force {
+                commands::StopLossPolicy::ForceOverride
+            } else {
+                commands::StopLossPolicy::Enforce
+            },
             specs,
         })?,
         Commands::Drain { backend } => commands::cmd_drain(&backend, true)?,
@@ -917,6 +962,35 @@ fn main() -> Result<()> {
             proof,
             keep_open,
         } => commands::cmd_deliver(&id, attempt, epoch, &proof, keep_open)?,
+        Commands::Intake {
+            text,
+            execute,
+            confirm_space,
+            folder,
+            client,
+            no_llm,
+            json,
+        } => intake::cmd_intake(&intake::IntakeOpts {
+            text,
+            execution: if execute {
+                intake::ExecutionMode::Execute
+            } else {
+                intake::ExecutionMode::PlanOnly
+            },
+            confirm_space,
+            folder,
+            client,
+            llm: if no_llm {
+                intake::LlmPolicy::Disabled
+            } else {
+                intake::LlmPolicy::Enabled
+            },
+            output: if json {
+                intake::OutputMode::Json
+            } else {
+                intake::OutputMode::Human
+            },
+        })?,
         Commands::Spawn {
             name,
             cwd,
@@ -934,6 +1008,7 @@ fn main() -> Result<()> {
             repo,
             branch,
             no_parent,
+            lead,
             allow_owner,
             hidden,
             dry_run,
@@ -956,6 +1031,11 @@ fn main() -> Result<()> {
             repo,
             branch,
             no_parent,
+            role: if lead {
+                session::SpawnRole::SpaceLead
+            } else {
+                session::SpawnRole::Worker
+            },
             allow_owner,
             hidden,
             dry_run,

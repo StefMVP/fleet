@@ -10,7 +10,27 @@ use fleet_adapters::sandbox::{SandboxError, SandboxProvider, SandboxSpec, Sandbo
 use fleet_core::scheduler::{BackendTelemetry, PlacementRequest, Priority, ResourceSample};
 use fleet_scheduler::SchedulerEngine;
 use fleet_store::{CheckCacheEntry, FleetStore, SandboxTaskRecord, SandboxTaskState, StoreError};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopLossCode {
+    StopLossTriggered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopLossDiagnostic {
+    pub code: StopLossCode,
+    pub repo: String,
+    pub check_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    pub consecutive_failures: usize,
+    pub prior_task_ids: Vec<String>,
+    pub attempt: u32,
+    pub hint: String,
+}
 
 #[derive(Debug, Error)]
 pub enum JobEngineError {
@@ -18,6 +38,41 @@ pub enum JobEngineError {
     Sandbox(#[from] SandboxError),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+    #[error("stop_loss_triggered: {} consecutive failures for {}/{} (rev={}, attempt={}, prior_tasks=[{}]). {}", .0.consecutive_failures, .0.repo, .0.check_name, .0.rev.as_deref().unwrap_or("-"), .0.attempt, .0.prior_task_ids.join(", "), .0.hint)]
+    StopLossTriggered(Box<StopLossDiagnostic>),
+}
+
+/// 2-round failure stop-loss guard.
+///
+/// Blocks a blind 3rd retry when `>= 2` consecutive identical `(repo, check_name, rev)`
+/// runs have already failed, or when `upcoming_attempt > 2`, unless `force` is true.
+pub fn check_stop_loss(
+    store: &FleetStore,
+    repo: &str,
+    check_name: &str,
+    rev: Option<&str>,
+    upcoming_attempt: u32,
+    force: bool,
+) -> Result<(), JobEngineError> {
+    if force {
+        return Ok(());
+    }
+    let prior_task_ids = store.consecutive_failed_sandbox_tasks(repo, check_name, rev)?;
+    if prior_task_ids.len() >= 2 || upcoming_attempt > 2 {
+        return Err(JobEngineError::StopLossTriggered(Box::new(
+            StopLossDiagnostic {
+                code: StopLossCode::StopLossTriggered,
+                repo: repo.to_owned(),
+                check_name: check_name.to_owned(),
+                rev: rev.map(ToOwned::to_owned),
+                consecutive_failures: prior_task_ids.len(),
+                prior_task_ids,
+                attempt: upcoming_attempt,
+                hint: "Re-run with --force after diagnosing the root cause.".to_owned(),
+            },
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +127,51 @@ impl<'a> JobEngine<'a> {
             stderr: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            trace_id: fleet_core::state::resolve_trace_id(),
+            rev: None,
+        };
+        store.submit_sandbox_task(&record)?;
+        Ok(record)
+    }
+
+    /// Submits a sandbox task with 2-round failure stop-loss enforcement and explicit
+    /// `trace_id` / `rev` metadata. Pass `force = true` to override the stop-loss guard.
+    pub fn submit_checked(
+        &self,
+        store: &mut FleetStore,
+        req: SubmitSandboxRequest,
+        trace_id: Option<String>,
+        rev: Option<String>,
+        upcoming_attempt: u32,
+        force: bool,
+    ) -> Result<SandboxTaskRecord, JobEngineError> {
+        check_stop_loss(
+            store,
+            &req.repo,
+            &req.check_name,
+            rev.as_deref(),
+            upcoming_attempt,
+            force,
+        )?;
+        let now_ms = self.clock.now_ms();
+        let record = SandboxTaskRecord {
+            id: req.id,
+            repo: req.repo,
+            check_name: req.check_name,
+            command: req.command,
+            cpus: req.cpus,
+            memory_mb: req.memory_mb,
+            state: SandboxTaskState::Queued,
+            backend: None,
+            sandbox_name: None,
+            attempt: 0,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            trace_id,
+            rev,
         };
         store.submit_sandbox_task(&record)?;
         Ok(record)
@@ -529,6 +629,8 @@ mod tests {
             stderr: None,
             created_at_ms: 9_000,
             updated_at_ms: 9_500,
+            trace_id: None,
+            rev: None,
         })?;
 
         // Recovery cleans up the leaked sandbox and requeues the task cleanly.
@@ -554,6 +656,130 @@ mod tests {
                 .contains("recovered-ok")
         );
         assert_eq!(provider.state("job-crash-1-a2")?, SandboxState::Missing);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stop_loss_blocks_third_identical_failure_and_allows_force_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut store = FleetStore::open(&dir.path().join("fleet.db"))?;
+        let provider = LocalDirSandboxProvider::new(dir.path().join("sandboxes"));
+        let scheduler = SchedulerEngine::new(ThroughputConfig::default());
+        let clock = SimClock::new(20_000);
+        let engine = JobEngine::new(&provider, &scheduler, &clock);
+        let backends = [healthy_backend()];
+
+        for idx in 1..=2_u32 {
+            let id = format!("fail-{idx}");
+            engine.submit_checked(
+                &mut store,
+                SubmitSandboxRequest {
+                    id: id.clone(),
+                    repo: "org/app".to_owned(),
+                    check_name: "unit".to_owned(),
+                    command: vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()],
+                    cpus: 1,
+                    memory_mb: 512,
+                },
+                Some("tr-stop-loss".to_owned()),
+                Some("abc1234".to_owned()),
+                1,
+                false,
+            )?;
+            let done = engine
+                .run_task(
+                    &mut store,
+                    &id,
+                    &backends,
+                    "local",
+                    None,
+                    Duration::from_secs(10),
+                )?
+                .ok_or("expected task to execute")?;
+            assert_eq!(done.state, SandboxTaskState::Failed);
+            assert_eq!(done.trace_id.as_deref(), Some("tr-stop-loss"));
+            clock.advance_ms(100);
+        }
+
+        // 3rd identical retry without --force MUST be blocked with structured stop_loss_triggered.
+        let blocked = engine.submit_checked(
+            &mut store,
+            SubmitSandboxRequest {
+                id: "fail-3".to_owned(),
+                repo: "org/app".to_owned(),
+                check_name: "unit".to_owned(),
+                command: vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()],
+                cpus: 1,
+                memory_mb: 512,
+            },
+            Some("tr-stop-loss".to_owned()),
+            Some("abc1234".to_owned()),
+            1,
+            false,
+        );
+        match blocked {
+            Err(JobEngineError::StopLossTriggered(diag)) => {
+                assert_eq!(diag.code, StopLossCode::StopLossTriggered);
+                assert_eq!(diag.consecutive_failures, 2);
+                assert_eq!(diag.prior_task_ids, vec!["fail-2", "fail-1"]);
+            }
+            other => return Err(format!("expected StopLossTriggered, got {other:?}").into()),
+        }
+
+        // Different revision is NOT blocked.
+        engine.submit_checked(
+            &mut store,
+            SubmitSandboxRequest {
+                id: "other-rev".to_owned(),
+                repo: "org/app".to_owned(),
+                check_name: "unit".to_owned(),
+                command: vec!["sh".to_owned(), "-c".to_owned(), "true".to_owned()],
+                cpus: 1,
+                memory_mb: 512,
+            },
+            None,
+            Some("def5678".to_owned()),
+            1,
+            false,
+        )?;
+
+        // Same revision WITH force=true IS allowed and resets streak on success.
+        engine.submit_checked(
+            &mut store,
+            SubmitSandboxRequest {
+                id: "forced-3".to_owned(),
+                repo: "org/app".to_owned(),
+                check_name: "unit".to_owned(),
+                command: vec!["sh".to_owned(), "-c".to_owned(), "true".to_owned()],
+                cpus: 1,
+                memory_mb: 512,
+            },
+            Some("tr-stop-loss".to_owned()),
+            Some("abc1234".to_owned()),
+            1,
+            true,
+        )?;
+        let passed = engine
+            .run_task(
+                &mut store,
+                "forced-3",
+                &backends,
+                "local",
+                None,
+                Duration::from_secs(10),
+            )?
+            .ok_or("expected forced task to execute")?;
+        assert_eq!(passed.state, SandboxTaskState::Succeeded);
+
+        // Streak is now reset to 0.
+        check_stop_loss(&store, "org/app", "unit", Some("abc1234"), 1, false)?;
+        // Attempt > 2 still triggers stop-loss without force.
+        assert!(matches!(
+            check_stop_loss(&store, "org/app", "unit", Some("abc1234"), 3, false),
+            Err(JobEngineError::StopLossTriggered(_))
+        ));
         Ok(())
     }
 }

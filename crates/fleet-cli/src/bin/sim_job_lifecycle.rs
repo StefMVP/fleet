@@ -194,6 +194,8 @@ fn inject_and_recover_crash(
         stderr: None,
         created_at_ms: clock.now_ms(),
         updated_at_ms: clock.now_ms(),
+        trace_id: None,
+        rev: None,
     });
     if engine.recover_interrupted(store).is_err() {
         return Err("recovery_error");
@@ -438,6 +440,115 @@ fn verify_check_cache_and_warm_base(
     Ok(())
 }
 
+fn verify_stop_loss_guard(
+    engine: &JobEngine<'_>,
+    provider: &SimSandboxProvider,
+    store: &mut FleetStore,
+    backends: &[BackendTelemetry],
+    clock: &SimClock,
+    seed: u64,
+) -> Result<(), &'static str> {
+    provider.set_mode(FaultMode::UnmeasuredNonZeroExit);
+    let rev = format!("rev-{seed}");
+    let id1 = format!("sl-fail-1-{seed}");
+    let id2 = format!("sl-fail-2-{seed}");
+    let id3 = format!("sl-fail-3-{seed}");
+
+    for id in [&id1, &id2] {
+        engine
+            .submit_checked(
+                store,
+                SubmitSandboxRequest {
+                    id: id.clone(),
+                    repo: "org/stop-loss".to_owned(),
+                    check_name: "unit".to_owned(),
+                    command: vec!["false".to_owned()],
+                    cpus: 1,
+                    memory_mb: 512,
+                },
+                Some(format!("tr-{seed}")),
+                Some(rev.clone()),
+                1,
+                false,
+            )
+            .map_err(|_| "stop_loss_blocked_early")?;
+        let _ = engine
+            .run_task(
+                store,
+                id,
+                backends,
+                "ubuntu:24.04",
+                None,
+                Duration::from_secs(10),
+            )
+            .map_err(|_| "stop_loss_run_error")?;
+        clock.advance_ms(50);
+    }
+
+    // 3rd identical failure MUST be refused with StopLossTriggered naming both prior tasks.
+    match engine.submit_checked(
+        store,
+        SubmitSandboxRequest {
+            id: id3.clone(),
+            repo: "org/stop-loss".to_owned(),
+            check_name: "unit".to_owned(),
+            command: vec!["false".to_owned()],
+            cpus: 1,
+            memory_mb: 512,
+        },
+        Some(format!("tr-{seed}")),
+        Some(rev.clone()),
+        1,
+        false,
+    ) {
+        Err(fleet_job::JobEngineError::StopLossTriggered(diag)) => {
+            if diag.prior_task_ids.len() < 2
+                || !diag.prior_task_ids.contains(&id1)
+                || !diag.prior_task_ids.contains(&id2)
+            {
+                return Err("stop_loss_missing_prior_ids");
+            }
+        }
+        _ => return Err("stop_loss_failed_to_block_third_retry"),
+    }
+
+    // Passing force=true must allow override and reset streak upon success.
+    provider.set_mode(FaultMode::Normal);
+    engine
+        .submit_checked(
+            store,
+            SubmitSandboxRequest {
+                id: id3.clone(),
+                repo: "org/stop-loss".to_owned(),
+                check_name: "unit".to_owned(),
+                command: vec!["echo".to_owned(), "ok".to_owned()],
+                cpus: 1,
+                memory_mb: 512,
+            },
+            Some(format!("tr-{seed}")),
+            Some(rev.clone()),
+            1,
+            true,
+        )
+        .map_err(|_| "stop_loss_force_override_failed")?;
+    let _ = engine
+        .run_task(
+            store,
+            &id3,
+            backends,
+            "ubuntu:24.04",
+            None,
+            Duration::from_secs(10),
+        )
+        .map_err(|_| "stop_loss_force_run_error")?;
+
+    // Streak must be reset now.
+    fleet_job::check_stop_loss(store, "org/stop-loss", "unit", Some(&rev), 1, false)
+        .map_err(|_| "stop_loss_did_not_reset_after_pass")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let seed = args
@@ -482,6 +593,14 @@ fn main() -> ExitCode {
     // Verify check-cache soundness (never cache failures, hit on exact digest) + warm-base persistence.
     if let Err(inv) =
         verify_check_cache_and_warm_base(&engine, &provider, &mut store, &backends, seed)
+    {
+        emit(&serde_json::json!({"event": "invariant", "name": inv}));
+        return ExitCode::from(1);
+    }
+
+    // Verify 2-round failure stop-loss blocks blind 3rd retry and allows --force override.
+    if let Err(inv) =
+        verify_stop_loss_guard(&engine, &provider, &mut store, &backends, &clock, seed)
     {
         emit(&serde_json::json!({"event": "invariant", "name": inv}));
         return ExitCode::from(1);

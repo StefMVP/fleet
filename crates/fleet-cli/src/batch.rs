@@ -21,8 +21,9 @@ use fleet_store::FleetStore;
 use serde::Serialize;
 
 use crate::commands::{
-    build_live_snapshot_with_max_age, build_sandbox_provider, configured_backends_or_local,
-    default_db_path, default_state_dir, load_config_or_default, resolve_auto_size, ssh_control_dir,
+    StopLossPolicy, build_live_snapshot_with_max_age, build_sandbox_provider,
+    configured_backends_or_local, default_db_path, default_state_dir, load_config_or_default,
+    prepend_trace_env, resolve_auto_size, ssh_control_dir,
 };
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,7 @@ pub(crate) struct BatchOpts {
     pub(crate) auto_size: bool,
     pub(crate) timeout_secs: u64,
     pub(crate) json: bool,
+    pub(crate) stop_loss: StopLossPolicy,
     pub(crate) specs: Vec<String>,
 }
 
@@ -189,16 +191,23 @@ fn reserve_batch_slot(
     );
     let provider_dummy = LocalDirSandboxProvider::new(default_state_dir().join("sandboxes"));
     let engine = JobEngine::new(&provider_dummy, scheduler, &SystemClock);
-    let mut rec = engine.submit(
+    let trace_id = fleet_core::state::resolve_trace_id();
+    let effective_rev = opts.rev.clone();
+    let propagated_cmd = prepend_trace_env(command_argv, trace_id.as_deref());
+    let mut rec = engine.submit_checked(
         &mut store,
         SubmitSandboxRequest {
             id: task_id.clone(),
             repo: opts.repo.clone(),
             check_name: spec.name.clone(),
-            command: command_argv.to_vec(),
+            command: propagated_cmd,
             cpus: eff_cpus,
             memory_mb: eff_mem_mb,
         },
+        trace_id,
+        effective_rev,
+        1,
+        opts.stop_loss.is_forced(),
     )?;
     rec.backend = Some(chosen_name.clone());
     rec.state = fleet_store::SandboxTaskState::Starting;

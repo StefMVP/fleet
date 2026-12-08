@@ -1,0 +1,1531 @@
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use fleet_core::config::FleetConfig;
+use fleet_core::resident_llm::detect_resident_llm;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::commands::load_config_or_default;
+
+const CONFIDENCE_THRESHOLD: f64 = 0.70;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecutionMode {
+    PlanOnly,
+    Execute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LlmPolicy {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputMode {
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IntakeOpts {
+    pub(crate) text: String,
+    pub(crate) execution: ExecutionMode,
+    pub(crate) confirm_space: Option<String>,
+    pub(crate) folder: Option<String>,
+    pub(crate) client: Option<String>,
+    pub(crate) llm: LlmPolicy,
+    pub(crate) output: OutputMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IntakeStatus {
+    Routed,
+    Created,
+    Planned,
+    NeedsConfirm,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IntakeAction {
+    AppendExisting,
+    CreateSpace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RouterSource {
+    ResidentLlm,
+    CloudFast,
+    HeuristicFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct IntakeAlternative {
+    pub(crate) action: IntakeAction,
+    pub(crate) space_id: Option<String>,
+    pub(crate) space_name: String,
+    pub(crate) folder: String,
+    pub(crate) confidence: f64,
+    pub(crate) reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct IntakeDecision {
+    pub(crate) status: IntakeStatus,
+    pub(crate) action: IntakeAction,
+    pub(crate) space_id: Option<String>,
+    pub(crate) space_name: String,
+    pub(crate) folder: String,
+    pub(crate) lead_terminal: Option<String>,
+    pub(crate) client: Option<String>,
+    pub(crate) confidence: f64,
+    pub(crate) reason: String,
+    pub(crate) router_source: RouterSource,
+    pub(crate) alternatives: Vec<IntakeAlternative>,
+    pub(crate) undo_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OpenSpace {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) folder: String,
+    pub(crate) lead_terminal: Option<String>,
+    pub(crate) terminal_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RepoCatalogEntry {
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IntakeContext {
+    pub(crate) spaces: Vec<OpenSpace>,
+    pub(crate) repos: Vec<RepoCatalogEntry>,
+    pub(crate) default_folder: String,
+    pub(crate) enforce_fs_exists: bool,
+}
+
+impl IntakeContext {
+    fn allowed_folders(&self) -> BTreeSet<&str> {
+        let mut set = BTreeSet::new();
+        set.insert(self.default_folder.as_str());
+        for repo in &self.repos {
+            set.insert(repo.path.as_str());
+        }
+        for sp in &self.spaces {
+            if !sp.folder.is_empty() {
+                set.insert(sp.folder.as_str());
+            }
+        }
+        set
+    }
+
+    fn is_valid_catalog_folder(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let in_catalog = self.allowed_folders().contains(trimmed);
+        if !in_catalog {
+            return false;
+        }
+        if self.enforce_fs_exists {
+            Path::new(trimmed).is_dir()
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawRouterProposal {
+    action: IntakeAction,
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    space_name: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    confidence: Option<f64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+trait IntakeRouterBackend {
+    fn route(&self, text: &str, ctx: &IntakeContext) -> Option<(RawRouterProposal, RouterSource)>;
+}
+
+trait IntakeExecutor {
+    fn send_to_lead(&self, terminal: &str, text: &str) -> Result<()>;
+    fn create_space(&self, folder: &str, name: &str) -> Result<String>;
+    fn spawn_lead(
+        &self,
+        space_id: &str,
+        folder: &str,
+        client: Option<&str>,
+        prompt: &str,
+    ) -> Result<Option<String>>;
+}
+
+struct LiveRouterBackend<'a> {
+    cfg: &'a FleetConfig,
+}
+
+impl IntakeRouterBackend for LiveRouterBackend<'_> {
+    fn route(&self, text: &str, ctx: &IntakeContext) -> Option<(RawRouterProposal, RouterSource)> {
+        // 1. Zero-delay local resident LLM plugin (<1ms disk check, zero SSH).
+        if let Some(local) = detect_resident_llm(&self.cfg.resident_llm)
+            && let Some(proposal) =
+                query_openai_compatible(&local.endpoint, local.model.as_deref(), None, text, ctx)
+        {
+            return Some((proposal, RouterSource::ResidentLlm));
+        }
+
+        // 2. Fastest configured cheap non-thinking cloud model.
+        if let Some(proposal) = query_fast_cloud_model(text, ctx) {
+            return Some((proposal, RouterSource::CloudFast));
+        }
+
+        None
+    }
+}
+
+struct NoopRouterBackend;
+
+impl IntakeRouterBackend for NoopRouterBackend {
+    fn route(
+        &self,
+        _text: &str,
+        _ctx: &IntakeContext,
+    ) -> Option<(RawRouterProposal, RouterSource)> {
+        None
+    }
+}
+
+struct LiveExecutor;
+
+impl IntakeExecutor for LiveExecutor {
+    fn send_to_lead(&self, terminal: &str, text: &str) -> Result<()> {
+        let out = Command::new("hc")
+            .args(["send", terminal, text])
+            .output()
+            .with_context(|| format!("failed to invoke hc send {terminal}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("hc send {terminal} failed: {}", stderr.trim());
+        }
+        Ok(())
+    }
+
+    fn create_space(&self, folder: &str, name: &str) -> Result<String> {
+        let payload = serde_json::json!({
+            "folder": folder,
+            "focus": false,
+            "name": name,
+        });
+        let out = Command::new("herdr-app")
+            .args(["do", "space.new", &payload.to_string()])
+            .output()
+            .context("failed to invoke herdr-app do space.new")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            bail!(
+                "herdr-app do space.new failed (exit {}): {}",
+                out.status.code().unwrap_or(-1),
+                if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                }
+            );
+        }
+        let parsed: Value = serde_json::from_str(&stdout).with_context(|| {
+            format!(
+                "herdr-app do space.new returned invalid JSON: {}",
+                stdout.trim()
+            )
+        })?;
+        if let Some(err) = parsed.get("error").and_then(Value::as_str) {
+            bail!("herdr-app space.new error: {err}");
+        }
+        if let Some(id) = parsed
+            .get("id")
+            .or_else(|| parsed.get("space").and_then(|s| s.get("id")))
+            .or_else(|| parsed.get("space_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok(id.to_owned());
+        }
+
+        // Re-read `herdr-app ls` to resolve the newly created space ID by name/folder.
+        let spaces = gather_open_spaces();
+        if let Some(found) = spaces
+            .iter()
+            .rev()
+            .find(|s| s.name == name && s.folder == folder)
+            .or_else(|| spaces.iter().rev().find(|s| s.name == name))
+        {
+            return Ok(found.id.clone());
+        }
+        bail!("herdr-app space.new succeeded but returned no space id")
+    }
+
+    fn spawn_lead(
+        &self,
+        space_id: &str,
+        folder: &str,
+        client: Option<&str>,
+        prompt: &str,
+    ) -> Result<Option<String>> {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fleet"));
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "spawn",
+            "--name",
+            "lead",
+            "--lead",
+            "--space",
+            space_id,
+            "--cwd",
+            folder,
+            "--no-parent",
+            "--allow-owner",
+            "--task",
+            prompt,
+            "--json",
+        ]);
+        if let Some(c) = client.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--client", c]);
+        }
+        let out = cmd
+            .output()
+            .context("failed to invoke fleet spawn for lead")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            bail!(
+                "fleet spawn lead failed: {}",
+                if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                }
+            );
+        }
+        let parsed: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+        let term = parsed
+            .get("session")
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok(term)
+    }
+}
+
+pub(crate) fn cmd_intake(opts: &IntakeOpts) -> Result<()> {
+    let cfg = load_config_or_default();
+    let ctx = gather_live_context();
+    let executor = LiveExecutor;
+
+    let decision = match opts.llm {
+        LlmPolicy::Enabled => {
+            let router = LiveRouterBackend { cfg: &cfg };
+            run_intake(opts, &ctx, &router, &executor)
+        }
+        LlmPolicy::Disabled => {
+            let router = NoopRouterBackend;
+            run_intake(opts, &ctx, &router, &executor)
+        }
+    };
+
+    match opts.output {
+        OutputMode::Json => {
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+        OutputMode::Human => {
+            println!(
+                "status={:?} action={:?} space={} folder={} confidence={:.2} source={:?}",
+                decision.status,
+                decision.action,
+                decision.space_name,
+                decision.folder,
+                decision.confidence,
+                decision.router_source
+            );
+            println!("reason: {}", decision.reason);
+            if let Some(lead) = &decision.lead_terminal {
+                println!("lead_terminal: {lead}");
+            }
+            if let Some(undo) = &decision.undo_hint {
+                println!("undo_hint: {undo}");
+            }
+            if !decision.alternatives.is_empty() {
+                println!("alternatives:");
+                for alt in &decision.alternatives {
+                    println!(
+                        "  - {:?} space={} folder={} ({:.2}): {}",
+                        alt.action, alt.space_name, alt.folder, alt.confidence, alt.reason
+                    );
+                }
+            }
+        }
+    }
+
+    if decision.status == IntakeStatus::Error {
+        bail!("{}", decision.reason);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_intake(
+    opts: &IntakeOpts,
+    ctx: &IntakeContext,
+    router: &dyn IntakeRouterBackend,
+    executor: &dyn IntakeExecutor,
+) -> IntakeDecision {
+    let text = opts.text.trim();
+    if text.is_empty() {
+        return error_decision(
+            ctx,
+            opts.client.clone(),
+            "intake --text must not be empty",
+            RouterSource::HeuristicFallback,
+        );
+    }
+
+    // Explicit --folder validation: must exist on disk (or in catalog when fs checks disabled).
+    let explicit_folder = if let Some(raw) = opts.folder.as_deref().map(str::trim)
+        && !raw.is_empty()
+    {
+        let expanded = expand_tilde_str(raw);
+        let valid = if ctx.enforce_fs_exists {
+            Path::new(&expanded).is_dir()
+        } else {
+            ctx.is_valid_catalog_folder(&expanded)
+        };
+        if !valid {
+            return error_decision(
+                ctx,
+                opts.client.clone(),
+                &format!(
+                    "explicit --folder does not exist or is not a valid directory: {expanded}"
+                ),
+                RouterSource::HeuristicFallback,
+            );
+        }
+        Some(expanded)
+    } else {
+        None
+    };
+
+    // Always compute heuristic ranking so we have deterministic top-2 alternatives and fallback.
+    let (heuristic_primary, alternatives) = heuristic_route(text, ctx, explicit_folder.as_deref());
+
+    // Handle explicit --confirm-space override first.
+    let mut plan = if let Some(confirm) = opts.confirm_space.as_deref().map(str::trim)
+        && !confirm.is_empty()
+    {
+        if confirm.eq_ignore_ascii_case("new") {
+            let folder = explicit_folder
+                .clone()
+                .unwrap_or_else(|| heuristic_primary.folder.clone());
+            let space_name = derive_space_name(text, &folder);
+            IntakeDecision {
+                status: IntakeStatus::Planned,
+                action: IntakeAction::CreateSpace,
+                space_id: None,
+                space_name,
+                folder,
+                lead_terminal: None,
+                client: opts.client.clone(),
+                confidence: 1.0,
+                reason: "explicit --confirm-space new override".to_owned(),
+                router_source: RouterSource::HeuristicFallback,
+                alternatives: alternatives.clone(),
+                undo_hint: None,
+            }
+        } else if let Some(sp) = ctx
+            .spaces
+            .iter()
+            .find(|s| s.id == confirm || s.name.eq_ignore_ascii_case(confirm))
+        {
+            IntakeDecision {
+                status: IntakeStatus::Planned,
+                action: IntakeAction::AppendExisting,
+                space_id: Some(sp.id.clone()),
+                space_name: sp.name.clone(),
+                folder: validate_folder(&sp.folder, ctx),
+                lead_terminal: sp.lead_terminal.clone(),
+                client: opts.client.clone(),
+                confidence: 1.0,
+                reason: format!("explicit --confirm-space matched open space '{}'", sp.name),
+                router_source: RouterSource::HeuristicFallback,
+                alternatives: alternatives.clone(),
+                undo_hint: None,
+            }
+        } else {
+            return error_decision(
+                ctx,
+                opts.client.clone(),
+                &format!("--confirm-space '{confirm}' does not match any live open Herdr space"),
+                RouterSource::HeuristicFallback,
+            );
+        }
+    } else if opts.llm == LlmPolicy::Enabled
+        && let Some((proposal, source)) = router.route(text, ctx)
+    {
+        apply_guardrails_to_proposal(
+            proposal,
+            source,
+            text,
+            ctx,
+            explicit_folder.as_deref(),
+            opts.client.clone(),
+            alternatives.clone(),
+        )
+    } else {
+        IntakeDecision {
+            client: opts.client.clone(),
+            alternatives: alternatives.clone(),
+            ..heuristic_primary
+        }
+    };
+
+    if let Some(ref forced_folder) = explicit_folder {
+        plan.folder.clone_from(forced_folder);
+    }
+
+    if opts.execution == ExecutionMode::PlanOnly {
+        plan.status = IntakeStatus::Planned;
+        plan.undo_hint = None;
+        return plan;
+    }
+
+    // Execution guardrail: require >= 0.70 confidence unless explicitly confirmed.
+    let confirmed = opts
+        .confirm_space
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if plan.confidence < CONFIDENCE_THRESHOLD && !confirmed {
+        plan.status = IntakeStatus::NeedsConfirm;
+        plan.undo_hint = None;
+        plan.reason = format!(
+            "{} (confidence {:.2} < {:.2}; re-run with --confirm-space <id|new>)",
+            plan.reason, plan.confidence, CONFIDENCE_THRESHOLD
+        );
+        return plan;
+    }
+
+    execute_plan(plan, text, ctx, executor)
+}
+
+fn execute_plan(
+    mut plan: IntakeDecision,
+    text: &str,
+    ctx: &IntakeContext,
+    executor: &dyn IntakeExecutor,
+) -> IntakeDecision {
+    match plan.action {
+        IntakeAction::AppendExisting => {
+            let Some(space_id) = plan.space_id.clone() else {
+                plan.status = IntakeStatus::Error;
+                "append_existing requires a validated live space_id".clone_into(&mut plan.reason);
+                return plan;
+            };
+            if !ctx.spaces.iter().any(|s| s.id == space_id) {
+                plan.status = IntakeStatus::Error;
+                plan.reason = format!("space_id '{space_id}' is not an open Herdr space");
+                return plan;
+            }
+            if let Some(ref lead) = plan.lead_terminal {
+                match executor.send_to_lead(lead, text) {
+                    Ok(()) => {
+                        plan.status = IntakeStatus::Routed;
+                        plan.undo_hint = Some(format!("hc inspect {lead}"));
+                        plan
+                    }
+                    Err(err) => {
+                        plan.status = IntakeStatus::Error;
+                        plan.reason = format!("failed to send to lead {lead}: {err}");
+                        plan
+                    }
+                }
+            } else {
+                let prompt = build_lead_prompt(text);
+                match executor.spawn_lead(&space_id, &plan.folder, plan.client.as_deref(), &prompt)
+                {
+                    Ok(term) => {
+                        plan.status = IntakeStatus::Routed;
+                        plan.lead_terminal.clone_from(&term);
+                        plan.undo_hint = term.map(|t| format!("fleet close {t}"));
+                        plan
+                    }
+                    Err(err) => {
+                        plan.status = IntakeStatus::Error;
+                        plan.reason = format!("failed to spawn lead in space {space_id}: {err}");
+                        plan
+                    }
+                }
+            }
+        }
+        IntakeAction::CreateSpace => {
+            let new_space_id = match executor.create_space(&plan.folder, &plan.space_name) {
+                Ok(id) => id,
+                Err(err) => {
+                    plan.status = IntakeStatus::Error;
+                    plan.reason = format!("failed to create Herdr space: {err}");
+                    return plan;
+                }
+            };
+            let prompt = build_lead_prompt(text);
+            match executor.spawn_lead(&new_space_id, &plan.folder, plan.client.as_deref(), &prompt)
+            {
+                Ok(term) => {
+                    plan.status = IntakeStatus::Created;
+                    plan.space_id = Some(new_space_id.clone());
+                    plan.lead_terminal = term;
+                    plan.undo_hint = Some(format!(
+                        "herdr-app do space.close '{{\"id\":\"{new_space_id}\",\"confirmed\":true}}'"
+                    ));
+                    plan
+                }
+                Err(err) => {
+                    plan.status = IntakeStatus::Error;
+                    plan.space_id = Some(new_space_id);
+                    plan.reason = format!("space created, but failed to spawn lead: {err}");
+                    plan
+                }
+            }
+        }
+    }
+}
+
+fn build_lead_prompt(user_text: &str) -> String {
+    format!(
+        "Load the herdr-lead skill and act as the lead for this space. Handle the user's request:\n\n{user_text}"
+    )
+}
+
+fn apply_guardrails_to_proposal(
+    proposal: RawRouterProposal,
+    source: RouterSource,
+    text: &str,
+    ctx: &IntakeContext,
+    explicit_folder: Option<&str>,
+    client: Option<String>,
+    alternatives: Vec<IntakeAlternative>,
+) -> IntakeDecision {
+    let raw_conf = proposal.confidence.unwrap_or(0.5).clamp(0.0, 1.0);
+    let reason = proposal
+        .reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "routed by System-1 model".to_owned());
+
+    match proposal.action {
+        IntakeAction::AppendExisting => {
+            let matched = proposal.space_id.as_deref().and_then(|sid| {
+                ctx.spaces
+                    .iter()
+                    .find(|s| s.id == sid || s.name.eq_ignore_ascii_case(sid))
+            });
+            if let Some(sp) = matched {
+                let folder = explicit_folder
+                    .map_or_else(|| validate_folder(&sp.folder, ctx), ToOwned::to_owned);
+                IntakeDecision {
+                    status: IntakeStatus::Planned,
+                    action: IntakeAction::AppendExisting,
+                    space_id: Some(sp.id.clone()),
+                    space_name: sp.name.clone(),
+                    folder,
+                    lead_terminal: sp.lead_terminal.clone(),
+                    client,
+                    confidence: raw_conf,
+                    reason,
+                    router_source: source,
+                    alternatives,
+                    undo_hint: None,
+                }
+            } else {
+                // Router invented an invalid space_id: downgrade safely to create_space
+                // with capped confidence so --execute asks for confirmation.
+                let folder = explicit_folder.map_or_else(
+                    || validate_folder(proposal.folder.as_deref().unwrap_or(""), ctx),
+                    ToOwned::to_owned,
+                );
+                let space_name = proposal
+                    .space_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| derive_space_name(text, &folder));
+                IntakeDecision {
+                    status: IntakeStatus::Planned,
+                    action: IntakeAction::CreateSpace,
+                    space_id: None,
+                    space_name,
+                    folder,
+                    lead_terminal: None,
+                    client,
+                    confidence: raw_conf.min(0.55),
+                    reason: format!(
+                        "{reason} (router space_id was not in live open spaces; downgraded to create_space)"
+                    ),
+                    router_source: source,
+                    alternatives,
+                    undo_hint: None,
+                }
+            }
+        }
+        IntakeAction::CreateSpace => {
+            let proposed_folder = proposal.folder.as_deref().unwrap_or("");
+            let folder = explicit_folder
+                .map_or_else(|| validate_folder(proposed_folder, ctx), ToOwned::to_owned);
+            let invented_path = explicit_folder.is_none()
+                && !proposed_folder.trim().is_empty()
+                && folder != proposed_folder.trim();
+            let space_name = proposal
+                .space_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| derive_space_name(text, &folder));
+            IntakeDecision {
+                status: IntakeStatus::Planned,
+                action: IntakeAction::CreateSpace,
+                space_id: None,
+                space_name,
+                folder,
+                lead_terminal: None,
+                client,
+                confidence: if invented_path {
+                    raw_conf.min(0.55)
+                } else {
+                    raw_conf
+                },
+                reason: if invented_path {
+                    format!(
+                        "{reason} (invalid folder '{}' fell back to catalog default)",
+                        proposed_folder.trim()
+                    )
+                } else {
+                    reason
+                },
+                router_source: source,
+                alternatives,
+                undo_hint: None,
+            }
+        }
+    }
+}
+
+fn validate_folder(candidate: &str, ctx: &IntakeContext) -> String {
+    let trimmed = candidate.trim();
+    if ctx.is_valid_catalog_folder(trimmed) {
+        return trimmed.to_owned();
+    }
+    ctx.default_folder.clone()
+}
+
+fn error_decision(
+    ctx: &IntakeContext,
+    client: Option<String>,
+    reason: &str,
+    source: RouterSource,
+) -> IntakeDecision {
+    IntakeDecision {
+        status: IntakeStatus::Error,
+        action: IntakeAction::CreateSpace,
+        space_id: None,
+        space_name: String::new(),
+        folder: ctx.default_folder.clone(),
+        lead_terminal: None,
+        client,
+        confidence: 0.0,
+        reason: reason.to_owned(),
+        router_source: source,
+        alternatives: Vec::new(),
+        undo_hint: None,
+    }
+}
+
+fn heuristic_route(
+    text: &str,
+    ctx: &IntakeContext,
+    explicit_folder: Option<&str>,
+) -> (IntakeDecision, Vec<IntakeAlternative>) {
+    let tokens = tokenize(text);
+    let lower_text = text.to_ascii_lowercase();
+
+    let mut candidates: Vec<IntakeAlternative> = Vec::new();
+
+    for sp in &ctx.spaces {
+        let score = score_space(&lower_text, &tokens, sp);
+        if score > 0.0 {
+            candidates.push(IntakeAlternative {
+                action: IntakeAction::AppendExisting,
+                space_id: Some(sp.id.clone()),
+                space_name: sp.name.clone(),
+                folder: validate_folder(&sp.folder, ctx),
+                confidence: score,
+                reason: format!("matched open space '{}'", sp.name),
+            });
+        }
+    }
+
+    for repo in &ctx.repos {
+        let score = score_repo(&lower_text, &tokens, repo);
+        if score > 0.0 {
+            candidates.push(IntakeAlternative {
+                action: IntakeAction::CreateSpace,
+                space_id: None,
+                space_name: derive_space_name(text, &repo.path),
+                folder: repo.path.clone(),
+                confidence: score,
+                reason: format!("matched repo '{}'", repo.name),
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.space_name.cmp(&b.space_name))
+    });
+
+    if let Some(best) = candidates.first().cloned() {
+        let lead_terminal = best.space_id.as_deref().and_then(|sid| {
+            ctx.spaces
+                .iter()
+                .find(|s| s.id == sid)
+                .and_then(|s| s.lead_terminal.clone())
+        });
+        let alts: Vec<IntakeAlternative> = candidates.into_iter().skip(1).take(2).collect();
+        let primary = IntakeDecision {
+            status: IntakeStatus::Planned,
+            action: best.action,
+            space_id: best.space_id,
+            space_name: best.space_name,
+            folder: explicit_folder
+                .map(ToOwned::to_owned)
+                .unwrap_or(best.folder),
+            lead_terminal,
+            client: None,
+            confidence: best.confidence,
+            reason: best.reason,
+            router_source: RouterSource::HeuristicFallback,
+            alternatives: alts.clone(),
+            undo_hint: None,
+        };
+        return (primary, alts);
+    }
+
+    let folder = explicit_folder.map_or_else(|| ctx.default_folder.clone(), ToOwned::to_owned);
+    let primary = IntakeDecision {
+        status: IntakeStatus::Planned,
+        action: IntakeAction::CreateSpace,
+        space_id: None,
+        space_name: derive_space_name(text, &folder),
+        folder,
+        lead_terminal: None,
+        client: None,
+        confidence: 0.40,
+        reason: "no strong space or repo keyword match; defaulting to new space".to_owned(),
+        router_source: RouterSource::HeuristicFallback,
+        alternatives: Vec::new(),
+        undo_hint: None,
+    };
+    (primary, Vec::new())
+}
+
+fn score_space(lower_text: &str, tokens: &BTreeSet<String>, sp: &OpenSpace) -> f64 {
+    let mut score = 0.0_f64;
+    let name_lower = sp.name.to_ascii_lowercase();
+    if name_lower.len() >= 2 && contains_word(lower_text, &name_lower) {
+        score += 0.65;
+    } else {
+        let name_tokens = tokenize(&sp.name);
+        let overlap = overlap_ratio(&name_tokens, tokens);
+        if overlap > 0.0 {
+            score += 0.45 * overlap;
+        }
+    }
+
+    let folder_base = Path::new(&sp.folder)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if folder_base.len() >= 3 && contains_word(lower_text, &folder_base) {
+        score = score.max(0.55) + 0.15;
+    }
+
+    if score > 0.0 && sp.lead_terminal.is_some() {
+        score += 0.10;
+    }
+    score.min(0.95)
+}
+
+fn score_repo(lower_text: &str, tokens: &BTreeSet<String>, repo: &RepoCatalogEntry) -> f64 {
+    let mut score = 0.0_f64;
+    let name_lower = repo.name.to_ascii_lowercase();
+    if name_lower.len() >= 2 && contains_word(lower_text, &name_lower) {
+        score += 0.72;
+    } else {
+        let repo_tokens = tokenize(&repo.name);
+        let overlap = overlap_ratio(&repo_tokens, tokens);
+        if overlap > 0.0 {
+            score += 0.50 * overlap;
+        }
+    }
+    score.min(0.90)
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.len() > bytes.len() {
+        return false;
+    }
+    for idx in 0..=bytes.len() - nbytes.len() {
+        if &bytes[idx..idx + nbytes.len()] == nbytes {
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let right_idx = idx + nbytes.len();
+            let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn overlap_ratio(target: &BTreeSet<String>, query: &BTreeSet<String>) -> f64 {
+    if target.is_empty() || query.is_empty() {
+        return 0.0;
+    }
+    let hits = target.intersection(query).count();
+    #[allow(clippy::cast_precision_loss)]
+    {
+        (hits as f64) / (target.len() as f64)
+    }
+}
+
+fn tokenize(raw: &str) -> BTreeSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "into", "onto", "fix", "check",
+        "update", "run", "make", "add", "new", "our", "all",
+    ];
+    raw.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|w| w.len() >= 2 && !STOPWORDS.contains(&w.as_str()))
+        .collect()
+}
+
+fn derive_space_name(text: &str, folder: &str) -> String {
+    let base = Path::new(folder)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("work");
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|w| w.len() >= 2)
+        .take(3)
+        .collect();
+    if words.is_empty() {
+        base.to_ascii_lowercase()
+    } else {
+        let joined = words.join("-");
+        if joined.len() > 32 {
+            joined[..32].trim_end_matches('-').to_owned()
+        } else {
+            joined
+        }
+    }
+}
+
+fn gather_live_context() -> IntakeContext {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    let work_dir = PathBuf::from(&home).join("Work");
+    let default_folder = if work_dir.is_dir() {
+        work_dir.to_string_lossy().into_owned()
+    } else {
+        home.clone()
+    };
+
+    let spaces = gather_open_spaces();
+    let repos = gather_repo_catalog(&home);
+
+    IntakeContext {
+        spaces,
+        repos,
+        default_folder,
+        enforce_fs_exists: true,
+    }
+}
+
+fn gather_open_spaces() -> Vec<OpenSpace> {
+    let app_ls = Command::new("herdr-app").arg("ls").output().ok();
+    let Some(app_out) = app_ls.filter(|o| o.status.success()) else {
+        return Vec::new();
+    };
+    let Ok(app_json) = serde_json::from_slice::<Value>(&app_out.stdout) else {
+        return Vec::new();
+    };
+    let Some(spaces_arr) = app_json.get("spaces").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    // Map terminal address -> (is_live, has_parent) from `hc ls --json`.
+    let mut live_terminals: BTreeMap<String, bool> = BTreeMap::new();
+    if let Ok(hc_out) = Command::new("hc").args(["ls", "--json"]).output()
+        && hc_out.status.success()
+        && let Ok(hc_json) = serde_json::from_slice::<Value>(&hc_out.stdout)
+        && let Some(terms) = hc_json.get("terminals").and_then(Value::as_array)
+    {
+        for t in terms {
+            let state = t.get("state").and_then(Value::as_str).unwrap_or("");
+            if state != "live" {
+                continue;
+            }
+            if let Some(addr) = t.get("address").and_then(Value::as_str) {
+                let is_root_lead = t
+                    .get("parent")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(str::is_empty);
+                live_terminals.insert(addr.to_owned(), is_root_lead);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for sp in spaces_arr {
+        let Some(id) = sp.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = sp
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned();
+        let folder = sp
+            .get("folder")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let mut space_terms = Vec::new();
+        if let Some(tabs) = sp.get("tabs").and_then(Value::as_array) {
+            for tab in tabs {
+                if let Some(terms) = tab.get("terminals").and_then(Value::as_array) {
+                    for term in terms {
+                        if let Some(addr) = term.get("terminal").and_then(Value::as_str) {
+                            space_terms.push(addr.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let lead_terminal = space_terms
+            .iter()
+            .find(|addr| live_terminals.get(addr.as_str()).copied() == Some(true))
+            .or_else(|| {
+                space_terms
+                    .iter()
+                    .find(|addr| live_terminals.contains_key(addr.as_str()))
+            })
+            .cloned();
+
+        out.push(OpenSpace {
+            id: id.to_owned(),
+            name,
+            folder,
+            lead_terminal,
+            terminal_count: space_terms.len(),
+        });
+    }
+    out
+}
+
+fn gather_repo_catalog(home: &str) -> Vec<RepoCatalogEntry> {
+    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Scan ~/Work and ~/Work/z directories.
+    for rel in ["Work", "Work/z"] {
+        let root = PathBuf::from(home).join(rel);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                by_path.insert(path.to_string_lossy().into_owned(), name.to_owned());
+            }
+        }
+    }
+
+    // 2. Parse ~/.config/land/repos.toml.
+    let land_repos = PathBuf::from(home).join(".config/land/repos.toml");
+    if let Ok(raw) = std::fs::read_to_string(&land_repos)
+        && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
+        && let Some(arr) = parsed.get("repos").and_then(toml::Value::as_array)
+    {
+        for item in arr {
+            let Some(repo_path) = item.get("repo_path").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let expanded = expand_tilde_str(repo_path);
+            if !Path::new(&expanded).is_dir() {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    Path::new(&expanded)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| expanded.clone());
+            by_path.insert(expanded, name);
+        }
+    }
+
+    by_path
+        .into_iter()
+        .map(|(path, name)| RepoCatalogEntry { name, path })
+        .collect()
+}
+
+fn build_routing_prompt(text: &str, ctx: &IntakeContext) -> String {
+    let spaces_json = serde_json::to_string(&ctx.spaces).unwrap_or_else(|_| "[]".to_owned());
+    let repos_json = serde_json::to_string(&ctx.repos).unwrap_or_else(|_| "[]".to_owned());
+    format!(
+        "You are a fast System-1 router. Return ONLY valid JSON with keys: \
+         action (\"append_existing\" or \"create_space\"), space_id (string or null), \
+         space_name (string), folder (string from repos or spaces or default_folder), \
+         confidence (0.0 to 1.0), reason (short string). \
+         Never invent a folder path or space_id not in the provided lists.\n\
+         default_folder: {}\n\
+         open_spaces: {}\n\
+         repos: {}\n\
+         user_request: {}",
+        ctx.default_folder, spaces_json, repos_json, text
+    )
+}
+
+fn query_openai_compatible(
+    base_url: &str,
+    model: Option<&str>,
+    api_key: Option<&str>,
+    text: &str,
+    ctx: &IntakeContext,
+) -> Option<RawRouterProposal> {
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let prompt = build_routing_prompt(text, ctx);
+    let body = serde_json::json!({
+        "model": model.unwrap_or("default"),
+        "temperature": 0.0,
+        "max_tokens": 300,
+        "messages": [
+            {"role": "system", "content": "Output strict JSON only. No markdown fences."},
+            {"role": "user", "content": prompt}
+        ]
+    });
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "8",
+        "-H",
+        "Content-Type: application/json",
+    ]);
+    if let Some(key) = api_key {
+        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+    }
+    cmd.args(["-d", &body.to_string(), &url]);
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let resp: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let content = resp
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)?;
+    parse_proposal_json(content)
+}
+
+fn query_fast_cloud_model(text: &str, ctx: &IntakeContext) -> Option<RawRouterProposal> {
+    if let Ok(key) = std::env::var("GEMINI_API_KEY")
+        && !key.trim().is_empty()
+    {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}",
+            key.trim()
+        );
+        let prompt = build_routing_prompt(text, ctx);
+        let body = serde_json::json!({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 300,
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingBudget": 0}
+            }
+        });
+        let out = Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "8",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &body.to_string(),
+                &url,
+            ])
+            .output()
+            .ok()?;
+        if out.status.success()
+            && let Ok(resp) = serde_json::from_slice::<Value>(&out.stdout)
+            && let Some(content) = resp
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .and_then(|parts| parts.first())
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+            && let Some(parsed) = parse_proposal_json(content)
+        {
+            return Some(parsed);
+        }
+    }
+
+    if let Ok(key) = std::env::var("OPENAI_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return query_openai_compatible(
+            "https://api.openai.com/v1",
+            Some("gpt-4o-mini"),
+            Some(key.trim()),
+            text,
+            ctx,
+        );
+    }
+
+    None
+}
+
+fn parse_proposal_json(raw: &str) -> Option<RawRouterProposal> {
+    let trimmed = raw.trim();
+    let cleaned = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map_or(trimmed, |s| {
+            s.trim().strip_suffix("```").unwrap_or(s).trim()
+        });
+    if let Ok(p) = serde_json::from_str::<RawRouterProposal>(cleaned) {
+        return Some(p);
+    }
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
+    serde_json::from_str::<RawRouterProposal>(&cleaned[start..=end]).ok()
+}
+
+fn expand_tilde_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+        return PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    if raw == "~" {
+        return std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    }
+    raw.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct StaticRouter {
+        response: Option<(RawRouterProposal, RouterSource)>,
+    }
+
+    impl IntakeRouterBackend for StaticRouter {
+        fn route(
+            &self,
+            _text: &str,
+            _ctx: &IntakeContext,
+        ) -> Option<(RawRouterProposal, RouterSource)> {
+            self.response.clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        sent: Mutex<Vec<(String, String)>>,
+        created: Mutex<Vec<(String, String)>>,
+        spawned: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl IntakeExecutor for RecordingExecutor {
+        fn send_to_lead(&self, terminal: &str, text: &str) -> Result<()> {
+            if let Ok(mut g) = self.sent.lock() {
+                g.push((terminal.to_owned(), text.to_owned()));
+            }
+            Ok(())
+        }
+
+        fn create_space(&self, folder: &str, name: &str) -> Result<String> {
+            if let Ok(mut g) = self.created.lock() {
+                g.push((folder.to_owned(), name.to_owned()));
+            }
+            Ok("sp-created-1".to_owned())
+        }
+
+        fn spawn_lead(
+            &self,
+            space_id: &str,
+            folder: &str,
+            _client: Option<&str>,
+            prompt: &str,
+        ) -> Result<Option<String>> {
+            if let Ok(mut g) = self.spawned.lock() {
+                g.push((space_id.to_owned(), folder.to_owned(), prompt.to_owned()));
+            }
+            Ok(Some("t9lead".to_owned()))
+        }
+    }
+
+    fn fixture_context() -> IntakeContext {
+        IntakeContext {
+            spaces: vec![
+                OpenSpace {
+                    id: "sp-platform".to_owned(),
+                    name: "ops-sre".to_owned(),
+                    folder: "/home/example/Work/z/platform".to_owned(),
+                    lead_terminal: Some("t6bm".to_owned()),
+                    terminal_count: 1,
+                },
+                OpenSpace {
+                    id: "sp-fleet".to_owned(),
+                    name: "fleet".to_owned(),
+                    folder: "/home/example/Work/fleet".to_owned(),
+                    lead_terminal: Some("t6d0".to_owned()),
+                    terminal_count: 4,
+                },
+            ],
+            repos: vec![
+                RepoCatalogEntry {
+                    name: "platform".to_owned(),
+                    path: "/home/example/Work/z/platform".to_owned(),
+                },
+                RepoCatalogEntry {
+                    name: "fleet".to_owned(),
+                    path: "/home/example/Work/fleet".to_owned(),
+                },
+                RepoCatalogEntry {
+                    name: "design".to_owned(),
+                    path: "/home/example/Work/design".to_owned(),
+                },
+            ],
+            default_folder: "/home/example/Work".to_owned(),
+            enforce_fs_exists: false,
+        }
+    }
+
+    #[test]
+    fn append_existing_routes_to_live_lead_when_executed() {
+        let ctx = fixture_context();
+        let exec = RecordingExecutor::default();
+        let router = NoopRouterBackend;
+        let opts = IntakeOpts {
+            text: "check fleet scheduler health".to_owned(),
+            execution: ExecutionMode::Execute,
+            confirm_space: None,
+            folder: None,
+            client: None,
+            llm: LlmPolicy::Disabled,
+            output: OutputMode::Json,
+        };
+        let dec = run_intake(&opts, &ctx, &router, &exec);
+        assert_eq!(dec.status, IntakeStatus::Routed);
+        assert_eq!(dec.action, IntakeAction::AppendExisting);
+        assert_eq!(dec.space_id.as_deref(), Some("sp-fleet"));
+        assert_eq!(dec.lead_terminal.as_deref(), Some("t6d0"));
+        assert_eq!(dec.router_source, RouterSource::HeuristicFallback);
+        let sent = exec.sent.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            sent,
+            vec![("t6d0".to_owned(), "check fleet scheduler health".to_owned())]
+        );
+    }
+
+    #[test]
+    fn create_space_creates_and_spawns_lead_preserving_exact_request() {
+        let ctx = fixture_context();
+        let exec = RecordingExecutor::default();
+        let router = StaticRouter {
+            response: Some((
+                RawRouterProposal {
+                    action: IntakeAction::CreateSpace,
+                    space_id: None,
+                    space_name: Some("design-audit".to_owned()),
+                    folder: Some("/home/example/Work/design".to_owned()),
+                    confidence: Some(0.92),
+                    reason: Some("matches design repo".to_owned()),
+                },
+                RouterSource::ResidentLlm,
+            )),
+        };
+        let opts = IntakeOpts {
+            text: "audit design landing page layout".to_owned(),
+            execution: ExecutionMode::Execute,
+            confirm_space: None,
+            folder: None,
+            client: Some("agy".to_owned()),
+            llm: LlmPolicy::Enabled,
+            output: OutputMode::Json,
+        };
+        let dec = run_intake(&opts, &ctx, &router, &exec);
+        assert_eq!(dec.status, IntakeStatus::Created);
+        assert_eq!(dec.action, IntakeAction::CreateSpace);
+        assert_eq!(dec.space_id.as_deref(), Some("sp-created-1"));
+        assert_eq!(dec.lead_terminal.as_deref(), Some("t9lead"));
+        assert_eq!(dec.router_source, RouterSource::ResidentLlm);
+        let spawned = exec.spawned.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(spawned.len(), 1);
+        assert!(spawned[0].2.contains("herdr-lead"));
+        assert!(spawned[0].2.contains("audit design landing page layout"));
+    }
+
+    #[test]
+    fn low_confidence_returns_needs_confirm_with_alternatives() {
+        let ctx = fixture_context();
+        let exec = RecordingExecutor::default();
+        let router = StaticRouter {
+            response: Some((
+                RawRouterProposal {
+                    action: IntakeAction::CreateSpace,
+                    space_id: None,
+                    space_name: Some("misc".to_owned()),
+                    folder: Some("/home/example/Work".to_owned()),
+                    confidence: Some(0.45),
+                    reason: Some("ambiguous request".to_owned()),
+                },
+                RouterSource::CloudFast,
+            )),
+        };
+        let opts = IntakeOpts {
+            text: "investigate fleet and platform latency".to_owned(),
+            execution: ExecutionMode::Execute,
+            confirm_space: None,
+            folder: None,
+            client: None,
+            llm: LlmPolicy::Enabled,
+            output: OutputMode::Json,
+        };
+        let dec = run_intake(&opts, &ctx, &router, &exec);
+        assert_eq!(dec.status, IntakeStatus::NeedsConfirm);
+        assert_ne!(dec.alternatives, Vec::<IntakeAlternative>::new());
+        assert!(exec.sent.lock().is_ok_and(|g| g.is_empty()));
+        assert!(exec.created.lock().is_ok_and(|g| g.is_empty()));
+    }
+
+    #[test]
+    fn invalid_llm_folder_falls_back_to_default_and_explicit_invalid_folder_errors() {
+        let ctx = fixture_context();
+        let exec = RecordingExecutor::default();
+        let router = StaticRouter {
+            response: Some((
+                RawRouterProposal {
+                    action: IntakeAction::CreateSpace,
+                    space_id: None,
+                    space_name: Some("hallucinated".to_owned()),
+                    folder: Some("/nonexistent/invented/path".to_owned()),
+                    confidence: Some(0.95),
+                    reason: Some("guessed path".to_owned()),
+                },
+                RouterSource::CloudFast,
+            )),
+        };
+
+        // Plan mode: invented folder MUST fall back to ~/Work and cap confidence.
+        let plan = run_intake(
+            &IntakeOpts {
+                text: "do something new".to_owned(),
+                execution: ExecutionMode::PlanOnly,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Enabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &router,
+            &exec,
+        );
+        assert_eq!(plan.status, IntakeStatus::Planned);
+        assert_eq!(plan.folder, "/home/example/Work");
+        assert!(plan.confidence < CONFIDENCE_THRESHOLD);
+
+        // Explicit --folder that doesn't exist MUST error.
+        let err = run_intake(
+            &IntakeOpts {
+                text: "do something".to_owned(),
+                execution: ExecutionMode::PlanOnly,
+                confirm_space: None,
+                folder: Some("/does/not/exist".to_owned()),
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &exec,
+        );
+        assert_eq!(err.status, IntakeStatus::Error);
+    }
+}

@@ -1081,6 +1081,7 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
         extract_client_name(&detail)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionInfo, SessionHostError> {
         let space_id = self.resolve_workspace(
             req.workspace_hint.as_deref(),
@@ -1142,6 +1143,14 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
         if !req.command.is_empty() && !already_env {
             args.push("env".to_owned());
             args.push(format!("PATH={}", current_canonical_path(&self.extra_path)));
+            if let Some(trace_id) = req
+                .metadata
+                .get("fleet.trace_id")
+                .map(String::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                args.push(format!("FLEET_TRACE_ID={trace_id}"));
+            }
         }
         args.extend(req.command.iter().cloned());
 

@@ -151,6 +151,8 @@ pub struct FleetConfig {
     pub backends: BTreeMap<String, BackendConfig>,
     #[serde(default)]
     pub throughput: ThroughputConfig,
+    #[serde(default)]
+    pub resident_llm: ResidentLlmConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -525,6 +527,27 @@ pub struct BackendConfig {
     pub capabilities: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentLlmConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub state_path: Option<String>,
+    #[serde(default)]
+    pub profiles_dir: Option<String>,
+}
+
+impl Default for ResidentLlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            state_path: None,
+            profiles_dir: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]

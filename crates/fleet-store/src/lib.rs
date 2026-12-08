@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     finished_at_ms INTEGER,
-    delivered_at_ms INTEGER
+    delivered_at_ms INTEGER,
+    trace_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -68,7 +69,9 @@ CREATE TABLE IF NOT EXISTS sandbox_tasks (
     stdout TEXT,
     stderr TEXT,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    trace_id TEXT,
+    rev TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_state ON sandbox_tasks (state, created_at_ms);
 
@@ -153,12 +156,14 @@ impl FleetStore {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -168,8 +173,8 @@ impl FleetStore {
             "INSERT INTO jobs (
                 id, title, repo, branch, state, attempt, lease_epoch,
                 session_id, backend, note, proof,
-                created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms, trace_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 job.id,
                 job.title,
@@ -186,6 +191,7 @@ impl FleetStore {
                 job.updated_at_ms,
                 job.finished_at_ms,
                 job.delivered_at_ms,
+                job.trace_id,
             ],
         )?;
         tx.execute(
@@ -201,7 +207,7 @@ impl FleetStore {
             .query_row(
                 "SELECT id, title, repo, branch, state, attempt, lease_epoch,
                         session_id, backend, note, proof,
-                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms
+                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms, trace_id
                  FROM jobs WHERE id = ?1",
                 params![id],
                 row_to_job,
@@ -214,7 +220,7 @@ impl FleetStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, repo, branch, state, attempt, lease_epoch,
                     session_id, backend, note, proof,
-                    created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms
+                    created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms, trace_id
              FROM jobs WHERE state IN ('running', 'blocked', 'finished')
              ORDER BY updated_at_ms DESC",
         )?;
@@ -239,7 +245,7 @@ impl FleetStore {
             .query_row(
                 "SELECT id, title, repo, branch, state, attempt, lease_epoch,
                         session_id, backend, note, proof,
-                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms
+                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms, trace_id
                  FROM jobs WHERE id = ?1",
                 params![job_id],
                 row_to_job,
@@ -280,7 +286,7 @@ impl FleetStore {
             .query_row(
                 "SELECT id, title, repo, branch, state, attempt, lease_epoch,
                         session_id, backend, note, proof,
-                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms
+                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms, trace_id
                  FROM jobs WHERE id = ?1",
                 params![job_id],
                 row_to_job,
@@ -418,8 +424,8 @@ impl FleetStore {
             "INSERT INTO sandbox_tasks (
                 id, repo, check_name, command_json, cpus, memory_mb,
                 state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                created_at_ms, updated_at_ms, trace_id, rev
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 task.id,
                 task.repo,
@@ -436,6 +442,8 @@ impl FleetStore {
                 task.stderr,
                 task.created_at_ms,
                 task.updated_at_ms,
+                task.trace_id,
+                task.rev,
             ],
         )?;
         Ok(())
@@ -530,8 +538,8 @@ impl FleetStore {
                 "INSERT INTO sandbox_tasks (
                     id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                    created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    created_at_ms, updated_at_ms, trace_id, rev
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     task.id,
                     task.repo,
@@ -548,6 +556,8 @@ impl FleetStore {
                     task.stderr,
                     task.created_at_ms,
                     task.updated_at_ms,
+                    task.trace_id,
+                    task.rev,
                 ],
             )?;
             tx.commit()?;
@@ -560,7 +570,7 @@ impl FleetStore {
             .query_row(
                 "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                         state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms, trace_id, rev
                  FROM sandbox_tasks WHERE id = ?1",
                 params![id],
                 row_to_sandbox_task,
@@ -573,7 +583,7 @@ impl FleetStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, trace_id, rev
              FROM sandbox_tasks ORDER BY created_at_ms ASC",
         )?;
         let rows = stmt.query_map([], row_to_sandbox_task)?;
@@ -582,6 +592,37 @@ impl FleetStore {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Returns the most recent consecutive failed sandbox task IDs for an identical
+    /// `(repo, check_name, rev)` tuple, stopping as soon as a `succeeded` task is reached.
+    pub fn consecutive_failed_sandbox_tasks(
+        &self,
+        repo: &str,
+        check_name: &str,
+        rev: Option<&str>,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, state
+             FROM sandbox_tasks
+             WHERE repo = ?1
+               AND check_name = ?2
+               AND COALESCE(rev, '') = COALESCE(?3, '')
+             ORDER BY created_at_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![repo, check_name, rev], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut failed_ids = Vec::new();
+        for row in rows {
+            let (id, state) = row?;
+            match state.as_str() {
+                "failed" => failed_ids.push(id),
+                "succeeded" => break,
+                _ => {}
+            }
+        }
+        Ok(failed_ids)
     }
 
     pub fn update_sandbox_task(&mut self, task: &SandboxTaskRecord) -> Result<(), StoreError> {
@@ -619,7 +660,7 @@ impl FleetStore {
             .query_row(
                 "SELECT id, title, repo, branch, state, attempt, lease_epoch,
                         session_id, backend, note, proof,
-                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms
+                        created_at_ms, updated_at_ms, finished_at_ms, delivered_at_ms, trace_id
                  FROM jobs WHERE id = ?1",
                 params![job_id],
                 row_to_job,
@@ -1114,6 +1155,10 @@ pub struct SandboxTaskRecord {
     pub stderr: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
 }
 
 const fn sandbox_task_state_to_str(state: SandboxTaskState) -> &'static str {
@@ -1169,6 +1214,8 @@ fn row_to_sandbox_task(
             stderr: row.get(12)?,
             created_at_ms: row.get(13)?,
             updated_at_ms: row.get(14)?,
+            trace_id: row.get(15)?,
+            rev: row.get(16)?,
         })
     })();
     Ok(parsed)
@@ -1216,10 +1263,35 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<JobRecord, Sto
             updated_at_ms: row.get(12)?,
             finished_at_ms: row.get(13)?,
             delivered_at_ms: row.get(14)?,
+            trace_id: row.get(15)?,
         }),
         Err(err) => Err(err),
     };
     Ok(job)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
+    if !has_column(conn, "jobs", "trace_id")? {
+        conn.execute("ALTER TABLE jobs ADD COLUMN trace_id TEXT", [])?;
+    }
+    if !has_column(conn, "sandbox_tasks", "trace_id")? {
+        conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN trace_id TEXT", [])?;
+    }
+    if !has_column(conn, "sandbox_tasks", "rev")? {
+        conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN rev TEXT", [])?;
+    }
+    Ok(())
 }
 
 fn row_to_watch(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WatchRecord, StoreError>> {
@@ -1387,6 +1459,8 @@ mod tests {
                         stderr: None,
                         created_at_ms: 1_000,
                         updated_at_ms: 1_000,
+                        trace_id: None,
+                        rev: None,
                     };
                     let req = PlacementRequest {
                         cpus: 2,
@@ -1519,6 +1593,8 @@ mod tests {
             stderr: None,
             created_at_ms: 2_000,
             updated_at_ms: 2_000,
+            trace_id: None,
+            rev: None,
         };
         let req = PlacementRequest {
             cpus: 8,
@@ -1539,6 +1615,111 @@ mod tests {
         assert!(store.release_lease("lease-live")?);
         assert!(!store.release_lease("lease-live")?);
         assert_eq!(store.list_active_leases(2_000, |_| true)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn idempotent_trace_id_migration_and_consecutive_failure_tracking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("legacy.db");
+
+        // Create a legacy DB WITHOUT trace_id or rev columns.
+        {
+            let conn = Connection::open(&db)?;
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    lease_epoch INTEGER NOT NULL,
+                    session_id TEXT,
+                    backend TEXT,
+                    note TEXT,
+                    proof TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    finished_at_ms INTEGER,
+                    delivered_at_ms INTEGER
+                );
+                CREATE TABLE sandbox_tasks (
+                    id TEXT PRIMARY KEY,
+                    repo TEXT NOT NULL,
+                    check_name TEXT NOT NULL,
+                    command_json TEXT NOT NULL,
+                    cpus INTEGER NOT NULL,
+                    memory_mb INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    backend TEXT,
+                    sandbox_name TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    exit_code INTEGER,
+                    stdout TEXT,
+                    stderr TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );",
+            )?;
+        }
+
+        // Open twice to verify migration is idempotent.
+        {
+            let _first = FleetStore::open(&db)?;
+        }
+        let mut store = FleetStore::open(&db)?;
+
+        let mut job = JobRecord::new("j-trace", "Trace test", "org/app", "main", 1_000);
+        job.trace_id = Some("tr-123".to_owned());
+        store.insert_job(&job)?;
+        let loaded_job = store.get_job("j-trace")?.ok_or("missing job")?;
+        assert_eq!(loaded_job.trace_id.as_deref(), Some("tr-123"));
+
+        let mk_task =
+            |id: &str, state: SandboxTaskState, rev: Option<&str>, ts: i64| SandboxTaskRecord {
+                id: id.to_owned(),
+                repo: "org/app".to_owned(),
+                check_name: "clippy".to_owned(),
+                command: vec!["true".to_owned()],
+                cpus: 2,
+                memory_mb: 1024,
+                state,
+                backend: Some("local".to_owned()),
+                sandbox_name: None,
+                attempt: 1,
+                exit_code: Some(i32::from(state != SandboxTaskState::Succeeded)),
+                stdout: None,
+                stderr: None,
+                created_at_ms: ts,
+                updated_at_ms: ts,
+                trace_id: Some("tr-123".to_owned()),
+                rev: rev.map(ToOwned::to_owned),
+            };
+
+        store.submit_sandbox_task(&mk_task("t1", SandboxTaskState::Failed, Some("sha1"), 100))?;
+        store.submit_sandbox_task(&mk_task("t2", SandboxTaskState::Failed, Some("sha1"), 200))?;
+        assert_eq!(
+            store.consecutive_failed_sandbox_tasks("org/app", "clippy", Some("sha1"))?,
+            vec!["t2".to_owned(), "t1".to_owned()]
+        );
+        assert_eq!(
+            store.consecutive_failed_sandbox_tasks("org/app", "clippy", Some("sha2"))?,
+            Vec::<String>::new()
+        );
+
+        // Passing run resets streak.
+        store.submit_sandbox_task(&mk_task(
+            "t3",
+            SandboxTaskState::Succeeded,
+            Some("sha1"),
+            300,
+        ))?;
+        assert_eq!(
+            store.consecutive_failed_sandbox_tasks("org/app", "clippy", Some("sha1"))?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 }

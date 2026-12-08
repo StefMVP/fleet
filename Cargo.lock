@@ -230,6 +230,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "toml",
 ]
@@ -265,6 +266,7 @@ dependencies = [
  "fleet-core",
  "fleet-scheduler",
  "fleet-store",
+ "serde",
  "tempfile",
  "thiserror",
 ]

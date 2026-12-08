@@ -1087,3 +1087,200 @@ fn cli_spawn_enforces_brief_lint_on_task_file_with_escape_hatch()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_intake_trace_id_and_stop_loss_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let state_dir = dir.path().join("state");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work)?;
+    std::fs::write(
+        &cfg_path,
+        r#"
+[backends.local]
+provider = "local"
+cpus = 4
+memory_mb = 8192
+max_jobs = 4
+"#,
+    )?;
+
+    // 1. `fleet intake --no-llm --json` plans cleanly with valid existing folder.
+    let intake = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .args([
+            "intake",
+            "--text",
+            "fix fleet stop loss check",
+            "--folder",
+            &work.to_string_lossy(),
+            "--no-llm",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        intake.status.success(),
+        "intake failed: {}",
+        String::from_utf8_lossy(&intake.stderr)
+    );
+    let intake_json: serde_json::Value = serde_json::from_slice(&intake.stdout)?;
+    assert_eq!(intake_json["status"], "planned");
+    assert_eq!(intake_json["router_source"], "heuristic_fallback");
+    assert_eq!(intake_json["folder"], work.to_string_lossy().as_ref());
+
+    // 2. `FLEET_TRACE_ID` propagates into sandbox task + status/throughput JSON.
+    let pass = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_TRACE_ID", "tr-e2e-42")
+        .args([
+            "job",
+            "run",
+            "--id",
+            "trace-pass",
+            "--repo",
+            "demo/repo",
+            "--check",
+            "trace-env",
+            "--workdir",
+            &work.to_string_lossy(),
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "test \"$FLEET_TRACE_ID\" = tr-e2e-42 && echo trace-ok",
+        ])
+        .output()?;
+    assert!(
+        pass.status.success(),
+        "trace job failed: {}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+
+    let status = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_TRACE_ID", "tr-e2e-42")
+        .args(["status", "--json"])
+        .output()?;
+    assert!(status.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(status_json["trace_id"], "tr-e2e-42");
+    assert_eq!(status_json["sandbox_tasks"][0]["trace_id"], "tr-e2e-42");
+
+    // 3. Two identical failures trigger 2-round stop-loss on 3rd attempt; --force overrides.
+    for id in ["sl-1", "sl-2"] {
+        let f = Command::new(bin)
+            .env("FLEET_CONFIG", &cfg_path)
+            .env("FLEET_STATE_DIR", &state_dir)
+            .env("FLEET_TRACE_ID", "tr-e2e-42")
+            .args([
+                "job",
+                "run",
+                "--id",
+                id,
+                "--repo",
+                "demo/repo",
+                "--check",
+                "flaky",
+                "--workdir",
+                &work.to_string_lossy(),
+                "--json",
+                "--",
+                "sh",
+                "-c",
+                "exit 1",
+            ])
+            .output()?;
+        assert!(!f.status.success());
+    }
+
+    let blocked = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .args([
+            "job",
+            "run",
+            "--id",
+            "sl-3",
+            "--repo",
+            "demo/repo",
+            "--check",
+            "flaky",
+            "--workdir",
+            &work.to_string_lossy(),
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ])
+        .output()?;
+    assert!(!blocked.status.success());
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout)?;
+    assert_eq!(blocked_json["code"], "stop_loss_triggered");
+    assert_eq!(blocked_json["consecutive_failures"], 2);
+
+    let forced = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .args([
+            "job",
+            "run",
+            "--id",
+            "sl-3-force",
+            "--repo",
+            "demo/repo",
+            "--check",
+            "flaky",
+            "--workdir",
+            &work.to_string_lossy(),
+            "--force",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ])
+        .output()?;
+    assert!(
+        forced.status.success(),
+        "forced retry failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+
+    // 4. `fleet spawn --lead` stamps herdr.role=lead + herdr.lead.space, forces no-parent, omits fleet.client.
+    let lead_dry = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("HC_TERMINAL_ID", "t6d0")
+        .args([
+            "spawn",
+            "--name",
+            "lead",
+            "--lead",
+            "--space",
+            "sp-new-lead",
+            "--client",
+            "agy",
+            "--cwd",
+            &work.to_string_lossy(),
+            "--dry-run",
+        ])
+        .output()?;
+    assert!(
+        lead_dry.status.success(),
+        "lead dry-run failed: {}",
+        String::from_utf8_lossy(&lead_dry.stderr)
+    );
+    let lead_json: serde_json::Value = serde_json::from_slice(&lead_dry.stdout)?;
+    assert!(lead_json["parent"].is_null());
+    assert_eq!(lead_json["metadata"]["herdr.role"], "lead");
+    assert_eq!(lead_json["metadata"]["herdr.lead.space"], "sp-new-lead");
+    assert!(lead_json["metadata"].get("fleet.client").is_none());
+    Ok(())
+}
