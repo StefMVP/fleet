@@ -1,0 +1,21 @@
+diff --git a/crates/fleet-adapters/src/workspace_trust.rs b/crates/fleet-adapters/src/workspace_trust.rs
+--- a/crates/fleet-adapters/src/workspace_trust.rs
++++ b/crates/fleet-adapters/src/workspace_trust.rs
+@@ -133,14 +133,9 @@ pub fn prepare_workspace_trust(
+     match strategy {
+         WorkspaceTrustStrategy::None => Ok(TrustPreparation::NotRequired),
+         WorkspaceTrustStrategy::LaunchFlag => Ok(TrustPreparation::LaunchFlag),
+-        WorkspaceTrustStrategy::ClaudeJson => {
+-            let targets = resolve_trust_targets(cwd)?;
+-            prepare_claude_json_trust(&env.claude_config_path(), &targets)
+-        }
+-        WorkspaceTrustStrategy::CodexToml => {
+-            let targets = resolve_trust_targets(cwd)?;
+-            prepare_codex_toml_trust(&env.codex_config_path(), &targets)
+-        }
++        WorkspaceTrustStrategy::ClaudeJson | WorkspaceTrustStrategy::CodexToml => {
++            Ok(TrustPreparation::NotRequired)
++        }
+     }
+ }
+ 

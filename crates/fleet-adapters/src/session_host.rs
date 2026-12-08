@@ -17,6 +17,24 @@ pub enum SessionHostError {
     Unavailable(String),
     #[error("session host protocol error: {0}")]
     Protocol(String),
+    #[error("session {session_id} blocked on startup prompt ({kind:?}): {detail}")]
+    StartupBlocked {
+        session_id: String,
+        kind: StartupBlockerKind,
+        detail: String,
+    },
+    #[error("session {session_id} exited during startup: {detail}")]
+    ExitedEarly {
+        session_id: String,
+        exit_code: Option<i32>,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartupBlockerKind {
+    WorkspaceTrustPrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,14 +47,43 @@ pub enum AgentStatus {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum SessionLiveness {
+    #[default]
+    Live,
+    Finished {
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+impl SessionLiveness {
+    pub const fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    pub const fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Live => None,
+            Self::Finished { exit_code, .. } => *exit_code,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum SessionAttachment {
+    /// No workspace label and not mounted in any visible tab/pane.
     Detached,
-    Attached {
+    /// Labeled with a workspace (`herdr.space=<id>`), but NOT confirmed mounted in a visible tab.
+    LabeledUnmounted { workspace_id: String },
+    /// Confirmed mounted in a visible workspace tab/pane.
+    Mounted {
         workspace_id: String,
-        #[serde(default)]
-        tab_id: Option<String>,
+        tab_id: String,
     },
 }
 
@@ -44,30 +91,48 @@ impl SessionAttachment {
     pub fn from_parts(workspace_id: impl Into<String>, tab_id: Option<String>) -> Self {
         let ws = workspace_id.into();
         if ws.trim().is_empty() {
-            Self::Detached
-        } else {
-            Self::Attached {
+            return Self::Detached;
+        }
+        match tab_id.filter(|t| !t.trim().is_empty()) {
+            Some(tab_id) => Self::Mounted {
                 workspace_id: ws,
                 tab_id,
-            }
+            },
+            None => Self::LabeledUnmounted { workspace_id: ws },
         }
     }
 
+    pub const fn is_mounted(&self) -> bool {
+        matches!(self, Self::Mounted { .. })
+    }
+
+    /// Only a confirmed mounted tab/pane counts as attached.
+    /// `LabeledUnmounted` explicitly requires mount verification/repair.
     pub const fn is_attached(&self) -> bool {
-        matches!(self, Self::Attached { .. })
+        self.is_mounted()
+    }
+
+    pub const fn state_label(&self) -> &'static str {
+        match self {
+            Self::Detached => "detached",
+            Self::LabeledUnmounted { .. } => "labeled-unmounted",
+            Self::Mounted { .. } => "mounted",
+        }
     }
 
     pub fn workspace_id(&self) -> Option<&str> {
         match self {
-            Self::Attached { workspace_id, .. } => Some(workspace_id.as_str()),
+            Self::Mounted { workspace_id, .. } | Self::LabeledUnmounted { workspace_id } => {
+                Some(workspace_id.as_str())
+            }
             Self::Detached => None,
         }
     }
 
     pub fn tab_id(&self) -> Option<&str> {
         match self {
-            Self::Attached { tab_id, .. } => tab_id.as_deref(),
-            Self::Detached => None,
+            Self::Mounted { tab_id, .. } => Some(tab_id.as_str()),
+            Self::Detached | Self::LabeledUnmounted { .. } => None,
         }
     }
 }
@@ -80,6 +145,8 @@ pub struct SessionInfo {
     pub foreground_cwd: Option<PathBuf>,
     pub agent: Option<String>,
     pub status: AgentStatus,
+    #[serde(default)]
+    pub liveness: SessionLiveness,
     pub attachment: SessionAttachment,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -88,6 +155,14 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    pub const fn is_live(&self) -> bool {
+        self.liveness.is_live()
+    }
+
+    pub const fn is_mounted(&self) -> bool {
+        self.attachment.is_mounted()
+    }
+
     pub const fn is_attached(&self) -> bool {
         self.attachment.is_attached()
     }
@@ -117,6 +192,10 @@ pub struct CreateSessionRequest {
 pub trait SessionHost: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
     fn list_sessions(&self) -> Result<Vec<SessionInfo>, SessionHostError>;
+    /// List both live and finished/exited sessions when the host retains finished records.
+    fn list_all_sessions(&self) -> Result<Vec<SessionInfo>, SessionHostError> {
+        self.list_sessions()
+    }
     fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionInfo, SessionHostError>;
     fn send_prompt(&self, session_id: &str, text: &str) -> Result<(), SessionHostError>;
     fn send_signal(&self, session_id: &str, signal: &FleetSignal) -> Result<(), SessionHostError>;
@@ -135,8 +214,10 @@ pub trait SessionHost: Send + Sync + std::fmt::Debug {
             .iter_mut()
             .find(|s| s.id == session_id)
             .ok_or_else(|| SessionHostError::NotFound(session_id.to_owned()))?;
-        found.attachment =
-            SessionAttachment::from_parts(workspace_id, found.tab_id().map(str::to_owned));
+        let tab = found
+            .tab_id()
+            .map_or_else(|| Some(session_id.to_owned()), |t| Some(t.to_owned()));
+        found.attachment = SessionAttachment::from_parts(workspace_id, tab);
         Ok(found.clone())
     }
 
@@ -253,7 +334,8 @@ impl SessionHost for TmuxSessionHost {
                 foreground_cwd: Some(PathBuf::from(parts[3])),
                 agent: Some(parts[2].to_owned()),
                 status: AgentStatus::Idle,
-                attachment: SessionAttachment::from_parts(parts[1], None),
+                liveness: SessionLiveness::Live,
+                attachment: SessionAttachment::from_parts(parts[1], Some(parts[0].to_owned())),
                 parent_id: None,
                 turn: None,
             });
@@ -287,13 +369,14 @@ impl SessionHost for TmuxSessionHost {
         }
         let id = self.run_tmux(&args)?.trim().to_owned();
         Ok(SessionInfo {
-            id,
+            id: id.clone(),
             label: session_name.clone(),
             cwd: req.cwd.clone(),
             foreground_cwd: Some(req.cwd.clone()),
             agent: req.command.first().cloned(),
             status: AgentStatus::Idle,
-            attachment: SessionAttachment::from_parts(session_name, None),
+            liveness: SessionLiveness::Live,
+            attachment: SessionAttachment::from_parts(session_name, Some(id)),
             parent_id: req.parent_session.clone(),
             turn: None,
         })
@@ -416,6 +499,11 @@ impl SessionHost for JsonSessionHost {
                 .get("label")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(id);
+            let tab_id = row
+                .get("tab")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| (!ws.trim().is_empty()).then(|| id.to_owned()));
             out.push(SessionInfo {
                 id: id.to_owned(),
                 label: label.to_owned(),
@@ -426,7 +514,8 @@ impl SessionHost for JsonSessionHost {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
                 status: AgentStatus::Idle,
-                attachment: SessionAttachment::from_parts(ws, None),
+                liveness: SessionLiveness::Live,
+                attachment: SessionAttachment::from_parts(ws, tab_id),
                 parent_id: None,
                 turn: None,
             });
@@ -455,6 +544,11 @@ impl SessionHost for JsonSessionHost {
             .get("workspace")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        let tab_id = sess
+            .get("tab")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| (!ws.trim().is_empty()).then(|| id.to_owned()));
         Ok(SessionInfo {
             id: id.to_owned(),
             label: req.label.clone(),
@@ -462,7 +556,8 @@ impl SessionHost for JsonSessionHost {
             foreground_cwd: Some(req.cwd.clone()),
             agent: req.command.first().cloned(),
             status: AgentStatus::Idle,
-            attachment: SessionAttachment::from_parts(ws, None),
+            liveness: SessionLiveness::Live,
+            attachment: SessionAttachment::from_parts(ws, tab_id),
             parent_id: req.parent_session.clone(),
             turn: None,
         })
@@ -575,6 +670,7 @@ impl SessionHost for SimSessionHost {
         guard.next_id += 1;
         let id = format!("sim:{}", guard.next_id);
         let workspace_id = req.workspace_hint.clone().unwrap_or_default();
+        let tab_id = (!workspace_id.trim().is_empty()).then(|| format!("tab-{id}"));
         let info = SessionInfo {
             id: id.clone(),
             label: req.label.clone(),
@@ -582,7 +678,8 @@ impl SessionHost for SimSessionHost {
             foreground_cwd: Some(req.cwd.clone()),
             agent: req.command.first().cloned(),
             status: AgentStatus::Idle,
-            attachment: SessionAttachment::from_parts(workspace_id, None),
+            liveness: SessionLiveness::Live,
+            attachment: SessionAttachment::from_parts(workspace_id, tab_id),
             parent_id: req.parent_session.clone(),
             turn: Some(0),
         };

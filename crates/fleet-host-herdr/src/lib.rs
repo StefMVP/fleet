@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use fleet_adapters::session_host::{
     AgentStatus, CreateSessionRequest, SessionAttachment, SessionHost, SessionHostError,
-    SessionInfo,
+    SessionInfo, SessionLiveness, StartupBlockerKind,
 };
 use fleet_core::signals::FleetSignal;
 use serde::Deserialize;
@@ -101,6 +101,8 @@ pub struct HerdrSessionHost<R: HerdrRunner = ProcessHerdrRunner> {
     extra_path: Vec<String>,
     attach_poll_attempts: u32,
     attach_poll_interval: Duration,
+    startup_probe_attempts: u32,
+    startup_probe_interval: Duration,
 }
 
 impl Default for HerdrSessionHost<ProcessHerdrRunner> {
@@ -119,6 +121,8 @@ impl HerdrSessionHost<ProcessHerdrRunner> {
             extra_path,
             attach_poll_attempts: 25,
             attach_poll_interval: Duration::from_millis(120),
+            startup_probe_attempts: 8,
+            startup_probe_interval: Duration::from_millis(200),
         }
     }
 
@@ -132,6 +136,8 @@ impl HerdrSessionHost<ProcessHerdrRunner> {
             extra_path: Vec::new(),
             attach_poll_attempts: 25,
             attach_poll_interval: Duration::from_millis(120),
+            startup_probe_attempts: 8,
+            startup_probe_interval: Duration::from_millis(200),
         }
     }
 }
@@ -145,6 +151,8 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
             extra_path: Vec::new(),
             attach_poll_attempts: 6,
             attach_poll_interval: Duration::from_millis(1),
+            startup_probe_attempts: 2,
+            startup_probe_interval: Duration::from_millis(1),
         }
     }
 
@@ -162,10 +170,24 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
         self.runner.run_app(&owned)
     }
 
+    fn probe_app_spaces(&self) -> AppLayoutProbe {
+        match self.run_app(&["ls"]) {
+            Ok(raw) => match serde_json::from_str::<AppLsResponse>(&raw) {
+                Ok(parsed) => AppLayoutProbe::Reachable(parsed.spaces),
+                Err(err) => {
+                    AppLayoutProbe::ProtocolError(format!("invalid herdr-app ls JSON: {err}"))
+                }
+            },
+            Err(SessionHostError::Unavailable(msg)) => AppLayoutProbe::Unavailable(msg),
+            Err(err) => AppLayoutProbe::ProtocolError(err.to_string()),
+        }
+    }
+
     fn load_app_spaces(&self) -> Option<Vec<AppSpace>> {
-        let raw = self.run_app(&["ls"]).ok()?;
-        let parsed: AppLsResponse = serde_json::from_str(&raw).ok()?;
-        Some(parsed.spaces)
+        match self.probe_app_spaces() {
+            AppLayoutProbe::Reachable(spaces) => Some(spaces),
+            AppLayoutProbe::Unavailable(_) | AppLayoutProbe::ProtocolError(_) => None,
+        }
     }
 
     fn get_terminal(&self, terminal_id: &str) -> Result<HcTerminalDetail, SessionHostError> {
@@ -174,32 +196,76 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
             .map_err(|e| SessionHostError::Protocol(format!("invalid hc get JSON: {e}")))
     }
 
-    fn find_tab_for_terminal(&self, space_id: &str, terminal_id: &str) -> Option<(String, String)> {
-        let spaces = self.load_app_spaces()?;
-        let space = spaces.into_iter().find(|s| s.id == space_id)?;
-        for tab in space.tabs {
-            if tab.terminals.iter().any(|t| t.terminal == terminal_id) {
-                return Some((tab.id, tab.name));
-            }
-        }
-        None
+    fn read_terminal_screen(&self, terminal_id: &str) -> Option<String> {
+        self.run_core(&["read", terminal_id, "--lines", "30"]).ok()
     }
 
-    /// Ensure `terminal_id` carries `herdr.space=<space_id>`, is mounted in a tab in `herdr-app`
-    /// (when the window is running), and has a human-readable tab title instead of a bare number.
+    fn find_tab_for_terminal(
+        &self,
+        space_id: &str,
+        terminal_id: &str,
+    ) -> Result<Option<(String, String)>, SessionHostError> {
+        let spaces = match self.probe_app_spaces() {
+            AppLayoutProbe::Reachable(spaces) => spaces,
+            AppLayoutProbe::Unavailable(msg) => {
+                return Err(SessionHostError::Unavailable(format!(
+                    "herdr-app unavailable while checking tab mount for {terminal_id}: {msg}"
+                )));
+            }
+            AppLayoutProbe::ProtocolError(msg) => {
+                return Err(SessionHostError::Protocol(format!(
+                    "herdr-app layout probe failed for {terminal_id}: {msg}"
+                )));
+            }
+        };
+        let Some(space) = spaces.into_iter().find(|s| s.id == space_id) else {
+            return Ok(None);
+        };
+        for tab in space.tabs {
+            if tab.terminals.iter().any(|t| t.terminal == terminal_id) {
+                return Ok(Some((tab.id, tab.name)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn exited_early_error(&self, terminal_id: &str, detail: &HcTerminalDetail) -> SessionHostError {
+        let excerpt = self
+            .read_terminal_screen(terminal_id)
+            .map(|s| screen_excerpt(&s, 8))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "no screen output captured".to_owned());
+        let reason = detail.reason.as_deref().unwrap_or(detail.state.as_str());
+        let code_str = detail
+            .exit_code
+            .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+        SessionHostError::ExitedEarly {
+            session_id: terminal_id.to_owned(),
+            exit_code: detail.exit_code,
+            detail: format!(
+                "state={} reason={reason} exit_code={code_str}; last output: {excerpt}",
+                detail.state
+            ),
+        }
+    }
+
+    /// Ensure `terminal_id` carries `herdr.space=<space_id>`, is confirmed mounted in a visible
+    /// tab in `herdr-app`, and has its tab renamed to a human-readable title.
     fn verify_and_name_attachment(
         &self,
         terminal_id: &str,
         space_id: &str,
         title: Option<&str>,
-    ) -> Result<Option<String>, SessionHostError> {
+        remount_if_labeled: bool,
+    ) -> Result<String, SessionHostError> {
         let mut detail = self.get_terminal(terminal_id)?;
-        if detail.state != "live" {
-            return Err(SessionHostError::Protocol(format!(
-                "terminal {terminal_id} is not live (state={})",
-                detail.state
-            )));
+        if !detail.is_live() {
+            return Err(self.exited_early_error(terminal_id, &detail));
         }
+
+        // Fail loudly if herdr-app is unreachable or broken — never conflate a label with a mounted tab.
+        let initial_tab = self.find_tab_for_terminal(space_id, terminal_id)?;
+
         let current_space = detail
             .labels
             .get("herdr.space")
@@ -214,22 +280,30 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
                     "terminal {terminal_id} failed herdr.space={space_id} attachment verification"
                 )));
             }
+        } else if remount_if_labeled && initial_tab.is_none() {
+            // Terminal was already labeled (`LabeledUnmounted`), e.g. app missed initial label or
+            // restarted: clear and re-apply `herdr.space` so herdr-app mounts it in `space_id`.
+            let _ = self.run_core(&["label", terminal_id, "herdr.space="]);
+            let label_arg = format!("herdr.space={space_id}");
+            let _ = self.run_core(&["label", terminal_id, &label_arg])?;
         }
 
-        // If herdr-app is reachable, confirm the terminal is mounted in a tab of `space_id`
-        // and rename numeric default tab names ("2", "3") to the worker's label.
-        if self.load_app_spaces().is_none() {
-            return Ok(detail.labels.get("herdr.tab").cloned());
-        }
-
-        let mut tab_found: Option<(String, String)> = None;
-        for attempt in 0..self.attach_poll_attempts {
-            if let Some(found) = self.find_tab_for_terminal(space_id, terminal_id) {
-                tab_found = Some(found);
-                break;
-            }
-            if attempt + 1 < self.attach_poll_attempts {
-                self.runner.sleep(self.attach_poll_interval);
+        let mut tab_found = initial_tab;
+        if tab_found.is_none() {
+            for attempt in 0..self.attach_poll_attempts {
+                if let Some(found) = self.find_tab_for_terminal(space_id, terminal_id)? {
+                    tab_found = Some(found);
+                    break;
+                }
+                if attempt > 0 {
+                    let latest = self.get_terminal(terminal_id)?;
+                    if !latest.is_live() {
+                        return Err(self.exited_early_error(terminal_id, &latest));
+                    }
+                }
+                if attempt + 1 < self.attach_poll_attempts {
+                    self.runner.sleep(self.attach_poll_interval);
+                }
             }
         }
 
@@ -244,15 +318,78 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
             let numeric_or_empty =
                 tab_name.trim().is_empty() || tab_name.trim().chars().all(|c| c.is_ascii_digit());
             if numeric_or_empty || tab_name != clean_title {
-                let _ =
-                    self.run_app(&["do", "tab.rename", "--id", &tab_id, "--name", &clean_title]);
+                let _ = self
+                    .run_app(&["do", "tab.rename", "--id", &tab_id, "--name", &clean_title])
+                    .map_err(|err| {
+                        SessionHostError::Protocol(format!(
+                            "failed to rename tab {tab_id} for terminal {terminal_id} to '{clean_title}': {err}"
+                        ))
+                    })?;
             }
         }
-        Ok(Some(tab_id))
+        Ok(tab_id)
     }
 
-    /// Find and attach every live unattached child terminal whose parent belongs to a Herdr space
-    /// (or all unattached live terminals if `space_filter` is explicitly given).
+    /// Observe real post-spawn readiness: verify the terminal stays live, is not blocked on an
+    /// interactive workspace trust prompt, and (for visible spawns) remains mounted in its tab.
+    fn verify_startup_readiness(
+        &self,
+        terminal_id: &str,
+        expected_space: Option<&str>,
+    ) -> Result<AgentStatus, SessionHostError> {
+        let mut last_status = AgentStatus::Unknown;
+        let attempts = self.startup_probe_attempts.max(1);
+        for attempt in 0..attempts {
+            let detail = self.get_terminal(terminal_id)?;
+            if !detail.is_live() {
+                return Err(self.exited_early_error(terminal_id, &detail));
+            }
+            if let Some(screen) = self.read_terminal_screen(terminal_id)
+                && let Some(kind) = detect_startup_blocker(&screen)
+            {
+                return Err(SessionHostError::StartupBlocked {
+                    session_id: terminal_id.to_owned(),
+                    kind,
+                    detail: screen_excerpt(&screen, 8),
+                });
+            }
+            last_status = parse_agent_status(detail.status.as_ref());
+            if matches!(
+                last_status,
+                AgentStatus::Working | AgentStatus::Idle | AgentStatus::Done
+            ) {
+                break;
+            }
+            if attempt + 1 < attempts {
+                self.runner.sleep(self.startup_probe_interval);
+            }
+        }
+        // Final check: process stayed live and visible tab did not vanish during startup settle.
+        let final_detail = self.get_terminal(terminal_id)?;
+        if !final_detail.is_live() {
+            return Err(self.exited_early_error(terminal_id, &final_detail));
+        }
+        if let Some(screen) = self.read_terminal_screen(terminal_id)
+            && let Some(kind) = detect_startup_blocker(&screen)
+        {
+            return Err(SessionHostError::StartupBlocked {
+                session_id: terminal_id.to_owned(),
+                kind,
+                detail: screen_excerpt(&screen, 8),
+            });
+        }
+        if let Some(sp) = expected_space
+            && self.find_tab_for_terminal(sp, terminal_id)?.is_none()
+        {
+            return Err(SessionHostError::Protocol(format!(
+                "terminal {terminal_id} tab disappeared from space {sp} during startup"
+            )));
+        }
+        Ok(parse_agent_status(final_detail.status.as_ref()).or_fallback(last_status))
+    }
+
+    /// Find and attach every live unmounted child or labeled-unmounted terminal whose own label
+    /// or ancestor belongs to a Herdr space (or matching `space_filter` when given).
     pub fn attach_orphans(
         &self,
         space_filter: Option<&str>,
@@ -267,19 +404,20 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
 
         let mut attached = Vec::new();
         for s in &sessions {
-            if s.is_attached() {
+            if s.is_mounted() {
                 continue;
             }
+            let own_labeled_space = s.workspace_id().map(str::to_owned);
+            let ancestor_space = resolve_ancestor_space(&s.id, &by_id);
+            let candidate_space = own_labeled_space.or(ancestor_space);
             let target_space = if let Some(ref forced) = explicit_space {
-                // Only attach children belonging to this space's tree or with matching cwd.
-                let parent_space = resolve_ancestor_space(&s.id, &by_id);
-                if parent_space.as_deref() == Some(forced.as_str()) {
+                if candidate_space.as_deref() == Some(forced.as_str()) {
                     Some(forced.clone())
                 } else {
                     None
                 }
             } else {
-                resolve_ancestor_space(&s.id, &by_id)
+                candidate_space
             };
             let Some(space_id) = target_space else {
                 continue;
@@ -291,12 +429,95 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
             };
             let updated = match self.attach_session(&s.id, &space_id, title) {
                 Ok(info) => info,
-                Err(SessionHostError::NotFound(_)) => continue,
+                Err(SessionHostError::NotFound(_) | SessionHostError::ExitedEarly { .. }) => {
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             attached.push(updated);
         }
         Ok(attached)
+    }
+
+    fn list_sessions_filtered(
+        &self,
+        include_finished: bool,
+    ) -> Result<Vec<SessionInfo>, SessionHostError> {
+        let raw = if include_finished {
+            self.run_core(&["ls", "--all", "--json"])?
+        } else {
+            self.run_core(&["ls", "--json"])?
+        };
+        let rows: Vec<HcLsRow> = if let Ok(env) = serde_json::from_str::<HcLsEnvelope>(&raw) {
+            env.terminals
+        } else {
+            serde_json::from_str(&raw)
+                .map_err(|e| SessionHostError::Protocol(format!("invalid hc ls JSON: {e}")))?
+        };
+
+        // Join with herdr-app layout to distinguish confirmed `Mounted` tabs from `LabeledUnmounted`.
+        let mut layout_place: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Some(spaces) = self.load_app_spaces() {
+            for sp in spaces {
+                for tab in sp.tabs {
+                    for term in tab.terminals {
+                        layout_place.insert(term.terminal, (sp.id.clone(), tab.id.clone()));
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for r in rows {
+            let liveness = r.liveness();
+            if !include_finished && !liveness.is_live() {
+                continue;
+            }
+            let mounted = layout_place.get(&r.address);
+            let needs_detail = (liveness.is_live() && mounted.is_none())
+                || r.agent
+                    .as_deref()
+                    .is_none_or(|a| a.is_empty() || a == "env");
+            let detail = if needs_detail {
+                self.get_terminal(&r.address).ok()
+            } else {
+                None
+            };
+
+            let attachment = if let Some((sp, tb)) = mounted {
+                SessionAttachment::Mounted {
+                    workspace_id: sp.clone(),
+                    tab_id: tb.clone(),
+                }
+            } else if liveness.is_live()
+                && let Some(label_space) = detail
+                    .as_ref()
+                    .and_then(|d| d.labels.get("herdr.space"))
+                    .or_else(|| r.labels.get("herdr.space"))
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                SessionAttachment::LabeledUnmounted {
+                    workspace_id: label_space.to_owned(),
+                }
+            } else {
+                SessionAttachment::Detached
+            };
+            let agent = resolve_row_agent(&r, detail.as_ref());
+            out.push(SessionInfo {
+                id: r.address.clone(),
+                label: r.name.unwrap_or_default(),
+                cwd: PathBuf::from(r.cwd),
+                foreground_cwd: None,
+                agent,
+                status: parse_agent_status(r.status.as_ref()),
+                liveness,
+                attachment,
+                parent_id: r.parent,
+                turn: r.turn,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -403,6 +624,13 @@ pub fn parse_bot_space_ids(raw: &str) -> BTreeSet<String> {
     ids
 }
 
+#[derive(Debug)]
+enum AppLayoutProbe {
+    Reachable(Vec<AppSpace>),
+    Unavailable(String),
+    ProtocolError(String),
+}
+
 #[derive(Debug, Deserialize)]
 struct HcLsEnvelope {
     #[serde(default)]
@@ -423,11 +651,28 @@ struct HcLsRow {
     #[serde(default)]
     state: String,
     #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
     status: Option<serde_json::Value>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
     #[serde(default)]
     turn: Option<u64>,
+}
+
+impl HcLsRow {
+    fn liveness(&self) -> SessionLiveness {
+        if self.state.is_empty() || self.state == "live" {
+            SessionLiveness::Live
+        } else {
+            SessionLiveness::Finished {
+                exit_code: self.exit_code,
+                reason: self.reason.clone().or_else(|| Some(self.state.clone())),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,6 +699,10 @@ struct HcTerminalDetail {
     #[serde(default)]
     state: String,
     #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
     status: Option<serde_json::Value>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
@@ -461,6 +710,23 @@ struct HcTerminalDetail {
     foreground: Option<HcForeground>,
     #[serde(default)]
     turn: Option<u64>,
+}
+
+impl HcTerminalDetail {
+    fn is_live(&self) -> bool {
+        self.state.is_empty() || self.state == "live"
+    }
+
+    fn liveness(&self) -> SessionLiveness {
+        if self.is_live() {
+            SessionLiveness::Live
+        } else {
+            SessionLiveness::Finished {
+                exit_code: self.exit_code,
+                reason: self.reason.clone().or_else(|| Some(self.state.clone())),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -496,6 +762,115 @@ struct AppTab {
 #[derive(Debug, Deserialize)]
 struct AppTerminalRef {
     terminal: String,
+}
+
+trait AgentStatusExt {
+    fn or_fallback(self, fallback: AgentStatus) -> AgentStatus;
+}
+
+impl AgentStatusExt for AgentStatus {
+    fn or_fallback(self, fallback: AgentStatus) -> AgentStatus {
+        if self == AgentStatus::Unknown {
+            fallback
+        } else {
+            self
+        }
+    }
+}
+
+/// Strips ANSI CSI/OSC escape sequences so startup blocker detection works cleanly on raw PTY text.
+pub fn strip_ansi(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Pure detector for interactive startup dialogs that block unattended agent launches
+/// (e.g. Claude Code's `Quick safety check` / `Yes, I trust this folder` / `No, exit` modal,
+/// or Codex's directory trust confirmation).
+pub fn detect_startup_blocker(screen: &str) -> Option<StartupBlockerKind> {
+    let clean = strip_ansi(screen).to_ascii_lowercase();
+    let claude_trust = (clean.contains("quick safety check")
+        && clean.contains("trust this folder"))
+        || (clean.contains("yes, i trust this folder") && clean.contains("no, exit"))
+        || clean.contains("do you trust the files in this folder");
+    let codex_trust = clean.contains("do you trust the contents of this directory")
+        || (clean.contains("trust this directory") && clean.contains("don't trust"));
+    if claude_trust || codex_trust {
+        Some(StartupBlockerKind::WorkspaceTrustPrompt)
+    } else {
+        None
+    }
+}
+
+fn screen_excerpt(screen: &str, max_lines: usize) -> String {
+    let clean = strip_ansi(screen);
+    let non_empty: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(max_lines);
+    non_empty[start..].join(" | ")
+}
+
+fn resolve_row_agent(row: &HcLsRow, detail: Option<&HcTerminalDetail>) -> Option<String> {
+    if let Some(client) = detail
+        .and_then(|d| d.labels.get("fleet.client"))
+        .or_else(|| row.labels.get("fleet.client"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(client.to_owned());
+    }
+    if let Some(extracted) = detail.and_then(extract_client_name) {
+        return Some(extracted);
+    }
+    row.agent
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "env")
+        .map(str::to_owned)
+        .or_else(|| row.agent.clone())
 }
 
 fn parse_agent_status(status: Option<&serde_json::Value>) -> AgentStatus {
@@ -610,52 +985,11 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
     }
 
     fn list_sessions(&self) -> Result<Vec<SessionInfo>, SessionHostError> {
-        let raw = self.run_core(&["ls", "--json"])?;
-        let rows: Vec<HcLsRow> = if let Ok(env) = serde_json::from_str::<HcLsEnvelope>(&raw) {
-            env.terminals
-        } else {
-            serde_json::from_str(&raw)
-                .map_err(|e| SessionHostError::Protocol(format!("invalid hc ls JSON: {e}")))?
-        };
+        self.list_sessions_filtered(false)
+    }
 
-        // Join with herdr-app layout to learn space + tab membership in a single call.
-        let mut layout_place: BTreeMap<String, (String, String)> = BTreeMap::new();
-        if let Some(spaces) = self.load_app_spaces() {
-            for sp in spaces {
-                for tab in sp.tabs {
-                    for term in tab.terminals {
-                        layout_place.insert(term.terminal, (sp.id.clone(), tab.id.clone()));
-                    }
-                }
-            }
-        }
-
-        let mut out = Vec::new();
-        for r in rows {
-            if !r.state.is_empty() && r.state != "live" {
-                continue;
-            }
-            let (layout_space, layout_tab) = layout_place
-                .get(&r.address)
-                .map_or((None, None), |(sp, tb)| {
-                    (Some(sp.clone()), Some(tb.clone()))
-                });
-            let label_space = r.labels.get("herdr.space").cloned();
-            let workspace_id = layout_space.or(label_space).unwrap_or_default();
-            let tab_id = layout_tab.or_else(|| r.labels.get("herdr.tab").cloned());
-            out.push(SessionInfo {
-                id: r.address.clone(),
-                label: r.name.unwrap_or_default(),
-                cwd: PathBuf::from(r.cwd),
-                foreground_cwd: None,
-                agent: r.agent,
-                status: parse_agent_status(r.status.as_ref()),
-                attachment: SessionAttachment::from_parts(workspace_id, tab_id),
-                parent_id: r.parent,
-                turn: r.turn,
-            });
-        }
-        Ok(out)
+    fn list_all_sessions(&self) -> Result<Vec<SessionInfo>, SessionHostError> {
+        self.list_sessions_filtered(true)
     }
 
     fn resolve_workspace(
@@ -824,20 +1158,31 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
             })?
             .to_owned();
 
-        let attachment = if let Some(sp) = target_space {
-            let tab = self.verify_and_name_attachment(&address, &sp, Some(&req.label))?;
-            SessionAttachment::from_parts(sp, tab)
+        let attachment = if let Some(ref sp) = target_space {
+            let tab_id = self.verify_and_name_attachment(&address, sp, Some(&req.label), false)?;
+            SessionAttachment::Mounted {
+                workspace_id: sp.clone(),
+                tab_id,
+            }
         } else {
             SessionAttachment::Detached
         };
+
+        let observed_status = self.verify_startup_readiness(&address, target_space.as_deref())?;
+        let agent = req
+            .metadata
+            .get("fleet.client")
+            .cloned()
+            .or_else(|| req.command.first().cloned());
 
         Ok(SessionInfo {
             id: address,
             label: req.label.clone(),
             cwd: req.cwd.clone(),
             foreground_cwd: Some(req.cwd.clone()),
-            agent: req.command.first().cloned(),
-            status: AgentStatus::Working,
+            agent,
+            status: observed_status,
+            liveness: SessionLiveness::Live,
             attachment,
             parent_id: req.parent_session.clone(),
             turn: Some(0),
@@ -861,9 +1206,15 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
             .filter(|s| !s.is_empty())
             .or(detail.name.as_deref());
         let tab_id =
-            self.verify_and_name_attachment(&detail.address, &resolved, effective_title)?;
+            self.verify_and_name_attachment(&detail.address, &resolved, effective_title, true)?;
+        let agent = detail
+            .labels
+            .get("fleet.client")
+            .cloned()
+            .or_else(|| extract_client_name(&detail))
+            .or(detail.agent.clone());
         Ok(SessionInfo {
-            id: detail.address,
+            id: detail.address.clone(),
             label: effective_title.unwrap_or_default().to_owned(),
             cwd: PathBuf::from(&detail.cwd),
             foreground_cwd: detail
@@ -871,9 +1222,13 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
                 .as_ref()
                 .and_then(|f| f.cwd.as_deref())
                 .map(PathBuf::from),
-            agent: detail.agent,
+            agent,
             status: parse_agent_status(detail.status.as_ref()),
-            attachment: SessionAttachment::from_parts(resolved, tab_id),
+            liveness: detail.liveness(),
+            attachment: SessionAttachment::Mounted {
+                workspace_id: resolved,
+                tab_id,
+            },
             parent_id: detail.parent,
             turn: detail.turn,
         })
@@ -892,12 +1247,15 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
     }
 
     fn close_session(&self, session_id: &str) -> Result<(), SessionHostError> {
-        let _ = self.run_core(&["kill", session_id])?;
+        let detail = self.get_terminal(session_id)?;
+        if detail.is_live() {
+            let _ = self.run_core(&["kill", session_id])?;
+        }
         for attempt in 0..8 {
             match self.run_core(&["rm", session_id]) {
                 Ok(_) | Err(SessionHostError::NotFound(_)) => break,
                 Err(_) if attempt + 1 < 8 => self.runner.sleep(Duration::from_millis(100)),
-                Err(_) => break,
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -934,6 +1292,14 @@ mod tests {
 
     use super::*;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    enum AppMode {
+        #[default]
+        Reachable,
+        Unavailable,
+        RenameFails,
+    }
+
     #[derive(Debug, Default)]
     struct SimHostState {
         next_tid: u32,
@@ -943,7 +1309,11 @@ mod tests {
         tabs: BTreeMap<String, (String, String, String)>, // tab_id -> (space_id, name, terminal_id)
         rm_fail_remaining: u32,
         rm_calls: Vec<String>,
+        kill_calls: Vec<String>,
         last_run_cmd: Vec<String>,
+        app_mode: AppMode,
+        next_spawn_screen: Option<String>,
+        next_spawn_early_exit: Option<i32>,
     }
 
     #[derive(Debug, Clone)]
@@ -955,6 +1325,10 @@ mod tests {
         parent: Option<String>,
         labels: BTreeMap<String, String>,
         state: String,
+        exit_code: Option<i32>,
+        reason: Option<String>,
+        status: Option<String>,
+        screen: String,
     }
 
     #[derive(Debug)]
@@ -983,6 +1357,10 @@ mod tests {
                     parent: None,
                     labels: BTreeMap::from([("herdr.space".to_owned(), "sp-fleet".to_owned())]),
                     state: "live".to_owned(),
+                    exit_code: None,
+                    reason: None,
+                    status: Some("working".to_owned()),
+                    screen: String::new(),
                 },
             );
             st.tabs.insert(
@@ -1006,6 +1384,58 @@ mod tests {
                         parent: Some(parent.to_owned()),
                         labels: BTreeMap::new(),
                         state: "live".to_owned(),
+                        exit_code: None,
+                        reason: None,
+                        status: Some("working".to_owned()),
+                        screen: String::new(),
+                    },
+                );
+            }
+        }
+
+        fn add_labeled_unmounted_child(&self, addr: &str, name: &str, parent: &str, space: &str) {
+            if let Ok(mut st) = self.state.lock() {
+                st.terminals.insert(
+                    addr.to_owned(),
+                    SimTerm {
+                        address: addr.to_owned(),
+                        name: name.to_owned(),
+                        cwd: "/work/fleet".to_owned(),
+                        agent: "env".to_owned(),
+                        parent: Some(parent.to_owned()),
+                        labels: BTreeMap::from([
+                            ("herdr.space".to_owned(), space.to_owned()),
+                            ("fleet.client".to_owned(), "claude".to_owned()),
+                        ]),
+                        state: "live".to_owned(),
+                        exit_code: None,
+                        reason: None,
+                        status: None,
+                        screen: String::new(),
+                    },
+                );
+            }
+        }
+
+        fn add_finished_child(&self, addr: &str, name: &str, parent: &str, exit_code: i32) {
+            if let Ok(mut st) = self.state.lock() {
+                st.terminals.insert(
+                    addr.to_owned(),
+                    SimTerm {
+                        address: addr.to_owned(),
+                        name: name.to_owned(),
+                        cwd: "/work/fleet".to_owned(),
+                        agent: "env".to_owned(),
+                        parent: Some(parent.to_owned()),
+                        labels: BTreeMap::from([
+                            ("herdr.space".to_owned(), "sp-fleet".to_owned()),
+                            ("fleet.client".to_owned(), "claude".to_owned()),
+                        ]),
+                        state: "finished".to_owned(),
+                        exit_code: Some(exit_code),
+                        reason: Some("exited".to_owned()),
+                        status: None,
+                        screen: "Quick safety check\n❯ No, exit".to_owned(),
                     },
                 );
             }
@@ -1036,10 +1466,13 @@ mod tests {
                 .map_err(|_| SessionHostError::Unavailable("lock poisoned".to_owned()))?;
             match args.first().map(String::as_str) {
                 Some("ls") => {
+                    let include_all = args.iter().any(|a| a == "--all");
                     let terms: Vec<serde_json::Value> = st
                         .terminals
                         .values()
+                        .filter(|t| include_all || t.state == "live")
                         .map(|t| {
+                            // Matches real `hc ls --json` wire schema: omits `labels` (only `hc get` returns labels).
                             serde_json::json!({
                                 "address": t.address,
                                 "name": t.name,
@@ -1047,8 +1480,9 @@ mod tests {
                                 "agent": t.agent,
                                 "parent": t.parent,
                                 "state": t.state,
-                                "status": "working",
-                                "labels": t.labels,
+                                "exit_code": t.exit_code,
+                                "reason": t.reason,
+                                "status": t.status,
                             })
                         })
                         .collect();
@@ -1067,10 +1501,20 @@ mod tests {
                         "agent": t.agent,
                         "parent": t.parent,
                         "state": t.state,
-                        "status": "working",
+                        "exit_code": t.exit_code,
+                        "reason": t.reason,
+                        "status": t.status,
                         "labels": t.labels,
                     })
                     .to_string())
+                }
+                Some("read") => {
+                    let id = args.get(1).map(String::as_str).unwrap_or_default();
+                    let t = st
+                        .terminals
+                        .get(id)
+                        .ok_or_else(|| SessionHostError::NotFound(id.to_owned()))?;
+                    Ok(t.screen.clone())
                 }
                 Some("run") => {
                     st.next_tid += 1;
@@ -1113,6 +1557,18 @@ mod tests {
                     let agent = cmd.first().cloned().unwrap_or_else(|| "sh".to_owned());
                     st.last_run_cmd = cmd;
                     let maybe_sp = labels.get("herdr.space").cloned();
+                    let screen = st.next_spawn_screen.take().unwrap_or_default();
+                    let early_exit = st.next_spawn_early_exit.take();
+                    let (state, exit_code, reason, status) = match early_exit {
+                        Some(code) => (
+                            "finished".to_owned(),
+                            Some(code),
+                            Some("exited".to_owned()),
+                            None,
+                        ),
+                        None if !screen.is_empty() => ("live".to_owned(), None, None, None),
+                        None => ("live".to_owned(), None, None, Some("working".to_owned())),
+                    };
                     st.terminals.insert(
                         addr.clone(),
                         SimTerm {
@@ -1122,10 +1578,16 @@ mod tests {
                             agent,
                             parent,
                             labels,
-                            state: "live".to_owned(),
+                            state,
+                            exit_code,
+                            reason,
+                            status,
+                            screen,
                         },
                     );
-                    if let Some(sp) = maybe_sp {
+                    if let Some(sp) = maybe_sp
+                        && early_exit.is_none()
+                    {
                         Self::ensure_tab_for_space(&mut st, &addr, &sp);
                     }
                     Ok(serde_json::json!({"address": addr}).to_string())
@@ -1144,14 +1606,19 @@ mod tests {
                         .terminals
                         .get_mut(&id)
                         .ok_or_else(|| SessionHostError::NotFound(id.clone()))?;
-                    t.labels.insert(k.to_owned(), v.to_owned());
-                    if k == "herdr.space" {
-                        Self::ensure_tab_for_space(&mut st, &id, v);
+                    if v.is_empty() {
+                        t.labels.remove(k);
+                    } else {
+                        t.labels.insert(k.to_owned(), v.to_owned());
+                        if k == "herdr.space" {
+                            Self::ensure_tab_for_space(&mut st, &id, v);
+                        }
                     }
                     Ok("{}".to_owned())
                 }
                 Some("kill") => {
                     let id = args.get(1).map(String::as_str).unwrap_or_default();
+                    st.kill_calls.push(id.to_owned());
                     let term = st
                         .terminals
                         .get_mut(id)
@@ -1186,6 +1653,11 @@ mod tests {
                 .state
                 .lock()
                 .map_err(|_| SessionHostError::Unavailable("lock poisoned".to_owned()))?;
+            if st.app_mode == AppMode::Unavailable {
+                return Err(SessionHostError::Unavailable(
+                    "herdr-app socket not running".to_owned(),
+                ));
+            }
             match args.first().map(String::as_str) {
                 Some("ls") => {
                     let spaces: Vec<serde_json::Value> = st
@@ -1216,6 +1688,9 @@ mod tests {
                     Ok(serde_json::json!({"spaces": spaces}).to_string())
                 }
                 Some("do") if args.get(1).map(String::as_str) == Some("tab.rename") => {
+                    if st.app_mode == AppMode::RenameFails {
+                        return Err(SessionHostError::Protocol("tab.rename rejected".to_owned()));
+                    }
                     let tid = args.get(3).map(String::as_str).unwrap_or_default();
                     let name = args.get(5).map(String::as_str).unwrap_or_default();
                     if let Some(entry) = st.tabs.get_mut(tid) {
@@ -1368,6 +1843,8 @@ mod tests {
             argv: st.last_run_cmd.clone(),
             parent: Some("t1".to_owned()),
             state: "live".to_owned(),
+            exit_code: None,
+            reason: None,
             status: None,
             labels: BTreeMap::new(),
             foreground: None,
@@ -1427,6 +1904,149 @@ mod tests {
             "expected extra_two ({second_idx}) < mise/shims ({mise_idx}) in {with_shims}"
         );
         assert!(segs.contains(&bun_install.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn detect_startup_blocker_identifies_claude_and_codex_trust_prompts_with_ansi() {
+        let claude_ansi = "\x1b[1mQuick safety check:\x1b[0m Is this a project you created or one you trust?\n\
+            \x1b[32m❯ No, exit\x1b[0m\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel";
+        assert_eq!(
+            detect_startup_blocker(claude_ansi),
+            Some(StartupBlockerKind::WorkspaceTrustPrompt)
+        );
+        let codex_prompt =
+            "Do you trust the contents of this directory?\n1. Trust this directory\n2. Don't trust";
+        assert_eq!(
+            detect_startup_blocker(codex_prompt),
+            Some(StartupBlockerKind::WorkspaceTrustPrompt)
+        );
+        assert_eq!(
+            detect_startup_blocker(
+                "Claude Code v2.1.325\n❯ Working on task\nbypass permissions on"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn create_session_rejects_trust_prompt_early_exit_app_unavailable_and_rename_failure() {
+        let runner = std::sync::Arc::new(SimHerdrRunner::new());
+        let host = HerdrSessionHost::with_runner(
+            std::sync::Arc::clone(&runner),
+            BTreeSet::from(["sp-bot".to_owned()]),
+        );
+        let req = CreateSessionRequest {
+            label: "w58-claude".to_owned(),
+            cwd: PathBuf::from("/work/fleet"),
+            workspace_hint: Some("sp-fleet".to_owned()),
+            parent_session: Some("t1".to_owned()),
+            command: vec!["claude".to_owned(), "build ui".to_owned()],
+            metadata: BTreeMap::from([("fleet.client".to_owned(), "claude".to_owned())]),
+        };
+
+        // 1. Blocked on Claude Code trust modal -> fails loudly with StartupBlocked.
+        if let Ok(mut st) = runner.state.lock() {
+            st.next_spawn_screen = Some(
+                "Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder"
+                    .to_owned(),
+            );
+        }
+        let blocked = host.create_session(&req);
+        assert!(matches!(
+            blocked,
+            Err(SessionHostError::StartupBlocked {
+                kind: StartupBlockerKind::WorkspaceTrustPrompt,
+                ..
+            })
+        ));
+
+        // 2. Exited immediately (exit 1) -> fails loudly with ExitedEarly.
+        if let Ok(mut st) = runner.state.lock() {
+            st.next_spawn_early_exit = Some(1);
+        }
+        let exited = host.create_session(&req);
+        assert!(matches!(
+            exited,
+            Err(SessionHostError::ExitedEarly {
+                exit_code: Some(1),
+                ..
+            })
+        ));
+
+        // 3. herdr-app unreachable -> fails loudly instead of silently returning Attached(tab=None).
+        if let Ok(mut st) = runner.state.lock() {
+            st.app_mode = AppMode::Unavailable;
+        }
+        let unavail = host.create_session(&req);
+        assert!(matches!(unavail, Err(SessionHostError::Unavailable(_))));
+
+        // 4. tab.rename failure -> fails loudly instead of ignoring error.
+        if let Ok(mut st) = runner.state.lock() {
+            st.app_mode = AppMode::RenameFails;
+        }
+        let rename_err = host.create_session(&req);
+        assert!(matches!(rename_err, Err(SessionHostError::Protocol(_))));
+    }
+
+    #[test]
+    fn labeled_unmounted_is_not_attached_and_orphan_repair_mounts_it_plus_finished_close_works()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runner = std::sync::Arc::new(SimHerdrRunner::new());
+        runner.add_labeled_unmounted_child("t70", "w58-unmounted", "t1", "sp-fleet");
+        runner.add_finished_child("t71", "w58-crashed", "t1", 1);
+        let host = HerdrSessionHost::with_runner(
+            std::sync::Arc::clone(&runner),
+            BTreeSet::from(["sp-bot".to_owned()]),
+        );
+
+        // Live listing distinguishes LabeledUnmounted (is_attached == false) and resolves fleet.client -> "claude".
+        let live = host.list_sessions()?;
+        let t70 = live
+            .iter()
+            .find(|s| s.id == "t70")
+            .ok_or("missing t70 in live list")?;
+        assert_eq!(
+            t70.attachment,
+            SessionAttachment::LabeledUnmounted {
+                workspace_id: "sp-fleet".to_owned(),
+            }
+        );
+        assert!(!t70.is_attached());
+        assert_eq!(t70.agent.as_deref(), Some("claude"));
+
+        // `list_all_sessions` surfaces finished t71 with explicit Finished(exit_code=1) and Detached.
+        let all = host.list_all_sessions()?;
+        let t71 = all
+            .iter()
+            .find(|s| s.id == "t71")
+            .ok_or("missing t71 in all list")?;
+        assert_eq!(
+            t71.liveness,
+            SessionLiveness::Finished {
+                exit_code: Some(1),
+                reason: Some("exited".to_owned()),
+            }
+        );
+        assert_eq!(t71.attachment, SessionAttachment::Detached);
+
+        // `attach_orphans` repairs LabeledUnmounted t70 into Mounted!
+        let repaired = host.attach_orphans(None)?;
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].id, "t70");
+        assert!(repaired[0].is_mounted());
+        assert_eq!(repaired[0].workspace_id(), Some("sp-fleet"));
+        assert!(repaired[0].tab_id().is_some());
+
+        // `close_session` on finished t71 removes it via `rm` without calling `kill`.
+        host.close_session("t71")?;
+        let st = runner
+            .state
+            .lock()
+            .map_err(|_| "sim lock poisoned".to_owned())?;
+        assert!(!st.terminals.contains_key("t71"));
+        assert!(!st.kill_calls.iter().any(|id| id == "t71"));
+        assert!(st.rm_calls.iter().any(|id| id == "t71"));
         Ok(())
     }
 }

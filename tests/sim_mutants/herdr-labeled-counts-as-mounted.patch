@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-adapters/src/session_host.rs b/crates/fleet-adapters/src/session_host.rs
+--- a/crates/fleet-adapters/src/session_host.rs
++++ b/crates/fleet-adapters/src/session_host.rs
+@@ -103,7 +103,7 @@ impl SessionAttachment {
+     }
+ 
+     pub const fn is_mounted(&self) -> bool {
+-        matches!(self, Self::Mounted { .. })
++        matches!(self, Self::Mounted { .. } | Self::LabeledUnmounted { .. })
+     }
+ 
+     /// Only a confirmed mounted tab/pane counts as attached.

@@ -10,6 +10,8 @@ state_paths = [
     "crates/fleet-dispatch/src/watch.rs",
     "crates/fleet-scheduler/src/rebalance.rs",
     "crates/fleet-host-herdr/src/lib.rs",
+    "crates/fleet-adapters/src/session_host.rs",
+    "crates/fleet-adapters/src/workspace_trust.rs",
 ]
 
 [[target]]
@@ -67,7 +69,9 @@ id = "session-attach"
 cmd = ["cargo", "run", "--quiet", "--features", "herdr", "--bin", "sim_session_attach", "--", "--seed", "{seed}"]
 sources = [
     "crates/fleet-host-herdr/src/lib.rs",
+    "crates/fleet-adapters/src/session_host.rs",
     "crates/fleet-adapters/src/agent_client.rs",
+    "crates/fleet-adapters/src/workspace_trust.rs",
     "crates/fleet-cli/src/bin/sim_session_attach.rs",
 ]
 seeds = 8
@@ -75,6 +79,9 @@ timeout = 90
 mutants = [
     "tests/sim_mutants/herdr-skip-attach-verify.patch",
     "tests/sim_mutants/herdr-skip-orphan-repair.patch",
+    "tests/sim_mutants/herdr-skip-startup-probe.patch",
+    "tests/sim_mutants/herdr-labeled-counts-as-mounted.patch",
+    "tests/sim_mutants/herdr-skip-pre-trust.patch",
 ]
 
 [[target]]

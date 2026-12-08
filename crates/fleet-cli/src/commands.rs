@@ -718,23 +718,41 @@ pub(crate) fn cmd_signal(session_id: &str, kind: &str, detail: &str) -> Result<(
             anyhow::bail!("unknown signal kind '{other}'; choose timebox|quota|wake|stall|drain")
         }
     };
-    let host: Box<dyn SessionHost> = build_session_host(&cfg);
+    let host: Box<dyn SessionHost> = build_session_host(&cfg)?;
     host.send_signal(session_id, &signal)?;
     println!("Sent signal {:?} to {session_id} via {}", kind, host.name());
     Ok(())
 }
 
-pub(crate) fn build_session_host(cfg: &FleetConfig) -> Box<dyn SessionHost> {
+pub(crate) fn build_session_host(cfg: &FleetConfig) -> Result<Box<dyn SessionHost>> {
     match cfg.session_host.adapter {
-        SessionHostAdapter::Json if !cfg.session_host.command.is_empty() => {
-            Box::new(JsonSessionHost::new(cfg.session_host.command.clone()))
+        SessionHostAdapter::Tmux => Ok(Box::new(TmuxSessionHost::default())),
+        SessionHostAdapter::Headless => Ok(Box::new(TmuxSessionHost::new("fleet-headless"))),
+        SessionHostAdapter::Json => {
+            if cfg.session_host.command.trim().is_empty() {
+                anyhow::bail!(
+                    "session_host.adapter = 'json' requires a non-empty session_host.command in fleet.toml"
+                );
+            }
+            Ok(Box::new(JsonSessionHost::new(
+                cfg.session_host.command.clone(),
+            )))
         }
-        #[cfg(feature = "herdr")]
-        SessionHostAdapter::Herdr => Box::new(fleet_host_herdr::HerdrSessionHost::from_config(
-            cfg.session_host.extra_path.clone(),
-            cfg.session_host.bot_state_path.as_deref(),
-        )),
-        _ => Box::new(TmuxSessionHost::default()),
+        SessionHostAdapter::Herdr => {
+            #[cfg(feature = "herdr")]
+            {
+                Ok(Box::new(fleet_host_herdr::HerdrSessionHost::from_config(
+                    cfg.session_host.extra_path.clone(),
+                    cfg.session_host.bot_state_path.as_deref(),
+                )))
+            }
+            #[cfg(not(feature = "herdr"))]
+            {
+                anyhow::bail!(
+                    "fleet.toml configures session_host.adapter = 'herdr-core', but this fleet binary was built without `--features herdr`; rebuild with `cargo build --release --features herdr` or `scripts/install.sh`"
+                );
+            }
+        }
     }
 }
 
@@ -1846,7 +1864,7 @@ pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()
     let cfg = load_config_or_default();
     let state_dir = default_state_dir();
     let control_dir = ssh_control_dir();
-    let host = build_session_host(&cfg);
+    let host = build_session_host(&cfg)?;
     let mut watch_engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
     let mut child_wake = ChildWakeWatcher::default();
     let mut store = FleetStore::open(&default_db_path())?;

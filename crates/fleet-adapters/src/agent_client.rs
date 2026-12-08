@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fleet_core::config::{ClientKind, ClientProfileConfig};
+use fleet_core::config::{ClientKind, ClientProfileConfig, WorkspaceTrustStrategy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,6 +59,7 @@ pub struct ClientProfile {
     pub resume_flag: String,
     pub default_model: Option<String>,
     pub default_effort: Option<String>,
+    pub trust_strategy: WorkspaceTrustStrategy,
 }
 
 impl ClientProfile {
@@ -146,6 +147,10 @@ impl ClientRegistry {
                     .default_effort
                     .clone()
                     .or_else(|| base.as_ref().and_then(|b| b.default_effort.clone())),
+                trust_strategy: cfg
+                    .trust_strategy
+                    .or_else(|| base.as_ref().map(|b| b.trust_strategy))
+                    .unwrap_or_default(),
             };
             profiles.insert(id, merged);
         }
@@ -188,6 +193,7 @@ impl ClientRegistry {
             resume_flag: "--resume".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::None,
         })
     }
 
@@ -244,6 +250,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             resume_flag: "--resume".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::LaunchFlag,
         },
         ClientProfile {
             id: "claude".to_owned(),
@@ -259,6 +266,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             resume_flag: "--resume".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::ClaudeJson,
         },
         ClientProfile {
             id: "codex".to_owned(),
@@ -279,6 +287,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             resume_flag: "resume".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::CodexToml,
         },
         ClientProfile {
             id: "cursor".to_owned(),
@@ -294,6 +303,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             resume_flag: "--resume".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::LaunchFlag,
         },
         ClientProfile {
             id: "opencode".to_owned(),
@@ -309,6 +319,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             resume_flag: "--session".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::None,
         },
         ClientProfile {
             id: "pi".to_owned(),
@@ -324,6 +335,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             resume_flag: "--resume".to_owned(),
             default_model: None,
             default_effort: None,
+            trust_strategy: WorkspaceTrustStrategy::None,
         },
     ]
 }
@@ -595,6 +607,7 @@ mod tests {
                 resume_flag: Some("--session".to_owned()),
                 default_model: Some("fast-1".to_owned()),
                 default_effort: Some("low".to_owned()),
+                trust_strategy: None,
             },
         );
         let reg = ClientRegistry::with_overrides(&overrides);
@@ -697,6 +710,7 @@ mod tests {
                 resume_flag: None,
                 default_model: None,
                 default_effort: None,
+                trust_strategy: None,
             },
         );
         let reg = ClientRegistry::with_overrides(&overrides);

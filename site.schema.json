@@ -256,6 +256,17 @@
         "resume_subcommand": {
           "type": "boolean",
           "default": false
+        },
+        "trust_strategy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceTrustStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -559,6 +570,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "WorkspaceTrustStrategy": {
+      "oneOf": [
+        {
+          "description": "Client has no interactive workspace-trust gate before prompt execution.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "Client receives workspace trust through its CLI launch flags (e.g. `agy --settings`, `cursor --trust`).",
+          "type": "string",
+          "const": "launch-flag"
+        },
+        {
+          "description": "Claude Code: record `projects[<path>].hasTrustDialogAccepted = true` in `$CLAUDE_CONFIG_DIR/.claude.json` or `$HOME/.claude.json`.",
+          "type": "string",
+          "const": "claude-json"
+        },
+        {
+          "description": "Codex: record `[projects.\"<path>\"] trust_level = \"trusted\"` in `$CODEX_HOME/config.toml` or `$HOME/.codex/config.toml`.",
+          "type": "string",
+          "const": "codex-toml"
+        }
+      ]
     }
   }
 }

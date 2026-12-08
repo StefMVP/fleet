@@ -886,3 +886,106 @@ fn cli_batch_git_mirror_shares_repo_and_caches_by_tree() -> Result<(), Box<dyn s
     assert_eq!(b2_json["cache_hits"], 2);
     Ok(())
 }
+
+#[test]
+fn cli_spawn_dry_run_exposes_trust_strategy_without_mutating_config_and_clients_list_strategies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let work = dir.path().join("work");
+    let claude_dir = dir.path().join("claude-cfg");
+    std::fs::create_dir_all(&work)?;
+    std::fs::create_dir_all(&claude_dir)?;
+    std::fs::write(
+        &cfg_path,
+        "[owner]\nname = \"test\"\n\n[session_host]\nadapter = \"tmux\"\n",
+    )?;
+
+    // 1. `fleet clients --json` exposes explicit workspace trust strategies for every built-in client.
+    let clients_out = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .args(["clients", "--json"])
+        .output()?;
+    assert!(
+        clients_out.status.success(),
+        "clients failed: {}",
+        String::from_utf8_lossy(&clients_out.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&clients_out.stdout)?;
+    let strategy_of = |id: &str| -> Option<String> {
+        rows.iter()
+            .find(|r| r["id"].as_str() == Some(id))
+            .and_then(|r| r["trust_strategy"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(strategy_of("claude").as_deref(), Some("claude-json"));
+    assert_eq!(strategy_of("codex").as_deref(), Some("codex-toml"));
+    assert_eq!(strategy_of("agy").as_deref(), Some("launch-flag"));
+    assert_eq!(strategy_of("cursor").as_deref(), Some("launch-flag"));
+    assert_eq!(strategy_of("opencode").as_deref(), Some("none"));
+
+    // 2. `fleet spawn --dry-run --client claude` prints trust_strategy and MUST NOT create .claude.json.
+    let dry = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .args([
+            "spawn",
+            "--name",
+            "w58-dry",
+            "--client",
+            "claude",
+            "--cwd",
+            &work.to_string_lossy(),
+            "--task",
+            "test",
+            "--dry-run",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        dry.status.success(),
+        "spawn dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout)?;
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["trust_strategy"], "claude-json");
+    assert!(
+        !claude_dir.join(".claude.json").exists(),
+        "dry-run must never mutate Claude trust config"
+    );
+
+    // 3. Explicit adapter error when `adapter = "json"` omits `command` (no silent fallback to tmux).
+    let bad_json_cfg = dir.path().join("bad-json.toml");
+    std::fs::write(
+        &bad_json_cfg,
+        "[owner]\nname = \"test\"\n\n[session_host]\nadapter = \"json\"\n",
+    )?;
+    let bad_json = Command::new(bin)
+        .env("FLEET_CONFIG", &bad_json_cfg)
+        .args(["sessions", "--json"])
+        .output()?;
+    assert!(!bad_json.status.success());
+
+    // 4. When built without `--features herdr`, `adapter = "herdr-core"` MUST fail loudly (never fall back to tmux).
+    #[cfg(not(feature = "herdr"))]
+    {
+        let herdr_cfg = dir.path().join("herdr.toml");
+        std::fs::write(
+            &herdr_cfg,
+            "[owner]\nname = \"test\"\n\n[session_host]\nadapter = \"herdr-core\"\n",
+        )?;
+        let out = Command::new(bin)
+            .env("FLEET_CONFIG", &herdr_cfg)
+            .args(["sessions", "--json"])
+            .output()?;
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--features herdr"),
+            "expected explicit herdr feature error, got: {stderr}"
+        );
+    }
+    Ok(())
+}

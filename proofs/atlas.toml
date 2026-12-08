@@ -35,6 +35,9 @@ unsafe = [
   "session-attach/unsafe-no-space-label.cfg",
   "session-attach/unsafe-skip-verify.cfg",
   "session-attach/unsafe-skip-daemon-reconcile.cfg",
+  "session-attach/unsafe-skip-pre-trust.cfg",
+  "session-attach/unsafe-skip-readiness.cfg",
+  "session-attach/unsafe-labeled-as-mounted.cfg",
 ]
 
 [[model]]

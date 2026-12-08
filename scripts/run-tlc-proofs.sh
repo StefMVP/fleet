@@ -47,6 +47,9 @@ run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/sessio
 run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/session-attach/unsafe-no-space-label.cfg" fail
 run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/session-attach/unsafe-skip-verify.cfg" fail
 run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/session-attach/unsafe-skip-daemon-reconcile.cfg" fail
+run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/session-attach/unsafe-skip-pre-trust.cfg" fail
+run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/session-attach/unsafe-skip-readiness.cfg" fail
+run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/session-attach/unsafe-labeled-as-mounted.cfg" fail
 
 run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/safe.cfg" pass
 run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/unsafe-double-wake.cfg" fail

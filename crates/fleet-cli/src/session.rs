@@ -8,7 +8,10 @@ use fleet_adapters::agent_client::{
     ClientProfile, ClientRegistry, ProfileLaunchRequest, build_profile_launch_argv,
 };
 use fleet_adapters::clock::{Clock, SystemClock};
-use fleet_adapters::session_host::{AgentStatus, CreateSessionRequest, SessionHost, SessionInfo};
+use fleet_adapters::session_host::{
+    AgentStatus, CreateSessionRequest, SessionHost, SessionInfo, SessionLiveness,
+};
+use fleet_adapters::workspace_trust::{TrustEnv, prepare_workspace_trust};
 use fleet_core::config::FleetConfig;
 use fleet_core::owner::{OwnerPolicy, PaneContext};
 use fleet_core::paths::expand_tilde;
@@ -289,7 +292,7 @@ fn is_registered_git_worktree(repo_root: &Path, candidate: &Path) -> bool {
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
-    let host = commands::build_session_host(&cfg);
+    let host = commands::build_session_host(&cfg)?;
     let registry = ClientRegistry::with_overrides(&cfg.clients);
 
     let name = opts.name.trim().to_owned();
@@ -430,6 +433,7 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
                 "host": host.name(),
                 "name": name,
                 "client": profile.id,
+                "trust_strategy": profile.trust_strategy,
                 "workspace": resolved_space,
                 "parent": caller_session,
                 "cwd": cwd,
@@ -441,6 +445,16 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
         return Ok(());
     }
 
+    let trust_prep = prepare_workspace_trust(profile.trust_strategy, &cwd, &TrustEnv::from_env())
+        .with_context(|| {
+        format!(
+            "prepare workspace trust ({:?}) for client '{}' in {}",
+            profile.trust_strategy,
+            profile.id,
+            cwd.display()
+        )
+    })?;
+
     let created = host.create_session(&CreateSessionRequest {
         label: name.clone(),
         cwd: cwd.clone(),
@@ -450,10 +464,11 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
         metadata,
     })?;
 
-    if !opts.hidden && !created.is_attached() {
+    if !opts.hidden && !created.is_mounted() {
         bail!(
-            "session {} was created but is NOT attached to any visible workspace/tab",
-            created.id
+            "session {} was created with attachment={} and is NOT mounted in a visible workspace tab",
+            created.id,
+            created.attachment.state_label()
         );
     }
 
@@ -478,19 +493,21 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "session": created,
                 "client": profile.id,
+                "trust": trust_prep,
                 "argv": argv,
                 "open_done_children": open_done_ids,
             }))?
         );
     } else {
         println!(
-            "Spawned {} ({}) -> terminal={} space={} tab={} attached={}",
+            "Spawned {} ({}) -> terminal={} space={} tab={} attachment={} status={}",
             name,
             profile.id,
             created.id,
             created.workspace_id().unwrap_or("-"),
             created.tab_id().unwrap_or("-"),
-            created.is_attached(),
+            created.attachment.state_label(),
+            status_str(created.status),
         );
         if let Some(note) = format_done_children_reminder(&open_done) {
             eprintln!("{note}");
@@ -501,31 +518,11 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
 
 pub(crate) fn cmd_attach(opts: &AttachOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
-    let attached: Vec<SessionInfo>;
+    let host = commands::build_session_host(&cfg)?;
 
-    if opts.orphans || opts.terminals.is_empty() {
-        #[cfg(feature = "herdr")]
-        {
-            if matches!(
-                cfg.session_host.adapter,
-                fleet_core::config::SessionHostAdapter::Herdr
-            ) {
-                let herdr = fleet_host_herdr::HerdrSessionHost::from_config(
-                    cfg.session_host.extra_path.clone(),
-                    cfg.session_host.bot_state_path.as_deref(),
-                );
-                attached = herdr.attach_orphans(opts.space.as_deref())?;
-            } else {
-                attached = Vec::new();
-            }
-        }
-        #[cfg(not(feature = "herdr"))]
-        {
-            let _ = &cfg;
-            attached = Vec::new();
-        }
+    let attached: Vec<SessionInfo> = if opts.orphans || opts.terminals.is_empty() {
+        host.attach_orphans(opts.space.as_deref())?
     } else {
-        let host = commands::build_session_host(&cfg);
         let caller = std::env::var("HC_TERMINAL_ID")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -545,8 +542,8 @@ pub(crate) fn cmd_attach(opts: &AttachOpts) -> Result<()> {
             let info = host.attach_session(tid, &target_space, opts.name.as_deref())?;
             results.push(info);
         }
-        attached = results;
-    }
+        results
+    };
 
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&attached)?);
@@ -555,10 +552,11 @@ pub(crate) fn cmd_attach(opts: &AttachOpts) -> Result<()> {
     } else {
         for s in &attached {
             println!(
-                "Attached {} -> space={} tab={} name={}",
+                "Attached {} -> space={} tab={} attachment={} name={}",
                 s.id,
                 s.workspace_id().unwrap_or("-"),
                 s.tab_id().unwrap_or("-"),
+                s.attachment.state_label(),
                 if s.label.is_empty() { "-" } else { &s.label },
             );
         }
@@ -566,36 +564,87 @@ pub(crate) fn cmd_attach(opts: &AttachOpts) -> Result<()> {
     Ok(())
 }
 
+fn session_matches_workspace(
+    session: &SessionInfo,
+    by_id: &BTreeMap<String, &SessionInfo>,
+    want_space: &str,
+) -> bool {
+    if session.workspace_id() == Some(want_space) {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    let mut cur = session.parent_id.as_deref();
+    while let Some(pid) = cur {
+        if !seen.insert(pid) {
+            break;
+        }
+        let Some(parent) = by_id.get(pid) else {
+            break;
+        };
+        if parent.workspace_id() == Some(want_space) {
+            return true;
+        }
+        cur = parent.parent_id.as_deref();
+    }
+    false
+}
+
+fn format_liveness(liveness: &SessionLiveness) -> String {
+    match liveness {
+        SessionLiveness::Live => "live".to_owned(),
+        SessionLiveness::Finished { exit_code, .. } => exit_code.map_or_else(
+            || "finished".to_owned(),
+            |code| format!("finished(exit={code})"),
+        ),
+    }
+}
+
 pub(crate) fn cmd_sessions(
     space_filter: Option<&str>,
     unattached_only: bool,
+    include_all: bool,
     json: bool,
 ) -> Result<()> {
     let cfg = commands::load_config_or_default();
-    let host = commands::build_session_host(&cfg);
+    let host = commands::build_session_host(&cfg)?;
     let resolved_filter = match space_filter {
         Some(raw) => host.resolve_workspace(Some(raw), Path::new("."), None)?,
         None => None,
     };
-    let mut sessions = host.list_sessions()?;
+    let all_sessions = if include_all {
+        host.list_all_sessions()?
+    } else {
+        host.list_sessions()?
+    };
+    let by_id: BTreeMap<String, &SessionInfo> =
+        all_sessions.iter().map(|s| (s.id.clone(), s)).collect();
+    let mut sessions = all_sessions.clone();
     if let Some(ref want) = resolved_filter {
-        sessions.retain(|s| s.workspace_id() == Some(want.as_str()));
+        sessions.retain(|s| session_matches_workspace(s, &by_id, want));
     }
     if unattached_only {
-        sessions.retain(|s| !s.is_attached());
+        sessions.retain(|s| !s.is_mounted());
     }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
     } else if sessions.is_empty() {
-        println!("No matching live sessions.");
+        println!(
+            "{}",
+            if include_all {
+                "No matching sessions."
+            } else {
+                "No matching live sessions."
+            }
+        );
     } else {
         for s in &sessions {
             println!(
-                "{:<8} status={:<7} attached={:<5} space={:<34} parent={:<6} agent={:<14} name={}",
+                "{:<8} state={:<17} status={:<7} attachment={:<17} space={:<34} parent={:<6} agent={:<14} name={}",
                 s.id,
+                format_liveness(&s.liveness),
                 status_str(s.status),
-                s.is_attached(),
+                s.attachment.state_label(),
                 s.workspace_id().unwrap_or("-"),
                 s.parent_id.as_deref().unwrap_or("-"),
                 s.agent.as_deref().unwrap_or("-"),
@@ -636,7 +685,7 @@ fn resolve_session_ref<'a>(
             ids.join(", ")
         );
     }
-    bail!("live session not found: {needle}")
+    bail!("session not found: {needle}")
 }
 
 fn select_close_targets(
@@ -655,7 +704,8 @@ fn select_close_targets(
     if opts.done {
         if let Some(space_id) = resolved_space {
             for s in sessions {
-                if s.workspace_id() == Some(space_id)
+                if s.is_live()
+                    && s.workspace_id() == Some(space_id)
                     && s.parent_id.is_some()
                     && s.status == AgentStatus::Done
                     && caller_session.is_none_or(|c| s.id != c)
@@ -666,7 +716,8 @@ fn select_close_targets(
             }
         } else if let Some(caller) = caller_session {
             for s in sessions {
-                if s.parent_id.as_deref() == Some(caller)
+                if s.is_live()
+                    && s.parent_id.as_deref() == Some(caller)
                     && s.status == AgentStatus::Done
                     && s.id != caller
                     && seen.insert(s.id.clone())
@@ -704,7 +755,9 @@ fn select_close_targets(
                     display_name(target),
                 );
             }
-            if matches!(target.status, AgentStatus::Working | AgentStatus::Blocked) {
+            if target.is_live()
+                && matches!(target.status, AgentStatus::Working | AgentStatus::Blocked)
+            {
                 bail!(
                     "refused: {} ({}) is {}; pass --force to override",
                     target.id,
@@ -736,7 +789,7 @@ fn run_close_with_host(
         }
         None => None,
     };
-    let sessions = host.list_sessions()?;
+    let sessions = host.list_all_sessions()?;
     let targets = select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
     if !opts.dry_run {
         for target in &targets {
@@ -749,7 +802,7 @@ fn run_close_with_host(
 
 pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
-    let host = commands::build_session_host(&cfg);
+    let host = commands::build_session_host(&cfg)?;
     let caller = std::env::var("HC_TERMINAL_ID")
         .ok()
         .filter(|v| !v.trim().is_empty());
@@ -802,6 +855,7 @@ pub(crate) fn cmd_clients(json: bool) -> Result<()> {
                 "aliases": p.aliases,
                 "prompt_flag": p.prompt_flag,
                 "supports_effort": p.supports_effort(),
+                "trust_strategy": p.trust_strategy,
                 "default_model": p.default_model.clone().or(def_model),
                 "default_effort": p.default_effort.clone().or(def_effort),
             })
@@ -851,6 +905,7 @@ mod tests {
             foreground_cwd: None,
             agent: Some("antigravity".to_owned()),
             status,
+            liveness: SessionLiveness::Live,
             attachment: SessionAttachment::from_parts(space, Some(format!("tb-{id}"))),
             parent_id: parent.map(str::to_owned),
             turn: None,
@@ -1088,6 +1143,30 @@ mod tests {
             Some(brief)
         );
         assert_eq!(ensure_parent_report_instruction(None, Some("t69q")), None);
+        Ok(())
+    }
+
+    #[test]
+    fn select_close_targets_allows_closing_finished_child_and_matches_workspace_via_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lead = mk_session("t6cr", "sp-poe", None, AgentStatus::Working, "lead");
+        let mut crashed = mk_session("t6dh", "", Some("t6cr"), AgentStatus::Unknown, "w58");
+        crashed.liveness = SessionLiveness::Finished {
+            exit_code: Some(1),
+            reason: Some("exited".to_owned()),
+        };
+        crashed.attachment = SessionAttachment::Detached;
+
+        let sessions = vec![lead, crashed];
+        let by_id: BTreeMap<String, &SessionInfo> =
+            sessions.iter().map(|s| (s.id.clone(), s)).collect();
+        assert!(session_matches_workspace(&sessions[1], &by_id, "sp-poe"));
+
+        let mut opts = base_opts();
+        opts.terminals = vec!["t6dh".to_owned()];
+        let picked = select_close_targets(&sessions, &opts, Some("t6cr"), None)?;
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "t6dh");
         Ok(())
     }
 }

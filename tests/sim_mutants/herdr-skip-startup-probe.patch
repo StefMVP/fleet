@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-host-herdr/src/lib.rs b/crates/fleet-host-herdr/src/lib.rs
+--- a/crates/fleet-host-herdr/src/lib.rs
++++ b/crates/fleet-host-herdr/src/lib.rs
+@@ -1168,7 +1168,7 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
+             SessionAttachment::Detached
+         };
+ 
+-        let observed_status = self.verify_startup_readiness(&address, target_space.as_deref())?;
++        let observed_status = AgentStatus::Working;
+         let agent = req
+             .metadata
+             .get("fleet.client")

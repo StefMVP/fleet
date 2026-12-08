@@ -86,6 +86,20 @@ pub struct JobClassConfig {
     pub picks: BTreeMap<String, TaskPinConfig>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceTrustStrategy {
+    /// Client has no interactive workspace-trust gate before prompt execution.
+    #[default]
+    None,
+    /// Client receives workspace trust through its CLI launch flags (e.g. `agy --settings`, `cursor --trust`).
+    LaunchFlag,
+    /// Claude Code: record `projects[<path>].hasTrustDialogAccepted = true` in `$CLAUDE_CONFIG_DIR/.claude.json` or `$HOME/.claude.json`.
+    ClaudeJson,
+    /// Codex: record `[projects."<path>"] trust_level = "trusted"` in `$CODEX_HOME/config.toml` or `$HOME/.codex/config.toml`.
+    CodexToml,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClientProfileConfig {
@@ -110,6 +124,8 @@ pub struct ClientProfileConfig {
     pub default_model: Option<String>,
     #[serde(default)]
     pub default_effort: Option<String>,
+    #[serde(default)]
+    pub trust_strategy: Option<WorkspaceTrustStrategy>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]

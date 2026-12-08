@@ -224,12 +224,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List live interactive agent sessions with workspace attachment status.
+    /// List interactive agent sessions with workspace attachment status (`--all` includes finished).
     Sessions {
         #[arg(long)]
         space: Option<String>,
         #[arg(long)]
         unattached: bool,
+        /// Include finished/exited sessions retained by the session host.
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -958,8 +961,9 @@ fn main() -> Result<()> {
         Commands::Sessions {
             space,
             unattached,
+            all,
             json,
-        } => session::cmd_sessions(space.as_deref(), unattached, json)?,
+        } => session::cmd_sessions(space.as_deref(), unattached, all, json)?,
         Commands::Close {
             terminals,
             done,

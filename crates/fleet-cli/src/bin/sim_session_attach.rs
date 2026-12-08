@@ -9,8 +9,11 @@ use std::time::Duration;
 use fleet_adapters::agent_client::{
     ClientRegistry, ProfileLaunchRequest, build_profile_launch_argv,
 };
-use fleet_adapters::session_host::{CreateSessionRequest, SessionHost, SessionHostError};
-use fleet_core::config::ClientProfileConfig;
+use fleet_adapters::session_host::{
+    CreateSessionRequest, SessionAttachment, SessionHost, SessionHostError, StartupBlockerKind,
+};
+use fleet_adapters::workspace_trust::{TrustEnv, prepare_workspace_trust};
+use fleet_core::config::{ClientProfileConfig, WorkspaceTrustStrategy};
 use fleet_host_herdr::{HerdrRunner, HerdrSessionHost, sanitize_hc_name};
 
 struct Lcg(u64);
@@ -33,6 +36,13 @@ impl Lcg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SimAppAvailability {
+    #[default]
+    Reachable,
+    Unavailable,
+}
+
 #[derive(Debug, Clone)]
 struct SimTerm {
     address: String,
@@ -42,8 +52,14 @@ struct SimTerm {
     parent: Option<String>,
     labels: BTreeMap<String, String>,
     state: String,
+    exit_code: Option<i32>,
+    reason: Option<String>,
+    status: Option<String>,
+    screen: String,
     /// Simulated delayed tab mount: decrements on each `herdr-app ls` call until 0.
     mount_delay: u32,
+    /// When set, `herdr-app` ignores the initial label until cleared and re-applied.
+    suppress_initial_mount: bool,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +70,11 @@ struct SimHerdrWorld {
     terminals: BTreeMap<String, SimTerm>,
     tabs: BTreeMap<String, (String, String, String)>, // tab_id -> (space_id, name, terminal_id)
     drop_initial_label: bool,
+    app_availability: SimAppAvailability,
+    claude_cfg_path: Option<PathBuf>,
+    codex_cfg_path: Option<PathBuf>,
+    force_next_screen: Option<String>,
+    force_next_early_exit: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -62,9 +83,15 @@ struct SimHerdrRunner {
 }
 
 impl SimHerdrRunner {
-    fn new(drop_initial_label: bool) -> Self {
+    fn new(
+        drop_initial_label: bool,
+        claude_cfg_path: Option<PathBuf>,
+        codex_cfg_path: Option<PathBuf>,
+    ) -> Self {
         let mut w = SimHerdrWorld {
             drop_initial_label,
+            claude_cfg_path,
+            codex_cfg_path,
             ..SimHerdrWorld::default()
         };
         w.spaces.insert(
@@ -89,7 +116,12 @@ impl SimHerdrRunner {
                 parent: None,
                 labels: BTreeMap::from([("herdr.space".to_owned(), "sp-fleet".to_owned())]),
                 state: "live".to_owned(),
+                exit_code: None,
+                reason: None,
+                status: Some("working".to_owned()),
+                screen: String::new(),
                 mount_delay: 0,
+                suppress_initial_mount: false,
             },
         );
         w.tabs.insert(
@@ -113,9 +145,60 @@ impl SimHerdrRunner {
                     parent: Some(parent.to_owned()),
                     labels: BTreeMap::new(),
                     state: "live".to_owned(),
+                    exit_code: None,
+                    reason: None,
+                    status: Some("working".to_owned()),
+                    screen: String::new(),
                     mount_delay: 1,
+                    suppress_initial_mount: false,
                 },
             );
+        }
+    }
+
+    fn inject_labeled_unmounted(
+        &self,
+        addr: &str,
+        name: &str,
+        client: &str,
+        parent: &str,
+        sp: &str,
+    ) {
+        if let Ok(mut w) = self.world.lock() {
+            w.terminals.insert(
+                addr.to_owned(),
+                SimTerm {
+                    address: addr.to_owned(),
+                    name: name.to_owned(),
+                    cwd: "/work/fleet".to_owned(),
+                    agent: "env".to_owned(),
+                    parent: Some(parent.to_owned()),
+                    labels: BTreeMap::from([
+                        ("herdr.space".to_owned(), sp.to_owned()),
+                        ("fleet.client".to_owned(), client.to_owned()),
+                    ]),
+                    state: "live".to_owned(),
+                    exit_code: None,
+                    reason: None,
+                    status: Some("working".to_owned()),
+                    screen: String::new(),
+                    mount_delay: 1,
+                    suppress_initial_mount: true,
+                },
+            );
+        }
+    }
+
+    fn set_app_availability(&self, avail: SimAppAvailability) {
+        if let Ok(mut w) = self.world.lock() {
+            w.app_availability = avail;
+        }
+    }
+
+    fn set_next_fault(&self, screen: Option<String>, early_exit: Option<i32>) {
+        if let Ok(mut w) = self.world.lock() {
+            w.force_next_screen = screen;
+            w.force_next_early_exit = early_exit;
         }
     }
 
@@ -133,11 +216,50 @@ impl SimHerdrRunner {
             .unwrap_or_default()
     }
 
+    fn is_claude_trusted(w: &SimHerdrWorld, cwd: &str) -> bool {
+        let Some(ref path) = w.claude_cfg_path else {
+            return true;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        val.get("projects")
+            .and_then(|p| p.get(cwd))
+            .and_then(|e| e.get("hasTrustDialogAccepted"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }
+
+    fn is_codex_trusted(w: &SimHerdrWorld, cwd: &str) -> bool {
+        let Some(ref path) = w.codex_cfg_path else {
+            return true;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(tbl) = toml::from_str::<toml::Table>(&raw) else {
+            return false;
+        };
+        tbl.get("projects")
+            .and_then(toml::Value::as_table)
+            .and_then(|p| p.get(cwd))
+            .and_then(toml::Value::as_table)
+            .and_then(|e| e.get("trust_level"))
+            .and_then(toml::Value::as_str)
+            == Some("trusted")
+    }
+
     fn materialize_tabs(w: &mut SimHerdrWorld) {
         let ready: Vec<(String, String)> = w
             .terminals
             .values_mut()
             .filter_map(|t| {
+                if t.state != "live" || t.suppress_initial_mount {
+                    return None;
+                }
                 let sp = t.labels.get("herdr.space")?.clone();
                 if t.mount_delay > 0 {
                     t.mount_delay -= 1;
@@ -166,10 +288,13 @@ impl HerdrRunner for SimHerdrRunner {
             .map_err(|_| SessionHostError::Unavailable("lock poisoned".to_owned()))?;
         match args.first().map(String::as_str) {
             Some("ls") => {
+                let include_all = args.iter().any(|a| a == "--all");
                 let terms: Vec<serde_json::Value> = w
                     .terminals
                     .values()
+                    .filter(|t| include_all || t.state == "live")
                     .map(|t| {
+                        // Matches real `hc ls --json` wire schema: omits `labels` (only `hc get` returns labels).
                         serde_json::json!({
                             "address": t.address,
                             "name": t.name,
@@ -177,8 +302,9 @@ impl HerdrRunner for SimHerdrRunner {
                             "agent": t.agent,
                             "parent": t.parent,
                             "state": t.state,
-                            "status": "working",
-                            "labels": t.labels,
+                            "exit_code": t.exit_code,
+                            "reason": t.reason,
+                            "status": t.status,
                         })
                     })
                     .collect();
@@ -197,10 +323,20 @@ impl HerdrRunner for SimHerdrRunner {
                     "agent": t.agent,
                     "parent": t.parent,
                     "state": t.state,
-                    "status": "working",
+                    "exit_code": t.exit_code,
+                    "reason": t.reason,
+                    "status": t.status,
                     "labels": t.labels,
                 })
                 .to_string())
+            }
+            Some("read") => {
+                let id = args.get(1).map(String::as_str).unwrap_or_default();
+                let t = w
+                    .terminals
+                    .get(id)
+                    .ok_or_else(|| SessionHostError::NotFound(id.to_owned()))?;
+                Ok(t.screen.clone())
             }
             Some("run") => {
                 w.next_tid += 1;
@@ -241,7 +377,31 @@ impl HerdrRunner for SimHerdrRunner {
                         _ => i += 1,
                     }
                 }
+                let client = labels.get("fleet.client").cloned().unwrap_or_default();
                 let agent = cmd.first().cloned().unwrap_or_else(|| "sh".to_owned());
+
+                let mut screen = w.force_next_screen.take().unwrap_or_default();
+                if screen.is_empty() && client == "claude" && !Self::is_claude_trusted(&w, &cwd) {
+                    "Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder".clone_into(&mut screen);
+                } else if screen.is_empty()
+                    && client == "codex"
+                    && !Self::is_codex_trusted(&w, &cwd)
+                {
+                    "Do you trust the contents of this directory?\n1. Trust this directory\n2. Don't trust".clone_into(&mut screen);
+                }
+
+                let early_exit = w.force_next_early_exit.take();
+                let (state, exit_code, reason, status) = match early_exit {
+                    Some(code) => (
+                        "finished".to_owned(),
+                        Some(code),
+                        Some("exited".to_owned()),
+                        None,
+                    ),
+                    None if !screen.is_empty() => ("live".to_owned(), None, None, None),
+                    None => ("live".to_owned(), None, None, Some("working".to_owned())),
+                };
+
                 w.terminals.insert(
                     addr.clone(),
                     SimTerm {
@@ -251,8 +411,13 @@ impl HerdrRunner for SimHerdrRunner {
                         agent,
                         parent,
                         labels,
-                        state: "live".to_owned(),
+                        state,
+                        exit_code,
+                        reason,
+                        status,
+                        screen,
                         mount_delay: 2,
+                        suppress_initial_mount: false,
                     },
                 );
                 Ok(serde_json::json!({"address": addr}).to_string())
@@ -271,18 +436,38 @@ impl HerdrRunner for SimHerdrRunner {
                     .terminals
                     .get_mut(&id)
                     .ok_or_else(|| SessionHostError::NotFound(id.clone()))?;
-                t.labels.insert(k.to_owned(), v.to_owned());
+                if v.is_empty() {
+                    t.labels.remove(k);
+                    if k == "herdr.space" {
+                        t.suppress_initial_mount = false;
+                    }
+                } else {
+                    t.labels.insert(k.to_owned(), v.to_owned());
+                    if k == "herdr.space" {
+                        t.suppress_initial_mount = false;
+                    }
+                }
                 Ok("{}".to_owned())
             }
             Some("kill") => {
                 let id = args.get(1).map(String::as_str).unwrap_or_default();
+                let t = w
+                    .terminals
+                    .get_mut(id)
+                    .ok_or_else(|| SessionHostError::NotFound(id.to_owned()))?;
+                "finished".clone_into(&mut t.state);
+                w.tabs.retain(|_, (_, _, term)| term != id);
+                Ok("{}".to_owned())
+            }
+            Some("rm") => {
+                let id = args.get(1).map(String::as_str).unwrap_or_default();
                 w.terminals
                     .remove(id)
                     .ok_or_else(|| SessionHostError::NotFound(id.to_owned()))?;
-                w.tabs.retain(|_, (_, _, t)| t != id);
+                w.tabs.retain(|_, (_, _, term)| term != id);
                 Ok("{}".to_owned())
             }
-            Some("rm" | "send") => Ok("{}".to_owned()),
+            Some("send") => Ok("{}".to_owned()),
             _ => Err(SessionHostError::Protocol(format!(
                 "unknown hc args: {args:?}"
             ))),
@@ -294,6 +479,11 @@ impl HerdrRunner for SimHerdrRunner {
             .world
             .lock()
             .map_err(|_| SessionHostError::Unavailable("lock poisoned".to_owned()))?;
+        if w.app_availability == SimAppAvailability::Unavailable {
+            return Err(SessionHostError::Unavailable(
+                "herdr-app unavailable".to_owned(),
+            ));
+        }
         match args.first().map(String::as_str) {
             Some("ls") => {
                 Self::materialize_tabs(&mut w);
@@ -347,6 +537,37 @@ fn emit(event: &serde_json::Value) {
     }
 }
 
+struct SimTempDir(PathBuf);
+
+impl SimTempDir {
+    fn new(seed: u64) -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0_u32..32 {
+            let dir = base.join(format!("fleet-sim-attach-{pid}-{seed}-{attempt}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate simulation temp directory",
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for SimTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -356,6 +577,22 @@ fn main() -> ExitCode {
         .and_then(|w| w[1].parse::<u64>().ok())
         .unwrap_or(1);
     let mut rng = Lcg::new(seed);
+
+    let Ok(sim_root) = SimTempDir::new(seed) else {
+        emit(&serde_json::json!({"event": "invariant", "name": "tempdir_failed"}));
+        return ExitCode::from(1);
+    };
+    let sim_work = sim_root.path().join("worktree");
+    if std::fs::create_dir_all(&sim_work).is_err() {
+        emit(&serde_json::json!({"event": "invariant", "name": "worktree_dir_failed"}));
+        return ExitCode::from(1);
+    }
+    let sim_work_canon = std::fs::canonicalize(&sim_work).unwrap_or(sim_work);
+    let trust_env = TrustEnv {
+        home: sim_root.path().to_path_buf(),
+        claude_config_dir: Some(sim_root.path().join("claude-cfg")),
+        codex_home: Some(sim_root.path().join("codex-home")),
+    };
 
     let mut overrides = BTreeMap::new();
     overrides.insert(
@@ -372,14 +609,15 @@ fn main() -> ExitCode {
             resume_flag: Some("--resume".to_owned()),
             default_model: None,
             default_effort: None,
+            trust_strategy: Some(WorkspaceTrustStrategy::None),
         },
     );
     let registry = ClientRegistry::with_overrides(&overrides);
     let clients = [
-        "agy",
-        "antigravity",
         "claude",
         "codex",
+        "agy",
+        "antigravity",
         "opencode",
         "cursor",
         "pi",
@@ -390,20 +628,35 @@ fn main() -> ExitCode {
     // Fault injection: drop initial herdr.space label on odd seeds so verify_and_name_attachment
     // must detect, repair via `hc label`, wait for delayed tab mount, and rename the tab.
     let drop_initial = (seed % 2) == 1;
-    let runner = Arc::new(SimHerdrRunner::new(drop_initial));
+    let runner = Arc::new(SimHerdrRunner::new(
+        drop_initial,
+        Some(trust_env.claude_config_path()),
+        Some(trust_env.codex_config_path()),
+    ));
     let bots = BTreeSet::from(["sp-bot".to_owned()]);
     let host = HerdrSessionHost::with_runner(Arc::clone(&runner), bots);
 
-    // Spawn workers across randomized clients and verify every single one mounts as a named tab.
+    // Spawn workers across randomized clients (guaranteeing claude and codex on every seed!)
+    // and verify pre-launch workspace trust + visible named tab mount.
     let mut spawned_ids = Vec::new();
     for i in 0..8_u32 {
-        let client_name = clients[rng.next_range(clients.len())];
+        let client_name = match i {
+            0 => "claude",
+            1 => "codex",
+            _ => clients[rng.next_range(clients.len())],
+        };
         let Ok(profile) = registry.resolve(client_name) else {
             emit(
                 &serde_json::json!({"event": "invariant", "name": "client_resolve_failed", "client": client_name}),
             );
             return ExitCode::from(1);
         };
+        if prepare_workspace_trust(profile.trust_strategy, &sim_work_canon, &trust_env).is_err() {
+            emit(
+                &serde_json::json!({"event": "invariant", "name": "pre_trust_failed", "client": profile.id}),
+            );
+            return ExitCode::from(1);
+        }
         let Ok(launch_cmd) = build_profile_launch_argv(
             &profile,
             &ProfileLaunchRequest {
@@ -412,7 +665,7 @@ fn main() -> ExitCode {
                 fast: false,
                 reason: String::new(),
                 prompt: Some(format!("verify task {i}")),
-                cwd: None,
+                cwd: Some(sim_work_canon.clone()),
             },
         ) else {
             emit(
@@ -428,7 +681,7 @@ fn main() -> ExitCode {
         }
         let res = host.create_session(&CreateSessionRequest {
             label: label.clone(),
-            cwd: PathBuf::from("/work/fleet"),
+            cwd: sim_work_canon.clone(),
             workspace_hint: if i % 2 == 0 {
                 None
             } else {
@@ -440,18 +693,81 @@ fn main() -> ExitCode {
         });
         let Ok(info) = res else {
             emit(
-                &serde_json::json!({"event": "invariant", "name": "spawn_failed", "idx": i, "err": format!("{res:?}")}),
+                &serde_json::json!({"event": "invariant", "name": "spawn_failed", "idx": i, "client": profile.id}),
             );
             return ExitCode::from(1);
         };
-        if !info.is_attached() || info.workspace_id() != Some("sp-fleet") || info.tab_id().is_none()
+        if !info.is_mounted() || info.workspace_id() != Some("sp-fleet") || info.tab_id().is_none()
         {
             emit(
-                &serde_json::json!({"event": "invariant", "name": "spawned_worker_not_attached", "id": info.id, "space": info.workspace_id()}),
+                &serde_json::json!({"event": "invariant", "name": "spawned_worker_not_attached", "id": info.id}),
             );
             return ExitCode::from(1);
         }
         spawned_ids.push((info.id, label));
+    }
+
+    // Verify startup blocker fault (simulated Claude trust modal) MUST fail loudly and NEVER return Ready.
+    runner.set_next_fault(
+        Some("Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder".to_owned()),
+        None,
+    );
+    let blocked_res = host.create_session(&CreateSessionRequest {
+        label: "blocked-trust".to_owned(),
+        cwd: sim_work_canon.clone(),
+        workspace_hint: Some("sp-fleet".to_owned()),
+        parent_session: Some("t1".to_owned()),
+        command: vec!["claude".to_owned(), "task".to_owned()],
+        metadata: BTreeMap::from([("fleet.client".to_owned(), "claude".to_owned())]),
+    });
+    if !matches!(
+        blocked_res,
+        Err(SessionHostError::StartupBlocked {
+            kind: StartupBlockerKind::WorkspaceTrustPrompt,
+            ..
+        })
+    ) {
+        emit(&serde_json::json!({"event": "invariant", "name": "trust_prompt_accepted_as_ready"}));
+        return ExitCode::from(1);
+    }
+
+    // Verify immediate crash fault (exit 1 during startup) MUST fail loudly with ExitedEarly.
+    runner.set_next_fault(None, Some(1));
+    let crashed_res = host.create_session(&CreateSessionRequest {
+        label: "early-crash".to_owned(),
+        cwd: sim_work_canon.clone(),
+        workspace_hint: Some("sp-fleet".to_owned()),
+        parent_session: Some("t1".to_owned()),
+        command: vec!["claude".to_owned(), "task".to_owned()],
+        metadata: BTreeMap::from([("fleet.client".to_owned(), "claude".to_owned())]),
+    });
+    if !matches!(
+        crashed_res,
+        Err(SessionHostError::ExitedEarly {
+            exit_code: Some(1),
+            ..
+        })
+    ) {
+        emit(&serde_json::json!({"event": "invariant", "name": "early_exit_accepted_as_ready"}));
+        return ExitCode::from(1);
+    }
+
+    // Verify herdr-app unavailability fails loudly instead of returning Attached(tab=None).
+    runner.set_app_availability(SimAppAvailability::Unavailable);
+    let app_down_res = host.create_session(&CreateSessionRequest {
+        label: "app-down".to_owned(),
+        cwd: sim_work_canon,
+        workspace_hint: Some("sp-fleet".to_owned()),
+        parent_session: Some("t1".to_owned()),
+        command: vec!["agy".to_owned(), "task".to_owned()],
+        metadata: BTreeMap::from([("fleet.client".to_owned(), "agy".to_owned())]),
+    });
+    runner.set_app_availability(SimAppAvailability::Reachable);
+    if !matches!(app_down_res, Err(SessionHostError::Unavailable(_))) {
+        emit(
+            &serde_json::json!({"event": "invariant", "name": "unmounted_accepted_when_app_down"}),
+        );
+        return ExitCode::from(1);
     }
 
     // Verify all spawned workers actually exist in tabs with human names (no numeric "2", "3").
@@ -466,7 +782,7 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(1);
         };
-        if !found.is_attached()
+        if !found.is_mounted()
             || found.workspace_id() != Some("sp-fleet")
             || found.tab_id().is_none()
         {
@@ -496,29 +812,56 @@ fn main() -> ExitCode {
         }
     }
 
-    // Inject unattached orphan children (simulating raw `hc run` from any client) and verify
-    // continuous `fleet serve` daemon-tick reconciliation attaches every child via `SessionHost`.
-    let runner_with_orphans = Arc::new(SimHerdrRunner::new(false));
+    // Inject BOTH detached orphans AND a `LabeledUnmounted` child (has herdr.space label but no tab)
+    // and verify daemon-tick reconciliation distinguishes LabeledUnmounted and repairs every single one.
+    let runner_with_orphans = Arc::new(SimHerdrRunner::new(false, None, None));
     runner_with_orphans.inject_orphan("t501", "orphan-agy", "antigravity", "t1");
     runner_with_orphans.inject_orphan("t502", "orphan-codex", "codex", "t1");
     runner_with_orphans.inject_orphan("t503", "orphan-opencode", "opencode", "t502");
+    runner_with_orphans.inject_labeled_unmounted(
+        "t504",
+        "labeled-unmounted-claude",
+        "claude",
+        "t1",
+        "sp-fleet",
+    );
     let host2 = HerdrSessionHost::with_runner(
         Arc::clone(&runner_with_orphans),
         BTreeSet::from(["sp-bot".to_owned()]),
     );
+    let Ok(before_repair) = host2.list_sessions() else {
+        emit(&serde_json::json!({"event": "invariant", "name": "before_repair_ls_failed"}));
+        return ExitCode::from(1);
+    };
+    let Some(t504_before) = before_repair.iter().find(|s| s.id == "t504") else {
+        emit(&serde_json::json!({"event": "invariant", "name": "labeled_unmounted_missing"}));
+        return ExitCode::from(1);
+    };
+    if t504_before.attachment
+        != (SessionAttachment::LabeledUnmounted {
+            workspace_id: "sp-fleet".to_owned(),
+        })
+        || t504_before.is_attached()
+    {
+        emit(
+            &serde_json::json!({"event": "invariant", "name": "labeled_unmounted_misclassified_as_attached"}),
+        );
+        return ExitCode::from(1);
+    }
+
     let host2_dyn: &dyn SessionHost = &host2;
     let Ok(repaired) = host2_dyn.attach_orphans(None) else {
         emit(&serde_json::json!({"event": "invariant", "name": "orphan_repair_failed"}));
         return ExitCode::from(1);
     };
-    if repaired.len() != 3 {
+    if repaired.len() != 4 {
         emit(
             &serde_json::json!({"event": "invariant", "name": "orphans_not_all_repaired", "count": repaired.len()}),
         );
         return ExitCode::from(1);
     }
     for r in &repaired {
-        if !r.is_attached() || r.workspace_id() != Some("sp-fleet") || r.tab_id().is_none() {
+        if !r.is_mounted() || r.workspace_id() != Some("sp-fleet") || r.tab_id().is_none() {
             emit(
                 &serde_json::json!({"event": "invariant", "name": "repaired_orphan_unattached", "id": r.id}),
             );
@@ -537,13 +880,18 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Simulate 4 subsequent `fleet serve` ticks where raw `hc run --bg` children appear mid-flight.
+    // Simulate 4 subsequent `fleet serve` ticks where raw detached and labeled-unmounted children appear.
     let mut daemon_repaired_total = repaired.len();
     for tick in 0..4_u32 {
         let addr = format!("t6{}", tick + 1);
         let parent = if tick % 2 == 0 { "t1" } else { "t501" };
         let label = format!("daemon-child-{tick}");
-        runner_with_orphans.inject_orphan(&addr, &label, "antigravity", parent);
+        if tick == 2 {
+            runner_with_orphans
+                .inject_labeled_unmounted(&addr, &label, "claude", parent, "sp-fleet");
+        } else {
+            runner_with_orphans.inject_orphan(&addr, &label, "antigravity", parent);
+        }
         let Ok(tick_repaired) = host2_dyn.attach_orphans(None) else {
             emit(
                 &serde_json::json!({"event": "invariant", "name": "daemon_tick_reconcile_failed", "tick": tick}),
@@ -551,9 +899,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         };
         daemon_repaired_total += tick_repaired.len();
-        if tick_repaired.len() != 1
-            || tick_repaired[0].id != addr
-            || !tick_repaired[0].is_attached()
+        if tick_repaired.len() != 1 || tick_repaired[0].id != addr || !tick_repaired[0].is_mounted()
         {
             emit(
                 &serde_json::json!({"event": "invariant", "name": "orphan_survived_daemon_tick", "tick": tick, "id": addr}),
@@ -566,7 +912,7 @@ fn main() -> ExitCode {
         };
         if live_all
             .iter()
-            .any(|s| s.parent_id.is_some() && !s.is_attached())
+            .any(|s| s.parent_id.is_some() && !s.is_mounted())
         {
             emit(
                 &serde_json::json!({"event": "invariant", "name": "unattached_child_after_daemon_tick", "tick": tick}),

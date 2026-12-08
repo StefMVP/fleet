@@ -50,7 +50,7 @@ pub(crate) fn cmd_watch_add(opts: WatchAddOpts) -> Result<()> {
     )?;
 
     let cfg = commands::load_config_or_default();
-    let host = commands::build_session_host(&cfg);
+    let host = commands::build_session_host(&cfg)?;
     let mut store = FleetStore::open(&commands::default_db_path())?;
     let engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
     let outcome = engine.register(&mut store, watch)?;
@@ -116,7 +116,7 @@ pub(crate) fn cmd_watch_ls(all: bool, json: bool) -> Result<()> {
 
 pub(crate) fn cmd_watch_cancel(id: &str, json: bool) -> Result<()> {
     let cfg = commands::load_config_or_default();
-    let host = commands::build_session_host(&cfg);
+    let host = commands::build_session_host(&cfg)?;
     let mut store = FleetStore::open(&commands::default_db_path())?;
     let mut engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
     let updated = engine.cancel(&mut store, id)?;
