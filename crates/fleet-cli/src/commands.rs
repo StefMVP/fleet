@@ -13,16 +13,21 @@ use fleet_adapters::transport::Transport;
 use fleet_core::config::{BackendConfig, FleetConfig, SandboxProviderKind, SessionHostAdapter};
 use fleet_core::scheduler::{
     JobActivityObservation, PlacementRequest, Priority, SizingVerdict, classify_job_health,
-    recommend_sizing,
+    rank_eligible_backends, recommend_sizing,
 };
 use fleet_core::signals::FleetSignal;
 use fleet_core::state::{AttemptId, JobState, LeaseEpoch};
 use fleet_dispatch::child_wake::ChildWakeWatcher;
 use fleet_dispatch::watch::{SystemWatchProbe, WatchEngine};
 use fleet_job::JobEngine;
+use fleet_job::source::{
+    EphemeralWorktree, GitMirrorSpec, build_local_git_wrapper_command,
+    build_remote_git_wrapper_command, derive_git_cache_key, resolve_optional_git_mirror,
+    sync_remote_git_mirror,
+};
 use fleet_scheduler::rebalance::RunningWorkload;
 use fleet_scheduler::telemetry::{merge_warm_bases, probe_all_backends};
-use fleet_scheduler::{ProfileSizingReport, SchedulerEngine, build_sizing_report};
+use fleet_scheduler::{ProfileSizingReport, RouteOutput, SchedulerEngine, build_sizing_report};
 use fleet_store::{FleetStore, SandboxTaskRecord, SandboxTaskState};
 
 pub(crate) fn probe_tool(bin: &str) -> bool {
@@ -608,11 +613,14 @@ pub(crate) fn cmd_drain(backend: &str, draining: bool) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_route(
     cpus: u32,
     memory_mb: u64,
     base_key: Option<String>,
     capabilities: Vec<String>,
+    exclude: Vec<String>,
+    hosts_only: bool,
     fresh: bool,
     json: bool,
 ) -> Result<()> {
@@ -620,6 +628,11 @@ pub(crate) fn cmd_route(
     let max_age_ms = if fresh { 0 } else { 3_000 };
     let snap = build_live_snapshot_with_max_age(&cfg, max_age_ms);
     let backends: Vec<_> = snap.nodes.iter().map(|n| n.telemetry.clone()).collect();
+    let exclude_set: BTreeSet<String> = exclude
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let req = PlacementRequest {
         cpus,
         memory_mb,
@@ -629,16 +642,39 @@ pub(crate) fn cmd_route(
         queued_secs: 0,
         pinned_backend: None,
     };
-    let engine = SchedulerEngine::new(cfg.throughput);
-    let decision = engine.place(&backends, &req);
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "decision": decision,
-                "nodes": snap.nodes,
-            }))?
+    if hosts_only {
+        let ranked = rank_eligible_backends(
+            &backends,
+            &req,
+            &cfg.throughput,
+            &exclude_set,
+            snap.summary.queued_jobs,
         );
+        for item in ranked {
+            println!("{}", item.name);
+        }
+        return Ok(());
+    }
+    let engine = SchedulerEngine::new(cfg.throughput);
+    let filtered: Vec<_> = backends
+        .iter()
+        .filter(|b| !exclude_set.contains(&b.name))
+        .cloned()
+        .collect();
+    let mut decision = engine.place(&filtered, &req);
+    for b in &backends {
+        if exclude_set.contains(&b.name) {
+            decision
+                .rejections
+                .push((b.name.clone(), "excluded by --exclude".to_owned()));
+        }
+    }
+    if json {
+        let out = RouteOutput {
+            decision,
+            nodes: snap.nodes,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         match &decision.selected {
             Some(name) => println!(
@@ -708,6 +744,9 @@ pub(crate) struct JobRunOpts {
     pub(crate) check: Option<String>,
     pub(crate) backend_override: Option<String>,
     pub(crate) workdir: Option<String>,
+    pub(crate) git_mirror: Option<String>,
+    pub(crate) rev: Option<String>,
+    pub(crate) git_base: Option<String>,
     pub(crate) base_key: Option<String>,
     pub(crate) cache_key: Option<String>,
     pub(crate) capabilities: BTreeSet<String>,
@@ -835,12 +874,13 @@ fn try_fast_cache_hit(
     opts: &JobRunOpts,
     repo_name: &str,
     check_name: &str,
+    effective_cache_key: Option<&str>,
     eff_cpus: u32,
     eff_mem_mb: u64,
     auto_sized: bool,
     started: std::time::Instant,
 ) -> Result<bool> {
-    let Some(digest) = opts.cache_key.as_deref() else {
+    let Some(digest) = effective_cache_key else {
         return Ok(false);
     };
     let Some(hit) = store.get_check_cache(repo_name, check_name, digest)? else {
@@ -1037,12 +1077,7 @@ fn validate_dry_run_workdir(
     let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
     if chosen_cfg.ssh.is_none() {
-        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-            PathBuf::from(home).join(rest)
-        } else {
-            PathBuf::from(trimmed)
-        };
+        let expanded = fleet_core::paths::expand_tilde(trimmed);
         if !expanded.is_dir() {
             anyhow::bail!("local workdir does not exist: {}", expanded.display());
         }
@@ -1070,6 +1105,8 @@ fn emit_job_dry_run(
     check_name: &str,
     chosen_name: &str,
     decision: &fleet_core::scheduler::PlacementDecision,
+    git_spec: Option<&GitMirrorSpec>,
+    effective_cache_key: Option<&str>,
     eff_cpus: u32,
     eff_mem_mb: u64,
     auto_sized: bool,
@@ -1089,17 +1126,25 @@ fn emit_job_dry_run(
                 "auto_sized": auto_sized,
                 "required_capabilities": opts.capabilities,
                 "workdir": opts.workdir,
+                "git_mirror": git_spec.map(|g| g.mirror_path.display().to_string()),
+                "rev": git_spec.map(|g| g.head_sha.as_str()),
+                "tree_sha": git_spec.map(|g| g.tree_sha.as_str()),
+                "git_base": git_spec.and_then(|g| g.base_sha.as_deref()),
+                "cache_key": effective_cache_key,
                 "command": opts.command,
                 "rejections": decision.rejections,
             }))?
         );
     } else {
         let caps_list: Vec<&str> = opts.capabilities.iter().map(String::as_str).collect();
+        let source_desc = git_spec.map_or_else(
+            || opts.workdir.as_deref().unwrap_or(".").to_owned(),
+            |g| format!("git:{}@{}", g.repo_slug, &g.head_sha[..12]),
+        );
         println!(
-            "DRY-RUN selected={chosen_name} score={:.2} cpus={eff_cpus} memory_mb={eff_mem_mb} caps=[{}] workdir={} cmd={}",
+            "DRY-RUN selected={chosen_name} score={:.2} cpus={eff_cpus} memory_mb={eff_mem_mb} caps=[{}] workdir={source_desc} cmd={}",
             decision.score.unwrap_or(0.0),
             caps_list.join(","),
-            opts.workdir.as_deref().unwrap_or("."),
             opts.command.join(" "),
         );
     }
@@ -1114,22 +1159,61 @@ fn execute_reserved_job(
     check_name: &str,
     chosen_name: &str,
     chosen_cfg: &BackendConfig,
-    reserved_task: SandboxTaskRecord,
+    mut reserved_task: SandboxTaskRecord,
+    git_spec: Option<&GitMirrorSpec>,
+    effective_cache_key: Option<&str>,
     scheduler: &SchedulerEngine,
     auto_sized: bool,
     started: std::time::Instant,
 ) -> Result<()> {
+    let timeout = Duration::from_secs(opts.timeout_secs.max(1));
+    let mut ephemeral_wt: Option<EphemeralWorktree> = None;
+    let effective_workdir = if let Some(spec) = git_spec {
+        let prep: Result<String> = if let Some(ssh_host) = chosen_cfg.ssh.as_deref() {
+            let remote_state = sync_remote_git_mirror(spec, ssh_host, &ssh_control_dir(), timeout)?;
+            reserved_task.command = build_remote_git_wrapper_command(
+                spec,
+                &opts.command,
+                opts.timeout_secs.clamp(30, 300),
+            );
+            Ok(remote_state)
+        } else {
+            let wt = EphemeralWorktree::create(
+                spec,
+                &default_state_dir().join("git-worktrees"),
+                &reserved_task.id,
+            )?;
+            let wt_str = wt.path().to_string_lossy().into_owned();
+            reserved_task.command = build_local_git_wrapper_command(spec, &opts.command);
+            ephemeral_wt = Some(wt);
+            Ok(wt_str)
+        };
+        match prep {
+            Ok(wd) => Some(wd),
+            Err(err) => {
+                reserved_task.state = SandboxTaskState::Failed;
+                reserved_task.stderr = Some(err.to_string());
+                reserved_task.updated_at_ms = SystemClock.now_ms();
+                let _ = store.update_sandbox_task(&reserved_task);
+                return Err(err);
+            }
+        }
+    } else {
+        opts.workdir
+    };
+
     let provider = build_sandbox_provider(chosen_cfg);
     let engine = JobEngine::new(provider.as_ref(), scheduler, &SystemClock);
     let done = engine.run_reserved_task(
         store,
         reserved_task,
         "local",
-        opts.workdir,
-        opts.cache_key.as_deref(),
+        effective_workdir,
+        effective_cache_key,
         opts.base_key.as_deref(),
-        Duration::from_secs(opts.timeout_secs.max(1)),
+        timeout,
     )?;
+    drop(ephemeral_wt);
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let latest_sample = store
         .recent_resource_samples(repo_name, check_name, 1)
@@ -1154,10 +1238,32 @@ fn execute_reserved_job(
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
     let started = std::time::Instant::now();
+    let git_spec = resolve_optional_git_mirror(
+        opts.git_mirror.as_deref(),
+        opts.rev.as_deref(),
+        opts.git_base.as_deref(),
+        opts.workdir.as_deref(),
+        opts.repo.as_deref(),
+    )?;
+
     let cfg = load_config_or_default();
     let backends_cfg = configured_backends_or_local(&cfg);
-    let repo_name = resolve_repo_name(&opts);
+    let repo_name = opts.repo.clone().unwrap_or_else(|| {
+        git_spec
+            .as_ref()
+            .map_or_else(|| resolve_repo_name(&opts), |g| g.repo_slug.clone())
+    });
     let check_name = opts.check.clone().unwrap_or_else(|| "adhoc".to_owned());
+    let effective_cache_key = git_spec.as_ref().map_or_else(
+        || opts.cache_key.clone(),
+        |spec| {
+            Some(derive_git_cache_key(
+                opts.cache_key.as_deref(),
+                spec,
+                &opts.command,
+            ))
+        },
+    );
 
     let (eff_cpus, eff_mem_mb, auto_sized) = if opts.auto_size {
         FleetStore::open(&default_db_path()).map_or((opts.cpus, opts.memory_mb, false), |s| {
@@ -1172,14 +1278,18 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
     let scheduler = SchedulerEngine::new(cfg.throughput.clone());
     let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
-    let (effective_backend_override, guard_notice) = resolve_job_backend_override(
-        opts.backend_override.as_deref(),
-        opts.workdir.as_deref(),
-        &backends_cfg,
-        home_dir.as_deref(),
-        cwd.as_deref(),
-        &cfg.throughput.local_only_paths,
-    );
+    let (effective_backend_override, guard_notice) = if git_spec.is_some() {
+        (opts.backend_override.clone(), None)
+    } else {
+        resolve_job_backend_override(
+            opts.backend_override.as_deref(),
+            opts.workdir.as_deref(),
+            &backends_cfg,
+            home_dir.as_deref(),
+            cwd.as_deref(),
+            &cfg.throughput.local_only_paths,
+        )
+    };
     if let Some(notice) = guard_notice {
         eprintln!("{notice}");
     }
@@ -1206,19 +1316,23 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         let chosen_cfg = backends_cfg
             .get(&chosen_name)
             .context("selected backend missing from config")?;
-        validate_dry_run_workdir(
-            opts.workdir.as_deref(),
-            &chosen_name,
-            chosen_cfg,
-            &backends_cfg,
-            &cfg.throughput.local_only_paths,
-        )?;
+        if git_spec.is_none() {
+            validate_dry_run_workdir(
+                opts.workdir.as_deref(),
+                &chosen_name,
+                chosen_cfg,
+                &backends_cfg,
+                &cfg.throughput.local_only_paths,
+            )?;
+        }
         return emit_job_dry_run(
             &opts,
             &repo_name,
             &check_name,
             &chosen_name,
             &decision,
+            git_spec.as_ref(),
+            effective_cache_key.as_deref(),
             eff_cpus,
             eff_mem_mb,
             auto_sized,
@@ -1231,6 +1345,7 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         &opts,
         &repo_name,
         &check_name,
+        effective_cache_key.as_deref(),
         eff_cpus,
         eff_mem_mb,
         auto_sized,
@@ -1288,13 +1403,15 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
     let chosen_cfg = backends_cfg
         .get(&chosen_name)
         .context("selected backend missing from config")?;
-    if let Err(err) = validate_dry_run_workdir(
-        opts.workdir.as_deref(),
-        &chosen_name,
-        chosen_cfg,
-        &backends_cfg,
-        &cfg.throughput.local_only_paths,
-    ) {
+    if git_spec.is_none()
+        && let Err(err) = validate_dry_run_workdir(
+            opts.workdir.as_deref(),
+            &chosen_name,
+            chosen_cfg,
+            &backends_cfg,
+            &cfg.throughput.local_only_paths,
+        )
+    {
         task.state = SandboxTaskState::Failed;
         task.stderr = Some(err.to_string());
         task.updated_at_ms = SystemClock.now_ms();
@@ -1310,6 +1427,8 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         &chosen_name,
         chosen_cfg,
         task,
+        git_spec.as_ref(),
+        effective_cache_key.as_deref(),
         &scheduler,
         auto_sized,
         started,

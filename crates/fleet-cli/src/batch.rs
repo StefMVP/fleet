@@ -1,6 +1,6 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +10,11 @@ use fleet_adapters::clock::{Clock, SystemClock};
 use fleet_adapters::sandbox::LocalDirSandboxProvider;
 use fleet_core::config::FleetConfig;
 use fleet_core::scheduler::{PlacementRequest, Priority, ResourceSample};
+use fleet_job::source::{
+    EphemeralWorktree, GitMirrorSpec, build_local_git_wrapper_command,
+    build_remote_git_wrapper_command, derive_git_cache_key, resolve_optional_git_mirror,
+    sync_remote_git_mirror,
+};
 use fleet_job::{JobEngine, SubmitSandboxRequest};
 use fleet_scheduler::SchedulerEngine;
 use fleet_store::FleetStore;
@@ -17,7 +22,7 @@ use serde::Serialize;
 
 use crate::commands::{
     build_live_snapshot_with_max_age, build_sandbox_provider, configured_backends_or_local,
-    default_db_path, default_state_dir, load_config_or_default, resolve_auto_size,
+    default_db_path, default_state_dir, load_config_or_default, resolve_auto_size, ssh_control_dir,
 };
 
 #[derive(Debug, Clone)]
@@ -32,6 +37,9 @@ pub(crate) struct BatchSpec {
 pub(crate) struct BatchOpts {
     pub(crate) repo: String,
     pub(crate) workdir: Option<String>,
+    pub(crate) git_mirror: Option<String>,
+    pub(crate) rev: Option<String>,
+    pub(crate) git_base: Option<String>,
     pub(crate) cache_key: Option<String>,
     pub(crate) base_key: Option<String>,
     pub(crate) capabilities: BTreeSet<String>,
@@ -62,6 +70,8 @@ struct BatchItemResult {
     wall_ms: u64,
     sample: Option<ResourceSample>,
 }
+
+type HostSyncMap = Mutex<BTreeMap<String, Arc<Mutex<Option<String>>>>>;
 
 pub(crate) fn parse_spec(raw: &str) -> Result<BatchSpec> {
     let mut parts = raw.splitn(4, '|');
@@ -97,12 +107,39 @@ pub(crate) fn parse_spec(raw: &str) -> Result<BatchSpec> {
 
 struct ReservedSlot {
     backend: String,
-    telemetry: Vec<fleet_core::scheduler::BackendTelemetry>,
     task_id: String,
     cpus: u32,
     memory_mb: u64,
     auto_sized: bool,
 }
+
+fn ensure_remote_host_synced(
+    host_sync: &HostSyncMap,
+    spec: &GitMirrorSpec,
+    ssh_host: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let host_lock = {
+        let mut map = host_sync
+            .lock()
+            .map_err(|_| anyhow::anyhow!("remote git sync map lock poisoned"))?;
+        Arc::clone(
+            map.entry(ssh_host.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+    let mut cached = host_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("remote git sync host lock poisoned"))?;
+    if let Some(ref existing) = *cached {
+        return Ok(existing.clone());
+    }
+    let remote_state = sync_remote_git_mirror(spec, ssh_host, &ssh_control_dir(), timeout)?;
+    *cached = Some(remote_state.clone());
+    Ok(remote_state)
+}
+
+static BATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn reserve_batch_slot(
     cfg: &FleetConfig,
@@ -110,6 +147,7 @@ fn reserve_batch_slot(
     spec: &BatchSpec,
     place_lock: &Mutex<()>,
     scheduler: &SchedulerEngine,
+    command_argv: &[String],
 ) -> Result<ReservedSlot> {
     let db_path = default_db_path();
     let _guard = place_lock
@@ -142,12 +180,9 @@ fn reserve_batch_slot(
             .join("; ");
         anyhow::anyhow!("no backend admitted batch item '{}' ({reasons})", spec.name)
     })?;
-    let chosen_tel: Vec<_> = telemetry
-        .into_iter()
-        .filter(|t| t.name == chosen_name)
-        .collect();
+    let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let task_id = format!(
-        "batch-{}-{}-{}",
+        "batch-{}-{}-{}-{seq}",
         spec.name,
         SystemClock.now_ms(),
         std::process::id()
@@ -160,7 +195,7 @@ fn reserve_batch_slot(
             id: task_id.clone(),
             repo: opts.repo.clone(),
             check_name: spec.name.clone(),
-            command: vec!["bash".to_owned(), "-c".to_owned(), spec.command.clone()],
+            command: command_argv.to_vec(),
             cpus: eff_cpus,
             memory_mb: eff_mem_mb,
         },
@@ -170,7 +205,6 @@ fn reserve_batch_slot(
     store.update_sandbox_task(&rec)?;
     Ok(ReservedSlot {
         backend: chosen_name,
-        telemetry: chosen_tel,
         task_id,
         cpus: eff_cpus,
         memory_mb: eff_mem_mb,
@@ -178,11 +212,14 @@ fn reserve_batch_slot(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_one_spec(
     cfg: &FleetConfig,
     opts: &BatchOpts,
     spec: &BatchSpec,
+    git_spec: Option<&GitMirrorSpec>,
     place_lock: &Mutex<()>,
+    host_sync: &HostSyncMap,
     aborted: &AtomicBool,
 ) -> Result<BatchItemResult> {
     if opts.fail_fast && aborted.load(Ordering::Relaxed) {
@@ -203,8 +240,19 @@ fn run_one_spec(
     let db_path = default_db_path();
     let backends_cfg = configured_backends_or_local(cfg);
     let scheduler = SchedulerEngine::new(cfg.throughput.clone());
+    let base_argv = vec!["bash".to_owned(), "-c".to_owned(), spec.command.clone()];
+    let effective_cache_key = git_spec.map_or_else(
+        || opts.cache_key.clone(),
+        |g| {
+            Some(derive_git_cache_key(
+                opts.cache_key.as_deref(),
+                g,
+                &base_argv,
+            ))
+        },
+    );
 
-    if let Some(digest) = opts.cache_key.as_deref()
+    if let Some(digest) = effective_cache_key.as_deref()
         && let Ok(store) = FleetStore::open(&db_path)
         && let Ok(Some(hit)) = store.get_check_cache(&opts.repo, &spec.name, digest)
     {
@@ -222,101 +270,106 @@ fn run_one_spec(
         });
     }
 
-    let slot = reserve_batch_slot(cfg, opts, spec, place_lock, &scheduler)?;
+    let slot = reserve_batch_slot(cfg, opts, spec, place_lock, &scheduler, &base_argv)?;
     let chosen_cfg = backends_cfg
         .get(&slot.backend)
         .context("selected backend missing from config")?;
-    let provider = build_sandbox_provider(chosen_cfg);
+    let timeout = Duration::from_secs(opts.timeout_secs.max(1));
     let mut store = FleetStore::open(&db_path)?;
-    if let Some(mut rec) = store.get_sandbox_task(&slot.task_id)? {
-        rec.state = fleet_store::SandboxTaskState::Queued;
-        store.update_sandbox_task(&rec)?;
-    }
-    let engine = JobEngine::new(provider.as_ref(), &scheduler, &SystemClock);
-    let done = engine
-        .run_task_with_placement(
-            &mut store,
-            &slot.task_id,
-            &slot.telemetry,
-            "local",
-            opts.workdir.clone(),
-            opts.cache_key.as_deref(),
-            opts.base_key.as_deref(),
-            &opts.capabilities,
-            None,
-            Duration::from_secs(opts.timeout_secs.max(1)),
-        )?
-        .context("selected backend refused batch item")?;
-    let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let exit_code = done.exit_code.unwrap_or(1);
-    if exit_code != 0 && opts.fail_fast {
-        aborted.store(true, Ordering::Relaxed);
-    }
-    let sample = store
-        .recent_resource_samples(&opts.repo, &spec.name, 1)
-        .ok()
-        .and_then(|mut v| v.pop());
-    let outcome = if done
-        .backend
-        .as_deref()
-        .is_some_and(|b| b.starts_with("cache:"))
-    {
-        BatchExecutionOutcome::Cached
+
+    let mut ephemeral_wt: Option<EphemeralWorktree> = None;
+    let (effective_workdir, run_argv) = if let Some(g) = git_spec {
+        let prep: Result<(String, Vec<String>)> = if let Some(ssh_host) = chosen_cfg.ssh.as_deref()
+        {
+            let remote_state = ensure_remote_host_synced(host_sync, g, ssh_host, timeout)?;
+            let wrapped =
+                build_remote_git_wrapper_command(g, &base_argv, opts.timeout_secs.clamp(30, 300));
+            Ok((remote_state, wrapped))
+        } else {
+            let wt = EphemeralWorktree::create(
+                g,
+                &default_state_dir().join("git-worktrees"),
+                &slot.task_id,
+            )?;
+            let wt_str = wt.path().to_string_lossy().into_owned();
+            let wrapped = build_local_git_wrapper_command(g, &base_argv);
+            ephemeral_wt = Some(wt);
+            Ok((wt_str, wrapped))
+        };
+        match prep {
+            Ok((wd, argv)) => (Some(wd), argv),
+            Err(err) => {
+                if let Some(mut rec) = store.get_sandbox_task(&slot.task_id)? {
+                    rec.state = fleet_store::SandboxTaskState::Failed;
+                    rec.stderr = Some(err.to_string());
+                    rec.updated_at_ms = SystemClock.now_ms();
+                    let _ = store.update_sandbox_task(&rec);
+                }
+                return Err(err);
+            }
+        }
     } else {
-        BatchExecutionOutcome::Executed
+        (opts.workdir.clone(), base_argv)
     };
 
-    Ok(BatchItemResult {
-        check: spec.name.clone(),
-        backend: done.backend.unwrap_or(slot.backend),
-        cpus: slot.cpus,
-        memory_mb: slot.memory_mb,
-        auto_sized: slot.auto_sized,
-        outcome,
-        exit_code,
-        wall_ms,
-        sample,
-    })
+    let provider = build_sandbox_provider(chosen_cfg);
+    if let Some(mut rec) = store.get_sandbox_task(&slot.task_id)? {
+        rec.command = run_argv;
+        rec.state = fleet_store::SandboxTaskState::Starting;
+        rec.attempt = rec.attempt.saturating_add(1);
+        rec.sandbox_name = Some(format!("job-{}-a{}", rec.id, rec.attempt));
+        rec.updated_at_ms = SystemClock.now_ms();
+        store.update_sandbox_task(&rec)?;
+        let engine = JobEngine::new(provider.as_ref(), &scheduler, &SystemClock);
+        let done = engine.run_reserved_task(
+            &mut store,
+            rec,
+            "local",
+            effective_workdir,
+            effective_cache_key.as_deref(),
+            opts.base_key.as_deref(),
+            timeout,
+        )?;
+        drop(ephemeral_wt);
+        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let exit_code = done.exit_code.unwrap_or(1);
+        if exit_code != 0 && opts.fail_fast {
+            aborted.store(true, Ordering::Relaxed);
+        }
+        let sample = store
+            .recent_resource_samples(&opts.repo, &spec.name, 1)
+            .ok()
+            .and_then(|mut v| v.pop());
+        let outcome = if done
+            .backend
+            .as_deref()
+            .is_some_and(|b| b.starts_with("cache:"))
+        {
+            BatchExecutionOutcome::Cached
+        } else {
+            BatchExecutionOutcome::Executed
+        };
+        return Ok(BatchItemResult {
+            check: spec.name.clone(),
+            backend: done.backend.unwrap_or(slot.backend),
+            cpus: slot.cpus,
+            memory_mb: slot.memory_mb,
+            auto_sized: slot.auto_sized,
+            outcome,
+            exit_code,
+            wall_ms,
+            sample,
+        });
+    }
+    anyhow::bail!("reserved batch task '{}' missing from store", slot.task_id)
 }
 
-pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
-    let specs: Vec<BatchSpec> = opts
-        .specs
-        .iter()
-        .map(|s| parse_spec(s))
-        .collect::<Result<Vec<_>>>()?;
-    if specs.is_empty() {
-        anyhow::bail!("at least one --spec 'name|cpus|memory_mb|cmd' is required");
-    }
-
-    let cfg = Arc::new(load_config_or_default());
-    // Prime telemetry cache once before fanning out so all threads route in <2ms.
-    let _ = build_live_snapshot_with_max_age(&cfg, 0);
-
-    let place_lock = Arc::new(Mutex::new(()));
-    let aborted = Arc::new(AtomicBool::new(false));
-    let opts_arc = Arc::new(opts);
-
-    let wave_start = Instant::now();
-    let handles: Vec<_> = specs
-        .into_iter()
-        .map(|spec| {
-            let cfg_c = Arc::clone(&cfg);
-            let opts_c = Arc::clone(&opts_arc);
-            let lock_c = Arc::clone(&place_lock);
-            let abort_c = Arc::clone(&aborted);
-            std::thread::spawn(move || run_one_spec(&cfg_c, &opts_c, &spec, &lock_c, &abort_c))
-        })
-        .collect();
-
-    let mut results = Vec::with_capacity(handles.len());
-    for h in handles {
-        let item = h
-            .join()
-            .map_err(|_| anyhow::anyhow!("batch worker thread panicked"))??;
-        results.push(item);
-    }
-    let parallel_wall_ms = u64::try_from(wave_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+fn emit_batch_report(
+    opts: &BatchOpts,
+    git_spec: Option<&GitMirrorSpec>,
+    results: &[BatchItemResult],
+    parallel_wall_ms: u64,
+) -> Result<usize> {
     let serial_sum_ms: u64 = results.iter().map(|r| r.wall_ms).sum();
     #[allow(clippy::cast_precision_loss)]
     let speedup_x = if parallel_wall_ms > 0 {
@@ -333,11 +386,13 @@ pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
         .filter(|r| r.outcome != BatchExecutionOutcome::Skipped && r.exit_code != 0)
         .count();
 
-    if opts_arc.json {
+    if opts.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "repo": opts_arc.repo,
+                "repo": opts.repo,
+                "rev": git_spec.map(|g| g.head_sha.as_str()),
+                "tree_sha": git_spec.map(|g| g.tree_sha.as_str()),
                 "parallel_wall_ms": parallel_wall_ms,
                 "serial_sum_ms": serial_sum_ms,
                 "speedup_x": speedup_x,
@@ -349,9 +404,9 @@ pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
     } else {
         println!(
             "Batch {}: wall={}ms serial_sum={}ms speedup={:.2}x cache_hits={} failed={}",
-            opts_arc.repo, parallel_wall_ms, serial_sum_ms, speedup_x, cache_hits, failed
+            opts.repo, parallel_wall_ms, serial_sum_ms, speedup_x, cache_hits, failed
         );
-        for r in &results {
+        for r in results {
             let mem = r
                 .sample
                 .as_ref()
@@ -379,7 +434,74 @@ pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
             );
         }
     }
+    Ok(failed)
+}
 
+pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
+    let specs: Vec<BatchSpec> = opts
+        .specs
+        .iter()
+        .map(|s| parse_spec(s))
+        .collect::<Result<Vec<_>>>()?;
+    if specs.is_empty() {
+        anyhow::bail!("at least one --spec 'name|cpus|memory_mb|cmd' is required");
+    }
+    let git_spec = resolve_optional_git_mirror(
+        opts.git_mirror.as_deref(),
+        opts.rev.as_deref(),
+        opts.git_base.as_deref(),
+        opts.workdir.as_deref(),
+        Some(&opts.repo),
+    )?;
+
+    let cfg = Arc::new(load_config_or_default());
+    // Prime telemetry cache once before fanning out so all threads route in <2ms.
+    let _ = build_live_snapshot_with_max_age(&cfg, 0);
+
+    let place_lock = Arc::new(Mutex::new(()));
+    let host_sync: Arc<HostSyncMap> = Arc::new(Mutex::new(BTreeMap::new()));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let opts_arc = Arc::new(opts);
+    let git_spec_arc = Arc::new(git_spec);
+
+    let wave_start = Instant::now();
+    let handles: Vec<_> = specs
+        .into_iter()
+        .map(|spec| {
+            let cfg_c = Arc::clone(&cfg);
+            let opts_c = Arc::clone(&opts_arc);
+            let git_c = Arc::clone(&git_spec_arc);
+            let lock_c = Arc::clone(&place_lock);
+            let sync_c = Arc::clone(&host_sync);
+            let abort_c = Arc::clone(&aborted);
+            std::thread::spawn(move || {
+                run_one_spec(
+                    &cfg_c,
+                    &opts_c,
+                    &spec,
+                    git_c.as_ref().as_ref(),
+                    &lock_c,
+                    &sync_c,
+                    &abort_c,
+                )
+            })
+        })
+        .collect();
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        let item = h
+            .join()
+            .map_err(|_| anyhow::anyhow!("batch worker thread panicked"))??;
+        results.push(item);
+    }
+    let parallel_wall_ms = u64::try_from(wave_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let failed = emit_batch_report(
+        &opts_arc,
+        git_spec_arc.as_ref().as_ref(),
+        &results,
+        parallel_wall_ms,
+    )?;
     if failed > 0 {
         anyhow::bail!("{failed} batch check(s) failed");
     }

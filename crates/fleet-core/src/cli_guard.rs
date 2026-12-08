@@ -7,6 +7,10 @@ pub const JOB_RUN_VALUE_FLAGS: &[&str] = &[
     "--check",
     "--backend",
     "--workdir",
+    "--git-mirror",
+    "--git-repo",
+    "--rev",
+    "--git-base",
     "--base",
     "--cache-key",
     "--cpus",
@@ -50,7 +54,7 @@ pub const RETIRED_JOB_RUN_FLAGS: &[(&str, &str)] = &[
     ),
 ];
 
-const CURRENT_FLAGS_SUMMARY: &str = "current flags: --cpus, --memory-mb, --repo, --check, --cap, --workdir, --base, --cache-key, --backend, --timeout-secs, --auto-size, --dry-run, --json";
+const CURRENT_FLAGS_SUMMARY: &str = "current flags: --cpus, --memory-mb, --repo, --check, --cap, --workdir, --git-mirror, --rev, --git-base, --base, --cache-key, --backend, --timeout-secs, --auto-size, --dry-run, --json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum JobRunFlagError {

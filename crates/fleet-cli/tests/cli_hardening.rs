@@ -500,3 +500,389 @@ sync_from = "lab"
     );
     Ok(())
 }
+
+fn telemetry_row_json(
+    name: &str,
+    availability: &str,
+    cpus: u32,
+    memory_mb: u64,
+    cpu_pct: f64,
+    temp_c: f64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "availability": availability,
+        "budget_cpus": cpus,
+        "used_cpus": 0,
+        "budget_memory_mb": memory_mb,
+        "used_memory_mb": 0,
+        "used_jobs": 0,
+        "max_jobs": 6,
+        "host_reserve_mb": 0,
+        "total_memory_mb": memory_mb * 2,
+        "available_memory_mb": memory_mb,
+        "starting_unresident_mb": 0,
+        "cpu_pct": cpu_pct,
+        "load1": 0.5,
+        "load5": 0.5,
+        "load15": 0.5,
+        "cpu_pressure": 0.0,
+        "memory_pressure": 0.0,
+        "io_pressure": 0.0,
+        "disk_total_mb": 500_000,
+        "disk_free_mb": 400_000,
+        "temp_c": temp_c,
+        "temp_crit_c": 105.0,
+        "throttle_count": 0,
+        "ssh_rtt_ms": 0,
+        "capabilities": [],
+        "warm_bases": []
+    })
+}
+
+#[test]
+fn cli_route_hosts_only_and_json_contract() -> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let state_dir = dir.path().join("state");
+    let db_path = state_dir.join("fleet.db");
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::write(
+        &cfg_path,
+        "[owner]\nname = \"test\"\n\n\
+         [backends.local-a]\nprovider = \"local\"\ncpus = 8\nmemory_mb = 16384\nhost_reserve_mb = 0\nenabled = true\n\n\
+         [backends.local-b]\nprovider = \"local\"\ncpus = 16\nmemory_mb = 32768\nhost_reserve_mb = 0\nenabled = true\n\n\
+         [backends.local-disabled]\nprovider = \"local\"\ncpus = 32\nmemory_mb = 65536\nhost_reserve_mb = 0\nenabled = false\n",
+    )?;
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let cache = serde_json::json!({
+        "ts_ms": now_ms,
+        "telemetry": [
+            telemetry_row_json("local-a", "online", 8, 16_384, 55.0, 65.0),
+            telemetry_row_json("local-b", "online", 16, 32_768, 5.0, 52.0),
+            telemetry_row_json("local-disabled", "disabled", 32, 65_536, 0.0, 40.0),
+        ]
+    });
+    std::fs::write(
+        state_dir.join("telemetry-cache.json"),
+        serde_json::to_string(&cache)?,
+    )?;
+
+    let run = |args: &[&str]| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(Command::new(bin)
+            .env("FLEET_CONFIG", &cfg_path)
+            .env("FLEET_STATE_DIR", &state_dir)
+            .env("FLEET_DB", &db_path)
+            .args(args)
+            .output()?)
+    };
+
+    let route_json = run(&["route", "--cpus", "4", "--memory-mb", "4096", "--json"])?;
+    assert!(route_json.status.success());
+    let decoded: fleet_scheduler::RouteOutput = serde_json::from_slice(&route_json.stdout)?;
+    assert_eq!(decoded.decision.selected.as_deref(), Some("local-b"));
+    assert_eq!(decoded.nodes.len(), 3);
+    assert!(decoded.nodes.iter().any(|n| {
+        n.telemetry.name == "local-b"
+            && n.telemetry.availability == fleet_core::scheduler::BackendAvailability::Online
+            && n.health == fleet_core::scheduler::NodeHealth::Normal
+    }));
+
+    let hosts = run(&[
+        "route",
+        "--cpus",
+        "4",
+        "--memory-mb",
+        "4096",
+        "--hosts-only",
+    ])?;
+    assert!(hosts.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&hosts.stdout)?.lines().collect();
+    assert_eq!(lines, vec!["local-b", "local-a"]);
+
+    let filtered = run(&[
+        "route",
+        "--cpus",
+        "4",
+        "--memory-mb",
+        "4096",
+        "--hosts-only",
+        "--exclude",
+        "local-b",
+    ])?;
+    assert!(filtered.status.success());
+    let filtered_lines: Vec<&str> = std::str::from_utf8(&filtered.stdout)?.lines().collect();
+    assert_eq!(filtered_lines, vec!["local-a"]);
+
+    let empty = run(&[
+        "route",
+        "--cpus",
+        "4",
+        "--memory-mb",
+        "4096",
+        "--hosts-only",
+        "--exclude",
+        "local-a",
+        "--exclude",
+        "local-b",
+    ])?;
+    assert!(empty.status.success());
+    assert_eq!(String::from_utf8_lossy(&empty.stdout).trim(), "");
+    Ok(())
+}
+
+struct GitMirrorFixture {
+    _dir: tempfile::TempDir,
+    cfg_path: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    repo_s: String,
+    counter_file: std::path::PathBuf,
+    sha1: String,
+    sha2: String,
+    sha2_same_tree: String,
+}
+
+impl GitMirrorFixture {
+    fn create() -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("fleet.toml");
+        let state_dir = dir.path().join("state");
+        let db_path = state_dir.join("fleet.db");
+        let repo = dir.path().join("sample-repo");
+        std::fs::create_dir_all(&repo)?;
+        std::fs::write(
+            &cfg_path,
+            "[owner]\nname = \"test\"\n\n\
+             [backends.local]\nprovider = \"local\"\ncpus = 8\nmemory_mb = 16384\nmax_jobs = 4\nhost_reserve_mb = 0\nenabled = true\n",
+        )?;
+        let git = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+            let out = Command::new("git").current_dir(&repo).args(args).output()?;
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        git(&["init", "-b", "main"])?;
+        git(&["config", "user.email", "test@example.com"])?;
+        git(&["config", "user.name", "Test User"])?;
+        std::fs::write(repo.join("version.txt"), "v1\n")?;
+        git(&["add", "version.txt"])?;
+        git(&["commit", "-m", "c1"])?;
+        let sha1 = git(&["rev-parse", "HEAD"])?;
+
+        std::fs::write(repo.join("version.txt"), "v2\n")?;
+        git(&["add", "version.txt"])?;
+        git(&["commit", "-m", "c2"])?;
+        let sha2 = git(&["rev-parse", "HEAD"])?;
+
+        git(&["commit", "--allow-empty", "-m", "c2-same-tree"])?;
+        let sha2_same_tree = git(&["rev-parse", "HEAD"])?;
+        assert_ne!(sha2, sha2_same_tree);
+        std::fs::write(repo.join("dirty-untracked.txt"), "must-not-appear\n")?;
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        let counter_file = dir.path().join("run-counter.log");
+        Ok(Self {
+            _dir: dir,
+            cfg_path,
+            state_dir,
+            db_path,
+            repo_s,
+            counter_file,
+            sha1,
+            sha2,
+            sha2_same_tree,
+        })
+    }
+
+    fn fleet(&self, args: &[&str]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_fleet"))
+            .env("FLEET_CONFIG", &self.cfg_path)
+            .env("FLEET_STATE_DIR", &self.state_dir)
+            .env("FLEET_DB", &self.db_path)
+            .args(args)
+            .output()?)
+    }
+}
+
+#[test]
+fn cli_job_run_git_mirror_validation_and_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    let fx = GitMirrorFixture::create()?;
+    let bad = fx.fleet(&["job", "run", "--rev", &fx.sha2, "--", "echo", "hi"])?;
+    assert!(!bad.status.success());
+
+    let dry = fx.fleet(&[
+        "job",
+        "run",
+        "--git-mirror",
+        &fx.repo_s,
+        "--rev",
+        &fx.sha2,
+        "--git-base",
+        &fx.sha1,
+        "--dry-run",
+        "--json",
+        "--",
+        "echo",
+        "ok",
+    ])?;
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout)?;
+    assert_eq!(dry_json["rev"], fx.sha2);
+    assert_eq!(dry_json["git_base"], fx.sha1);
+    assert!(dry_json["tree_sha"].as_str().is_some_and(|s| s.len() == 40));
+    assert!(!fx.db_path.exists());
+    Ok(())
+}
+
+#[test]
+fn cli_job_run_git_mirror_worktree_env_and_tree_cache() -> Result<(), Box<dyn std::error::Error>> {
+    let fx = GitMirrorFixture::create()?;
+    let counter_s = fx.counter_file.to_string_lossy().into_owned();
+
+    // Real execution in clean detached worktree with env exports.
+    let script = format!(
+        "test \"$(cat version.txt)\" = v2 && test ! -e dirty-untracked.txt && \
+         test \"$LAND_HEAD_SHA\" = \"{}\" && test \"$LAND_BASE_SHA\" = \"{}\" && \
+         test -n \"$CARGO_TARGET_DIR\" && test -n \"$SCCACHE_DIR\" && \
+         printf '%s\\n' \"$PATH\" | grep -F '.cargo/bin' >/dev/null && \
+         echo run >> '{counter_s}' && echo git-mirror-ok",
+        fx.sha2, fx.sha1
+    );
+    let run1 = fx.fleet(&[
+        "job",
+        "run",
+        "--check",
+        "verify",
+        "--git-mirror",
+        &fx.repo_s,
+        "--rev",
+        &fx.sha2,
+        "--git-base",
+        &fx.sha1,
+        "--json",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ])?;
+    assert!(
+        run1.status.success(),
+        "run1 failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&run1.stdout)?["cached"],
+        false
+    );
+    let wt_dir = fx.state_dir.join("git-worktrees");
+    if wt_dir.is_dir() {
+        assert_eq!(std::fs::read_dir(&wt_dir)?.count(), 0);
+    }
+
+    // Different commit with identical tree hash via `--git-repo` alias hits cache.
+    let run2 = fx.fleet(&[
+        "job",
+        "run",
+        "--check",
+        "verify",
+        "--git-repo",
+        &fx.repo_s,
+        "--rev",
+        &fx.sha2_same_tree,
+        "--git-base",
+        &fx.sha1,
+        "--json",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ])?;
+    assert!(run2.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&run2.stdout)?["cached"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fx.counter_file)?.lines().count(),
+        1
+    );
+
+    // Different tree (`sha1`, version.txt = v1) misses cache.
+    let run_v1 = fx.fleet(&[
+        "job",
+        "run",
+        "--check",
+        "verify",
+        "--git-mirror",
+        &fx.repo_s,
+        "--rev",
+        &fx.sha1,
+        "--json",
+        "--",
+        "bash",
+        "-c",
+        "test \"$(cat version.txt)\" = v1",
+    ])?;
+    assert!(run_v1.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&run_v1.stdout)?["cached"],
+        false
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_batch_git_mirror_shares_repo_and_caches_by_tree() -> Result<(), Box<dyn std::error::Error>> {
+    let fx = GitMirrorFixture::create()?;
+    let spec_a = format!(
+        "check-a|1|512|test \"$(cat version.txt)\" = v2 && test \"$LAND_HEAD_SHA\" = \"{}\"",
+        fx.sha2
+    );
+    let spec_b = format!(
+        "check-b|1|512|test ! -e dirty-untracked.txt && test \"$LAND_BASE_SHA\" = \"{}\"",
+        fx.sha1
+    );
+    let args = [
+        "batch",
+        "--repo",
+        "sample-repo",
+        "--git-repo",
+        &fx.repo_s,
+        "--rev",
+        &fx.sha2,
+        "--git-base",
+        &fx.sha1,
+        "--no-auto-size",
+        "--json",
+        "--spec",
+        &spec_a,
+        "--spec",
+        &spec_b,
+    ];
+    let b1 = fx.fleet(&args)?;
+    assert!(
+        b1.status.success(),
+        "batch1 failed: {}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    let b1_json: serde_json::Value = serde_json::from_slice(&b1.stdout)?;
+    assert_eq!(b1_json["failed"], 0);
+    assert_eq!(b1_json["cache_hits"], 0);
+    assert_eq!(b1_json["rev"], fx.sha2);
+
+    let b2 = fx.fleet(&args)?;
+    assert!(b2.status.success());
+    let b2_json: serde_json::Value = serde_json::from_slice(&b2.stdout)?;
+    assert_eq!(b2_json["failed"], 0);
+    assert_eq!(b2_json["cache_hits"], 2);
+    Ok(())
+}

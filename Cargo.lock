@@ -276,6 +276,7 @@ dependencies = [
  "fleet-core",
  "schemars",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 

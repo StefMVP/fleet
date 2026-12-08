@@ -75,6 +75,12 @@ enum Commands {
         base: Option<String>,
         #[arg(long = "cap")]
         capabilities: Vec<String>,
+        /// Exclude named backends from selection and ranking (repeatable).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Output eligible online, non-critical backend names one per line ordered by score (best first).
+        #[arg(long, conflicts_with = "json")]
+        hosts_only: bool,
         #[arg(long)]
         fresh: bool,
         #[arg(long)]
@@ -86,6 +92,15 @@ enum Commands {
         repo: String,
         #[arg(long)]
         workdir: Option<String>,
+        /// Local Git repository or bare mirror to sync and check out for every batch spec.
+        #[arg(long = "git-mirror", visible_alias = "git-repo")]
+        git_mirror: Option<String>,
+        /// Git revision (commit SHA or ref) to check out from `--git-mirror` (defaults to `HEAD`).
+        #[arg(long)]
+        rev: Option<String>,
+        /// Optional base Git revision exported as `LAND_BASE_SHA` and pushed alongside `--rev`.
+        #[arg(long)]
+        git_base: Option<String>,
         #[arg(long)]
         cache_key: Option<String>,
         #[arg(long)]
@@ -308,6 +323,15 @@ struct JobRunArgs {
     backend: Option<String>,
     #[arg(long)]
     workdir: Option<String>,
+    /// Local Git repository or bare mirror to sync to the selected backend.
+    #[arg(long = "git-mirror", visible_alias = "git-repo")]
+    git_mirror: Option<String>,
+    /// Git revision (commit SHA or ref) to check out from `--git-mirror` (defaults to `HEAD`).
+    #[arg(long)]
+    rev: Option<String>,
+    /// Optional base Git revision exported as `LAND_BASE_SHA` and pushed alongside `--rev`.
+    #[arg(long)]
+    git_base: Option<String>,
     #[arg(long)]
     base: Option<String>,
     #[arg(long)]
@@ -708,6 +732,9 @@ fn dispatch_job(command: JobCommands) -> Result<()> {
             check: args.check,
             backend_override: args.backend,
             workdir: args.workdir,
+            git_mirror: args.git_mirror,
+            rev: args.rev,
+            git_base: args.git_base,
             base_key: args.base,
             cache_key: args.cache_key,
             capabilities: args.capabilities.into_iter().collect(),
@@ -789,12 +816,26 @@ fn main() -> Result<()> {
             memory_mb,
             base,
             capabilities,
+            exclude,
+            hosts_only,
             fresh,
             json,
-        } => commands::cmd_route(cpus, memory_mb, base, capabilities, fresh, json)?,
+        } => commands::cmd_route(
+            cpus,
+            memory_mb,
+            base,
+            capabilities,
+            exclude,
+            hosts_only,
+            fresh,
+            json,
+        )?,
         Commands::Batch {
             repo,
             workdir,
+            git_mirror,
+            rev,
+            git_base,
             cache_key,
             base,
             capabilities,
@@ -806,6 +847,9 @@ fn main() -> Result<()> {
         } => batch::cmd_batch(batch::BatchOpts {
             repo,
             workdir,
+            git_mirror,
+            rev,
+            git_base,
             cache_key,
             base_key: base,
             capabilities: capabilities.into_iter().collect(),
@@ -950,11 +994,16 @@ mod tests {
         let mut clap_bool_flags = BTreeSet::new();
         for arg in run_sub.get_arguments() {
             if let Some(long) = arg.get_long() {
-                let flag = format!("--{long}");
-                if arg.get_action().takes_values() {
-                    clap_value_flags.insert(flag);
+                let target = if arg.get_action().takes_values() {
+                    &mut clap_value_flags
                 } else {
-                    clap_bool_flags.insert(flag);
+                    &mut clap_bool_flags
+                };
+                target.insert(format!("--{long}"));
+                if let Some(aliases) = arg.get_all_aliases() {
+                    for alias in aliases {
+                        target.insert(format!("--{alias}"));
+                    }
                 }
             }
         }

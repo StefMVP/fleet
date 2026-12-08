@@ -392,6 +392,57 @@ pub fn select_backend(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RankedBackend {
+    pub name: String,
+    pub score: f64,
+    pub warm_base_hit: bool,
+}
+
+/// Returns all eligible online, non-critical backends not in `exclude`, ranked by descending
+/// placement score (ties break lexicographically by name).
+pub fn rank_eligible_backends(
+    backends: &[BackendTelemetry],
+    req: &PlacementRequest,
+    limits: &ThroughputConfig,
+    exclude: &BTreeSet<String>,
+    queued_jobs: u32,
+) -> Vec<RankedBackend> {
+    let mut ranked = Vec::new();
+    for backend in backends {
+        if exclude.contains(&backend.name) {
+            continue;
+        }
+        if !backend.availability.is_admittable() {
+            continue;
+        }
+        if classify_node_health_with_thermal(backend, queued_jobs, limits.thermal_guard)
+            == NodeHealth::Critical
+        {
+            continue;
+        }
+        if let AdmissionVerdict::Admitted {
+            score,
+            warm_base_hit,
+        } = evaluate_backend(backend, req, limits)
+        {
+            ranked.push(RankedBackend {
+                name: backend.name.clone(),
+                score,
+                warm_base_hit,
+            });
+        }
+    }
+    ranked.sort_by(|a, b| {
+        if (a.score - b.score).abs() < f64::EPSILON {
+            a.name.cmp(&b.name)
+        } else {
+            b.score.total_cmp(&a.score)
+        }
+    });
+    ranked
+}
+
 /// Priority + linear aging score so background jobs never starve under bursts.
 pub fn queue_priority_score(priority: Priority, queued_secs: u64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
@@ -860,5 +911,71 @@ mod tests {
             "expected worker-a to get 3..=5 of 8 burst jobs, got worker-a={small_jobs} worker-b={large_jobs}"
         );
         assert_eq!(small_jobs + large_jobs, 8);
+    }
+
+    #[test]
+    fn rank_eligible_backends_orders_by_score_and_filters_unhealthy_or_excluded() {
+        let mut offline = mini_node("offline-box", 32, 0.0, 10);
+        offline.availability = BackendAvailability::Offline;
+        let mut draining = mini_node("draining-box", 32, 0.0, 10);
+        draining.availability = BackendAvailability::Draining;
+        let mut disabled = mini_node("disabled-box", 32, 0.0, 10);
+        disabled.availability = BackendAvailability::Disabled;
+        let mut critical_cpu = mini_node("critical-box", 32, 96.0, 10);
+        critical_cpu.cpu_pressure = 55.0;
+        let busy = mini_node("worker-busy", 16, 40.0, 20);
+        let idle = mini_node("worker-idle", 16, 5.0, 20);
+        let excluded_idle = mini_node("local", 16, 1.0, 0);
+
+        let req = PlacementRequest {
+            cpus: 4,
+            memory_mb: 4_096,
+            base_key: None,
+            required_capabilities: BTreeSet::new(),
+            priority: Priority::Interactive,
+            queued_secs: 0,
+            pinned_backend: None,
+        };
+        let exclude = BTreeSet::from(["local".to_owned()]);
+        let ranked = rank_eligible_backends(
+            &[
+                offline,
+                draining,
+                disabled,
+                critical_cpu,
+                busy,
+                idle,
+                excluded_idle,
+            ],
+            &req,
+            &ThroughputConfig::default(),
+            &exclude,
+            0,
+        );
+        let names: Vec<&str> = ranked.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["worker-idle", "worker-busy"]);
+        assert!(ranked[0].score > ranked[1].score);
+    }
+
+    #[test]
+    fn rank_eligible_backends_filters_thermally_critical_when_thermal_guard_enabled() {
+        let hot = hot_lab_backend();
+        let cool = mini_node("worker-cool", 16, 10.0, 30);
+        let req = PlacementRequest {
+            cpus: 2,
+            memory_mb: 2_048,
+            base_key: None,
+            required_capabilities: BTreeSet::new(),
+            priority: Priority::Interactive,
+            queued_secs: 0,
+            pinned_backend: None,
+        };
+        let strict = ThroughputConfig {
+            thermal_guard: true,
+            ..ThroughputConfig::default()
+        };
+        let ranked = rank_eligible_backends(&[hot, cool], &req, &strict, &BTreeSet::new(), 0);
+        let names: Vec<&str> = ranked.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["worker-cool"]);
     }
 }

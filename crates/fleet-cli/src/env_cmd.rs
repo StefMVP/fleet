@@ -465,12 +465,7 @@ pub(crate) fn cmd_env_check(repo: Option<&str>, hosts: Option<&str>, json: bool)
 }
 
 fn expand_local_asset_path(repo_dir: &Path, raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    let p = PathBuf::from(raw);
+    let p = fleet_core::paths::expand_tilde(raw);
     if p.is_absolute() { p } else { repo_dir.join(p) }
 }
 
