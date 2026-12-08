@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -135,15 +135,12 @@ impl Transport {
             let _ = stdin.write_all(bytes);
         }
 
+        let stdout_handle = spawn_pipe_reader(child.stdout.take());
+        let stderr_handle = spawn_pipe_reader(child.stderr.take());
+
         let start = Instant::now();
         let root_pid = matches!(self, Self::Local).then(|| child.id());
-        let mut peak_rss_kb = 0_u64;
-        let mut max_cpu_ticks = 0_u64;
-        if let Some(pid) = root_pid {
-            let (rss_kb, cpu_ticks) = sample_proc_tree(pid);
-            peak_rss_kb = peak_rss_kb.max(rss_kb);
-            max_cpu_ticks = max_cpu_ticks.max(cpu_ticks);
-        }
+        let (mut peak_rss_kb, mut max_cpu_ticks) = root_pid.map_or((0, 0), sample_proc_tree);
         loop {
             if let Some(pid) = root_pid {
                 let (rss_kb, cpu_ticks) = sample_proc_tree(pid);
@@ -151,29 +148,17 @@ impl Transport {
                 max_cpu_ticks = max_cpu_ticks.max(cpu_ticks);
             }
             match child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
                     let elapsed = start.elapsed();
                     let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                    let out = child
-                        .wait_with_output()
-                        .map_err(|source| TransportError::Spawn {
-                            program: (*program).to_owned(),
-                            source,
-                        })?;
+                    let (stdout_bytes, stderr_bytes) =
+                        join_pipe_readers(stdout_handle, stderr_handle);
                     let peak_memory_mb = (peak_rss_kb > 0).then(|| peak_rss_kb.div_ceil(1024));
-                    let peak_cpus = root_pid.and_then(|_| {
-                        if max_cpu_ticks == 0 {
-                            return None;
-                        }
-                        #[allow(clippy::cast_precision_loss)]
-                        let cpu_secs = (max_cpu_ticks as f64) / 100.0;
-                        let wall_secs = elapsed.as_secs_f64().max(0.05);
-                        Some(((cpu_secs / wall_secs) * 100.0).round() / 100.0)
-                    });
+                    let peak_cpus = compute_peak_cpus(root_pid.is_some(), max_cpu_ticks, elapsed);
                     return Ok(CommandOutput {
-                        code: out.status.code().unwrap_or(-1),
-                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                        code: status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
                         peak_memory_mb,
                         peak_cpus,
                         duration_ms,
@@ -183,6 +168,7 @@ impl Transport {
                     if start.elapsed() >= timeout {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = join_pipe_readers(stdout_handle, stderr_handle);
                         return Err(TransportError::Timeout {
                             program: (*program).to_owned(),
                             timeout_secs: timeout.as_secs(),
@@ -191,6 +177,9 @@ impl Transport {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 Err(source) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = join_pipe_readers(stdout_handle, stderr_handle);
                     return Err(TransportError::Spawn {
                         program: (*program).to_owned(),
                         source,
@@ -199,6 +188,37 @@ impl Transport {
             }
         }
     }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    })
+}
+
+fn join_pipe_readers(
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+) -> (Vec<u8>, Vec<u8>) {
+    let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    (out, err)
+}
+
+fn compute_peak_cpus(is_local: bool, max_cpu_ticks: u64, elapsed: Duration) -> Option<f64> {
+    if !is_local || max_cpu_ticks == 0 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let cpu_secs = (max_cpu_ticks as f64) / 100.0;
+    let wall_secs = elapsed.as_secs_f64().max(0.05);
+    Some(((cpu_secs / wall_secs) * 100.0).round() / 100.0)
 }
 
 /// Samples aggregate memory (kB) and cumulative CPU ticks across `root_pid` and all descendants
@@ -284,4 +304,29 @@ pub fn shell_quote(raw: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_drains_output_larger_than_pipe_buffer_without_deadlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 256 KiB to stdout + 256 KiB to stderr exceeds Linux's 64 KiB pipe buffer 4x over.
+        let out = Transport::Local.run(
+            &[
+                "python3",
+                "-c",
+                "import sys; sys.stdout.write('A'*262144); sys.stderr.write('B'*262144)",
+            ],
+            None,
+            None,
+            Duration::from_secs(5),
+        )?;
+        assert_eq!(out.code, 0);
+        assert_eq!(out.stdout.len(), 262_144);
+        assert_eq!(out.stderr.len(), 262_144);
+        Ok(())
+    }
 }
