@@ -359,8 +359,10 @@ fn quote_argv(command: &[String]) -> String {
         .join(" ")
 }
 
-/// Wraps `command` so it executes inside a `flock`-locked clean detached worktree at
-/// `~/.cache/fleet-git/<repo>/wt` with standard tool PATH and build/land env vars exported.
+/// Wraps `command` so it executes inside a clean per-invocation detached worktree under
+/// `~/.cache/fleet-git/<repo>/runs/` with standard tool PATH, `mise trust`, and build/land
+/// env vars exported. Holds `wt.lock` only during git worktree creation so concurrent
+/// `fleet batch` checks on the same host run in parallel without serializing on the lock.
 #[must_use]
 pub fn build_remote_git_wrapper_command(
     spec: &GitMirrorSpec,
@@ -375,35 +377,39 @@ pub fn build_remote_git_wrapper_command(
     let _ = writeln!(script, "STATE=\"$HOME/.cache/fleet-git/\"{slug_q}");
     let _ = writeln!(
         script,
-        "mkdir -p \"$STATE/cargo-target\" \"$STATE/sccache\""
+        "mkdir -p \"$STATE/cargo-target\" \"$STATE/sccache\" \"$STATE/runs\""
     );
+    script.push_str(&build_env_exports(spec, "$STATE"));
+    let _ = writeln!(script, "WT=\"\"");
+    let _ = writeln!(
+        script,
+        "cleanup_wt() {{ [ -n \"${{WT:-}}\" ] && rm -rf \"$WT\" 2>/dev/null || true; }}"
+    );
+    let _ = writeln!(script, "trap cleanup_wt EXIT");
     let _ = writeln!(script, "exec 9>\"$STATE/wt.lock\"");
     let _ = writeln!(script, "flock -w {wait_s} 9");
-    let _ = writeln!(script, "WT=\"$STATE/wt\"");
     let _ = writeln!(
         script,
-        "if [ -e \"$WT/.git\" ] && git -C \"$WT\" checkout --force --detach {head_q} >/dev/null 2>&1; then"
+        "git -C \"$STATE/mirror.git\" worktree prune >/dev/null 2>&1 || true"
     );
-    let _ = writeln!(script, "  git -C \"$WT\" clean -fdx >/dev/null 2>&1");
-    let _ = writeln!(script, "else");
-    let _ = writeln!(script, "  rm -rf \"$WT\"");
+    let _ = writeln!(script, "WT=\"$(mktemp -d \"$STATE/runs/wt.XXXXXX\")\"");
     let _ = writeln!(
         script,
-        "  git -C \"$STATE/mirror.git\" worktree prune >/dev/null 2>&1 || true"
+        "git -C \"$STATE/mirror.git\" worktree add --force --detach \"$WT\" {head_q} >/dev/null 2>&1"
     );
     let _ = writeln!(
         script,
-        "  git -C \"$STATE/mirror.git\" worktree add --force --detach \"$WT\" {head_q} >/dev/null 2>&1"
+        "if [ -f \"$WT/mise.toml\" ] && command -v mise >/dev/null 2>&1; then mise trust -y \"$WT/mise.toml\" >/dev/null 2>&1 || mise trust \"$WT/mise.toml\" >/dev/null 2>&1 || true; fi"
     );
-    let _ = writeln!(script, "fi");
+    let _ = writeln!(script, "flock -u 9");
+    let _ = writeln!(script, "exec 9>&-");
     let _ = writeln!(script, "cd \"$WT\"");
-    script.push_str(&build_env_exports(spec, "$STATE"));
-    let _ = write!(script, "exec {}", quote_argv(command));
+    let _ = writeln!(script, "{}", quote_argv(command));
     vec!["bash".to_owned(), "-c".to_owned(), script]
 }
 
-/// Wraps `command` for local ephemeral worktree execution with the same tool PATH and
-/// `CARGO_TARGET_DIR`/`SCCACHE_DIR`/`LAND_HEAD_SHA`/`LAND_BASE_SHA` exports as remote hosts.
+/// Wraps `command` for local ephemeral worktree execution with the same tool PATH, `mise trust`,
+/// and `CARGO_TARGET_DIR`/`SCCACHE_DIR`/`LAND_HEAD_SHA`/`LAND_BASE_SHA` exports as remote hosts.
 #[must_use]
 pub fn build_local_git_wrapper_command(spec: &GitMirrorSpec, command: &[String]) -> Vec<String> {
     let slug_q = shell_quote(&spec.repo_slug);
@@ -411,6 +417,10 @@ pub fn build_local_git_wrapper_command(spec: &GitMirrorSpec, command: &[String])
     let _ = writeln!(script, "set -euo pipefail");
     let _ = writeln!(script, "STATE=\"$HOME/.cache/fleet-git/\"{slug_q}");
     script.push_str(&build_env_exports(spec, "$STATE"));
+    let _ = writeln!(
+        script,
+        "if [ -f mise.toml ] && command -v mise >/dev/null 2>&1; then mise trust -y mise.toml >/dev/null 2>&1 || mise trust mise.toml >/dev/null 2>&1 || true; fi"
+    );
     let _ = write!(script, "exec {}", quote_argv(command));
     vec!["bash".to_owned(), "-c".to_owned(), script]
 }
@@ -647,14 +657,18 @@ mod tests {
             derive_git_cache_key(None, &head_no_base, &cmd1)
         );
 
-        // Remote wrapper locks wt.lock, updates ~/.cache/fleet-git/<repo>/wt, exports tool PATH + env vars.
+        // Remote wrapper locks wt.lock only during worktree creation, trusts mise.toml,
+        // releases lock before execution, and exports tool PATH + env vars.
         let wrapped = build_remote_git_wrapper_command(&head_spec, &cmd1, 120);
         assert_eq!(wrapped[0], "bash");
         assert_eq!(wrapped[1], "-c");
         let script = &wrapped[2];
         assert!(script.contains("STATE=\"$HOME/.cache/fleet-git/\"my-app"));
         assert!(script.contains("flock -w 120 9"));
-        assert!(script.contains("WT=\"$STATE/wt\""));
+        assert!(script.contains("flock -u 9"));
+        assert!(script.contains("exec 9>&-"));
+        assert!(script.contains("mise trust"));
+        assert!(script.contains("$STATE/runs/wt.XXXXXX"));
         assert!(script.contains("CARGO_TARGET_DIR"));
         assert!(script.contains("SCCACHE_DIR"));
         assert!(script.contains(&format!("LAND_HEAD_SHA={}", head_spec.head_sha)));
