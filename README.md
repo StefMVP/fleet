@@ -5,11 +5,11 @@
 
 # fleet
 
-Turn the spare machines on your desk into one cluster. fleet runs coding agents and heavy tests on whichever box has room.
+Turn the spare machines on your desk into one cluster. fleet runs coding agents, sandboxed jobs, and heavy tests on whichever box has room.
 
-## What Fleet does
+## Why
 
-- **Stop melting your laptop.** Ten agents and a test suite on one machine make everything slow. fleet reads the real load on each box (CPU, memory, IO, heat and free disk) and sends each job where it fits.
+- **Stop melting your laptop.** Ten agents and a test suite on one machine make everything slow. fleet reads the real load on each box (CPU, memory, IO, heat and free disk) and runs each job in a local, Docker or microsandbox environment where it fits.
 - **Each agent gets its own space.** `fleet spawn` starts a coding agent in its own Git worktree and terminal session, so agents never step on each other's files.
 - **Checks you can trust.** `fleet gate` runs your repository's checks in tiers, skips what did not change, and stops at the first failure.
 - **Work that fleet did not start still counts.** `fleet lease` holds CPU and memory for other work, so the scheduler does not pile more on top.
@@ -114,7 +114,7 @@ cpu_pressure_limit = 25.0        # Stop new jobs above 25% CPU PSI
 disk_reserve_mb = 10240          # Keep 10 GB free
 ```
 
-Each repository declares its checks in `checks.toml`. `fleet gate` runs this graph per tier (`pre-submit`, `land`, `ci`), caches results by tree hash and aborts on the first failure.:
+Each repository declares its checks in `checks.toml`. `fleet gate` runs this graph per tier (`pre-submit`, `land`, `ci`), caches results by tree hash and aborts on the first failure:
 
 ```toml
 presets = ["rust-workspace", "sim-check"]
