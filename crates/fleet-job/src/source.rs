@@ -359,6 +359,71 @@ fn quote_argv(command: &[String]) -> String {
         .join(" ")
 }
 
+fn build_bun_hydration_snippet(bun_deps_root_setup: &str, lock_wait_secs: u64) -> String {
+    let wait_s = lock_wait_secs.max(60);
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "if [ -f package.json ] && {{ [ -f bun.lock ] || [ -f bun.lockb ]; }} && [ ! -e node_modules ] && command -v bun >/dev/null 2>&1; then"
+    );
+    let _ = writeln!(s, "  BUN_LOCK=\"bun.lockb\"");
+    let _ = writeln!(s, "  if [ -f bun.lock ]; then BUN_LOCK=\"bun.lock\"; fi");
+    let _ = writeln!(
+        s,
+        "  BUN_HASH=\"$(sha256sum package.json \"$BUN_LOCK\" | sha256sum | cut -d' ' -f1)\""
+    );
+    for line in bun_deps_root_setup.lines() {
+        let _ = writeln!(s, "  {line}");
+    }
+    let _ = writeln!(s, "  mkdir -p \"$BUN_DEPS_ROOT\"");
+    let _ = writeln!(s, "  BUN_CACHE=\"$BUN_DEPS_ROOT/$BUN_HASH\"");
+    let _ = writeln!(s, "  exec 8>\"$BUN_CACHE.lock\"");
+    let _ = writeln!(s, "  flock -w {wait_s} 8");
+    let _ = writeln!(
+        s,
+        "  if [ ! -d \"$BUN_CACHE/node_modules\" ] || [ ! -f \"$BUN_CACHE/.ok\" ]; then"
+    );
+    let _ = writeln!(s, "    BUN_TMP=\"$BUN_CACHE.tmp.$$\"");
+    let _ = writeln!(s, "    BUN_LOG=\"$BUN_TMP.log\"");
+    let _ = writeln!(s, "    rm -rf \"$BUN_TMP\" \"$BUN_LOG\" \"$BUN_CACHE\"");
+    let _ = writeln!(s, "    mkdir -p \"$BUN_TMP\"");
+    let _ = writeln!(s, "    cp package.json \"$BUN_LOCK\" \"$BUN_TMP/\"");
+    let _ = writeln!(
+        s,
+        "    if [ -f bunfig.toml ]; then cp bunfig.toml \"$BUN_TMP/\"; fi"
+    );
+    let _ = writeln!(
+        s,
+        "    if [ -d patches ]; then cp -R patches \"$BUN_TMP/\"; fi"
+    );
+    let _ = writeln!(
+        s,
+        "    if (cd \"$BUN_TMP\" && bun install --frozen-lockfile >\"$BUN_LOG\" 2>&1); then"
+    );
+    let _ = writeln!(s, "      mkdir -p \"$BUN_TMP/node_modules\"");
+    let _ = writeln!(s, "      rm -f \"$BUN_LOG\"");
+    let _ = writeln!(s, "      mv \"$BUN_TMP\" \"$BUN_CACHE\"");
+    let _ = writeln!(s, "      touch \"$BUN_CACHE/.ok\"");
+    let _ = writeln!(s, "    else");
+    let _ = writeln!(s, "      BUN_RC=$?");
+    let _ = writeln!(s, "      cat \"$BUN_LOG\" >&2 || true");
+    let _ = writeln!(s, "      rm -rf \"$BUN_TMP\" \"$BUN_LOG\"");
+    let _ = writeln!(s, "      flock -u 8");
+    let _ = writeln!(s, "      exec 8>&-");
+    let _ = writeln!(s, "      exit \"$BUN_RC\"");
+    let _ = writeln!(s, "    fi");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  flock -u 8");
+    let _ = writeln!(s, "  exec 8>&-");
+    let _ = writeln!(
+        s,
+        "  ln -sfn \"$BUN_CACHE/node_modules\" \"$PWD/node_modules\""
+    );
+    let _ = writeln!(s, "  export PATH=\"$PWD/node_modules/.bin:$PATH\"");
+    let _ = writeln!(s, "fi");
+    s
+}
+
 /// Wraps `command` so it executes inside a clean per-invocation detached worktree under
 /// `~/.cache/fleet-git/<repo>/runs/` with standard tool PATH, `mise trust`, and build/land
 /// env vars exported. Holds `wt.lock` only during git worktree creation so concurrent
@@ -404,6 +469,10 @@ pub fn build_remote_git_wrapper_command(
     let _ = writeln!(script, "flock -u 9");
     let _ = writeln!(script, "exec 9>&-");
     let _ = writeln!(script, "cd \"$WT\"");
+    script.push_str(&build_bun_hydration_snippet(
+        "BUN_DEPS_ROOT=\"$STATE/bun-deps\"",
+        wait_s,
+    ));
     let _ = writeln!(script, "{}", quote_argv(command));
     vec!["bash".to_owned(), "-c".to_owned(), script]
 }
@@ -421,6 +490,10 @@ pub fn build_local_git_wrapper_command(spec: &GitMirrorSpec, command: &[String])
         script,
         "if [ -f mise.toml ] && command -v mise >/dev/null 2>&1; then mise trust -y mise.toml >/dev/null 2>&1 || mise trust mise.toml >/dev/null 2>&1 || true; fi"
     );
+    let local_bun_root = format!(
+        "if [ \"$(basename \"$(dirname \"$PWD\")\")\" = \"git-worktrees\" ]; then BUN_DEPS_ROOT=\"$(dirname \"$(dirname \"$PWD\")\")/bun-deps/\"{slug_q}; else BUN_DEPS_ROOT=\"$STATE/bun-deps\"; fi"
+    );
+    script.push_str(&build_bun_hydration_snippet(&local_bun_root, 300));
     let _ = write!(script, "exec {}", quote_argv(command));
     vec!["bash".to_owned(), "-c".to_owned(), script]
 }
@@ -691,6 +764,61 @@ mod tests {
             !wt_path.exists(),
             "ephemeral worktree must clean up on drop"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wrapper_scripts_include_locked_bun_deps_hydration() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("my-bun-app");
+        init_sample_repo(&src)?;
+        let src_s = src.to_string_lossy().into_owned();
+        let spec = resolve_git_mirror(&src_s, Some("HEAD"), None, None)?;
+        let cmd = vec!["bun".to_owned(), "test".to_owned()];
+
+        let remote_wrapped = build_remote_git_wrapper_command(&spec, &cmd, 120);
+        assert_eq!(remote_wrapped[0], "bash");
+        assert_eq!(remote_wrapped[1], "-c");
+        let remote_script = &remote_wrapped[2];
+        for needle in [
+            "bun-deps",
+            "bun.lock",
+            "bun.lockb",
+            "sha256sum",
+            "flock -w",
+            "bun install --frozen-lockfile",
+            ".ok",
+            "ln -sfn",
+            "node_modules/.bin",
+        ] {
+            assert!(
+                remote_script.contains(needle),
+                "remote wrapper missing Bun hydration piece '{needle}'"
+            );
+        }
+
+        let local_wrapped = build_local_git_wrapper_command(&spec, &cmd);
+        assert_eq!(local_wrapped[0], "bash");
+        assert_eq!(local_wrapped[1], "-c");
+        let local_script = &local_wrapped[2];
+        for needle in [
+            "bun-deps",
+            "git-worktrees",
+            "bun.lock",
+            "bun.lockb",
+            "sha256sum",
+            "flock -w",
+            "bun install --frozen-lockfile",
+            ".ok",
+            "ln -sfn",
+            "node_modules/.bin",
+        ] {
+            assert!(
+                local_script.contains(needle),
+                "local wrapper missing Bun hydration piece '{needle}'"
+            );
+        }
         Ok(())
     }
 
