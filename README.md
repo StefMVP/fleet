@@ -5,19 +5,17 @@
 
 # fleet
 
-Run coding agents and checks across your own machines. One Rust binary routes each job by real host load and records every attempt.
+Turn the spare machines on your desk into one cluster. fleet runs coding agents and heavy tests on whichever box has room.
 
 ## What Fleet does
 
-`fleet` is one Rust binary. The `job` alias runs the same binary as `fleet job`.
-
-- **Multi-host scheduling.** Fleet routes each job to the local or SSH backend with the most headroom. It reads CPU, memory and IO pressure (PSI), temperature and free disk.
-- **Check graph.** `fleet gate` runs a declarative `checks.toml` graph per tier (`pre-submit`, `land`, `ci`), with tree-hash caching and fast-fail abort.
-- **Capacity leases.** `fleet lease` holds CPU and memory slots for work that Fleet does not start, so the scheduler counts it.
-- **Environment parity.** `fleet env check` and `fleet env sync` verify tools, assets and `mise` trust on each host.
-- **Isolated agents.** `fleet spawn` starts a coding agent in its own Git worktree and session. `fleet worktree` creates and removes worktrees fast.
-- **Event wakes.** `fleet watch` waits for a GitHub run, a landing or a job, then wakes the session.
-- **Live view.** `fleet top`, `fleet throughput` and `fleet sizing` show host health, the bottleneck, flow score and learned p95 job sizes.
+- **Stop melting your laptop.** Ten agents and a test suite on one machine make everything slow. fleet reads the real load on each box (CPU, memory, IO, heat and free disk) and sends each job where it fits.
+- **Each agent gets its own space.** `fleet spawn` starts a coding agent in its own Git worktree and terminal session, so agents never step on each other's files.
+- **Checks you can trust.** `fleet gate` runs your repository's checks in tiers, skips what did not change, and stops at the first failure.
+- **Work that fleet did not start still counts.** `fleet lease` holds CPU and memory for other work, so the scheduler does not pile more on top.
+- **The same tools on every box.** `fleet env check` and `fleet env sync` keep tools and assets the same on each host.
+- **No polling.** `fleet watch` waits for a GitHub run, a landing or a job, then wakes your agent session.
+- **See the whole cluster.** `fleet top` shows host health and the bottleneck. `fleet sizing` shows how big each kind of job really is.
 
 ## Architecture
 
@@ -43,6 +41,8 @@ Fleet uses Ports and Adapters. The core has no I/O. Adapters own the shell, SSH,
 | `fleet-cli` | The `fleet` binary and the `job` alias. |
 
 ## Quick start
+
+`fleet` is one Rust binary. The `job` alias runs the same binary as `fleet job`.
 
 You need Linux, Git, Rust 1.89 or newer, the `lld` linker and `tmux`. Remote workers need SSH.
 
@@ -86,7 +86,7 @@ Use fleet when you run agents and checks on a few machines that you own and also
 
 ## Configure
 
-Fleet reads `~/.config/fleet/fleet.toml`, or the file in `FLEET_CONFIG`. `fleet init --write` makes a starter file. `fleet schema` prints the JSON Schema. See [examples/fleet.toml](examples/fleet.toml).
+Fleet reads `~/.config/fleet/fleet.toml`, or the file in `FLEET_CONFIG`. `fleet init --write` makes a starter file. The scheduler reads pressure stall information (PSI) for CPU, memory and IO on each host, plus temperature and free disk. `fleet schema` prints the JSON Schema. See [examples/fleet.toml](examples/fleet.toml).
 
 ```toml
 [owner]
@@ -114,7 +114,7 @@ cpu_pressure_limit = 25.0        # Stop new jobs above 25% CPU PSI
 disk_reserve_mb = 10240          # Keep 10 GB free
 ```
 
-Each repository declares its checks in `checks.toml`:
+Each repository declares its checks in `checks.toml`. `fleet gate` runs this graph per tier (`pre-submit`, `land`, `ci`), caches results by tree hash and aborts on the first failure.:
 
 ```toml
 presets = ["rust-workspace", "sim-check"]
