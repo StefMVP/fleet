@@ -118,6 +118,58 @@ fn format_done_children_reminder(done: &[SessionInfo]) -> Option<String> {
     ))
 }
 
+fn is_parent_token_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ')' | ']' | ',' | ';' | ':')
+}
+
+fn prompt_already_has_parent_send(prompt: &str, parent: &str) -> bool {
+    for line in prompt.lines() {
+        let tokens: Vec<&str> = line
+            .split(is_parent_token_boundary)
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (idx, tok) in tokens.iter().enumerate() {
+            if *tok != "hc" {
+                continue;
+            }
+            if tokens.get(idx + 1) != Some(&"send") {
+                continue;
+            }
+            let mut target_idx = idx + 2;
+            while let Some(arg) = tokens.get(target_idx) {
+                if arg.starts_with('-') {
+                    target_idx += 1;
+                } else {
+                    if *arg == parent {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ensures every worker spawned by a lead receives the literal `hc send <parent>` command
+/// even if the lead omitted it from the brief.
+pub(crate) fn ensure_parent_report_instruction(
+    prompt: Option<String>,
+    parent_session: Option<&str>,
+) -> Option<String> {
+    let prompt = prompt?;
+    let parent = parent_session.map(str::trim).filter(|s| !s.is_empty());
+    let Some(parent) = parent else {
+        return Some(prompt);
+    };
+    if prompt_already_has_parent_send(&prompt, parent) {
+        return Some(prompt);
+    }
+    let sep = if prompt.ends_with('\n') { "\n" } else { "\n\n" };
+    Some(format!(
+        "{prompt}{sep}When done or blocked, notify the lead immediately:\nhc send {parent} \"<one-line summary> <report path>\""
+    ))
+}
 fn load_child_default(
     client_id: &str,
     configured_path: Option<&str>,
@@ -308,11 +360,12 @@ pub(crate) fn cmd_spawn(opts: SpawnOpts) -> Result<()> {
         caller_session.as_deref(),
     )?;
 
-    let prompt = if let Some(ref tf) = opts.task_file {
+    let raw_prompt = if let Some(ref tf) = opts.task_file {
         Some(std::fs::read_to_string(expand_tilde(tf)).with_context(|| format!("read {tf}"))?)
     } else {
         opts.task.clone()
     };
+    let prompt = ensure_parent_report_instruction(raw_prompt, caller_session.as_deref());
 
     let (class_model, class_effort) =
         resolve_job_class_pick(&cfg, opts.job_class.as_deref(), &name, &profile.id);
@@ -800,6 +853,7 @@ mod tests {
             status,
             attachment: SessionAttachment::from_parts(space, Some(format!("tb-{id}"))),
             parent_id: parent.map(str::to_owned),
+            turn: None,
         }
     }
 
@@ -1004,5 +1058,36 @@ mod tests {
         let found = open_done_children(&mixed, "t63c", "t659");
         let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["t652"]);
+    }
+
+    #[test]
+    fn ensure_parent_report_instruction_appends_literal_hc_send_when_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let brief = "goal: fix bug\nreport file: /tmp/r.md; send one line to the lead";
+        let injected = ensure_parent_report_instruction(Some(brief.to_owned()), Some("t69q"))
+            .ok_or("prompt present")?;
+        assert!(injected.starts_with(brief));
+        assert!(injected.contains("hc send t69q \"<one-line summary> <report path>\""));
+
+        // Already includes literal `hc send t69q` (even with flags) -> untouched.
+        let explicit = "goal: fix bug\nrun `hc send --wait t69q \"done /tmp/r.md\"`";
+        assert_eq!(
+            ensure_parent_report_instruction(Some(explicit.to_owned()), Some("t69q")).as_deref(),
+            Some(explicit)
+        );
+
+        // Prefix collision (`t69q1` != `t69q`) still injects `hc send t69q`.
+        let wrong_id = "hc send t69q1 \"done\"";
+        let fixed = ensure_parent_report_instruction(Some(wrong_id.to_owned()), Some("t69q"))
+            .ok_or("prompt present")?;
+        assert!(fixed.contains("hc send t69q \"<one-line summary> <report path>\""));
+
+        // No parent (`--no-parent`) or no prompt -> untouched.
+        assert_eq!(
+            ensure_parent_report_instruction(Some(brief.to_owned()), None).as_deref(),
+            Some(brief)
+        );
+        assert_eq!(ensure_parent_report_instruction(None, Some("t69q")), None);
+        Ok(())
     }
 }

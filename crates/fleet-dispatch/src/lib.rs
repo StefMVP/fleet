@@ -1,3 +1,4 @@
+pub mod child_wake;
 pub mod watch;
 pub mod worktree;
 

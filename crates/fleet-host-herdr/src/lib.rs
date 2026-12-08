@@ -426,6 +426,8 @@ struct HcLsRow {
     status: Option<serde_json::Value>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
+    #[serde(default)]
+    turn: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,6 +459,8 @@ struct HcTerminalDetail {
     labels: BTreeMap<String, String>,
     #[serde(default)]
     foreground: Option<HcForeground>,
+    #[serde(default)]
+    turn: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -648,6 +652,7 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
                 status: parse_agent_status(r.status.as_ref()),
                 attachment: SessionAttachment::from_parts(workspace_id, tab_id),
                 parent_id: r.parent,
+                turn: r.turn,
             });
         }
         Ok(out)
@@ -835,6 +840,7 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
             status: AgentStatus::Working,
             attachment,
             parent_id: req.parent_session.clone(),
+            turn: Some(0),
         })
     }
 
@@ -869,6 +875,7 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
             status: parse_agent_status(detail.status.as_ref()),
             attachment: SessionAttachment::from_parts(resolved, tab_id),
             parent_id: detail.parent,
+            turn: detail.turn,
         })
     }
 
@@ -906,6 +913,11 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
         let arg = format!("{key}={clean}");
         let _ = self.run_core(&["label", session_id, &arg])?;
         Ok(())
+    }
+
+    fn get_label(&self, session_id: &str, key: &str) -> Result<Option<String>, SessionHostError> {
+        let detail = self.get_terminal(session_id)?;
+        Ok(detail.labels.get(key).cloned())
     }
 
     fn attach_orphans(
@@ -1359,6 +1371,7 @@ mod tests {
             status: None,
             labels: BTreeMap::new(),
             foreground: None,
+            turn: None,
         };
         assert_eq!(extract_client_name(&detail).as_deref(), Some("agy"));
         Ok(())

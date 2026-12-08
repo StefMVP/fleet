@@ -17,6 +17,7 @@ use fleet_core::scheduler::{
 };
 use fleet_core::signals::FleetSignal;
 use fleet_core::state::{AttemptId, JobState, LeaseEpoch};
+use fleet_dispatch::child_wake::ChildWakeWatcher;
 use fleet_dispatch::watch::{SystemWatchProbe, WatchEngine};
 use fleet_job::JobEngine;
 use fleet_scheduler::rebalance::RunningWorkload;
@@ -1726,6 +1727,7 @@ pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()
     let control_dir = ssh_control_dir();
     let host = build_session_host(&cfg);
     let mut watch_engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
+    let mut child_wake = ChildWakeWatcher::default();
     let mut store = FleetStore::open(&default_db_path())?;
     let mut ticks = 0_u64;
     loop {
@@ -1759,6 +1761,19 @@ pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()
                 "Watch {} -> {} (session={} woke={} label_cleared={})",
                 ev.watch_id, ev.state, ev.session_id, ev.woke, ev.label_cleared
             );
+        }
+        match child_wake.poll_once(host.as_ref(), SystemClock.now_ms()) {
+            Ok(wakes) => {
+                for ev in wakes {
+                    println!(
+                        "ChildWake {} ({}) -> parent={} turn={}",
+                        ev.child_id, ev.child_label, ev.parent_id, ev.child_turn
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("fleet serve: child-wake warning: {err}");
+            }
         }
         // Keep telemetry cache warm for CLI routing/top calls without hijacking CLI-owned jobs.
         let _ = build_live_snapshot(&cfg);

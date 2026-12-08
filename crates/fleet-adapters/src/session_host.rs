@@ -83,6 +83,8 @@ pub struct SessionInfo {
     pub attachment: SessionAttachment,
     #[serde(default)]
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub turn: Option<u64>,
 }
 
 impl SessionInfo {
@@ -162,6 +164,11 @@ pub trait SessionHost: Send + Sync + std::fmt::Debug {
         _value: Option<&str>,
     ) -> Result<(), SessionHostError> {
         Ok(())
+    }
+
+    /// Read a single key/value label on a session, if the host exposes session labels.
+    fn get_label(&self, _session_id: &str, _key: &str) -> Result<Option<String>, SessionHostError> {
+        Ok(None)
     }
 
     /// Reconcile and attach any live unattached child sessions whose ancestor belongs to a
@@ -248,6 +255,7 @@ impl SessionHost for TmuxSessionHost {
                 status: AgentStatus::Idle,
                 attachment: SessionAttachment::from_parts(parts[1], None),
                 parent_id: None,
+                turn: None,
             });
         }
         Ok(out)
@@ -287,6 +295,7 @@ impl SessionHost for TmuxSessionHost {
             status: AgentStatus::Idle,
             attachment: SessionAttachment::from_parts(session_name, None),
             parent_id: req.parent_session.clone(),
+            turn: None,
         })
     }
 
@@ -419,6 +428,7 @@ impl SessionHost for JsonSessionHost {
                 status: AgentStatus::Idle,
                 attachment: SessionAttachment::from_parts(ws, None),
                 parent_id: None,
+                turn: None,
             });
         }
         Ok(out)
@@ -454,6 +464,7 @@ impl SessionHost for JsonSessionHost {
             status: AgentStatus::Idle,
             attachment: SessionAttachment::from_parts(ws, None),
             parent_id: req.parent_session.clone(),
+            turn: None,
         })
     }
 
@@ -522,6 +533,25 @@ impl SimSessionHost {
             .get(&(session_id.to_owned(), key.to_owned()))
             .cloned())
     }
+
+    pub fn set_session_state(
+        &self,
+        session_id: &str,
+        status: AgentStatus,
+        turn: Option<u64>,
+    ) -> Result<(), SessionHostError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| SessionHostError::Unavailable("sim host lock poisoned".to_owned()))?;
+        let session = guard
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SessionHostError::NotFound(session_id.to_owned()))?;
+        session.status = status;
+        session.turn = turn;
+        Ok(())
+    }
 }
 
 impl SessionHost for SimSessionHost {
@@ -554,6 +584,7 @@ impl SessionHost for SimSessionHost {
             status: AgentStatus::Idle,
             attachment: SessionAttachment::from_parts(workspace_id, None),
             parent_id: req.parent_session.clone(),
+            turn: Some(0),
         };
         guard.sessions.insert(id, info.clone());
         Ok(info)
@@ -647,6 +678,10 @@ impl SessionHost for SimSessionHost {
             }
         }
         Ok(())
+    }
+
+    fn get_label(&self, session_id: &str, key: &str) -> Result<Option<String>, SessionHostError> {
+        self.session_label(session_id, key)
     }
 }
 
