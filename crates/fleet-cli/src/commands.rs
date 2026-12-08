@@ -1268,7 +1268,7 @@ fn execute_reserved_job(
             let remote_state = sync_remote_git_mirror(spec, ssh_host, &ssh_control_dir(), timeout)?;
             reserved_task.command = build_remote_git_wrapper_command(
                 spec,
-                &opts.command,
+                &reserved_task.command,
                 opts.timeout_secs.clamp(30, 300),
             );
             Ok(remote_state)
@@ -1279,7 +1279,7 @@ fn execute_reserved_job(
                 &reserved_task.id,
             )?;
             let wt_str = wt.path().to_string_lossy().into_owned();
-            reserved_task.command = build_local_git_wrapper_command(spec, &opts.command);
+            reserved_task.command = build_local_git_wrapper_command(spec, &reserved_task.command);
             ephemeral_wt = Some(wt);
             Ok(wt_str)
         };
@@ -2624,6 +2624,39 @@ mod tests {
         assert_eq!(
             prepend_job_env(&explicit_both, Some("run-42"), Some("tr-99")),
             explicit_both
+        );
+    }
+
+    #[test]
+    fn git_wrapper_commands_preserve_prepended_job_env_while_cache_key_ignores_it() {
+        let spec = GitMirrorSpec {
+            mirror_path: PathBuf::from("/tmp/demo"),
+            repo_slug: "demo-repo".to_owned(),
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+            base_sha: None,
+        };
+        let raw_cmd: Vec<String> = ["sh", "-c", "echo ok"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let propagated_a = prepend_job_env(&raw_cmd, Some("run-1"), Some("tr-1"));
+        let propagated_b = prepend_job_env(&raw_cmd, Some("run-2"), Some("tr-2"));
+
+        let remote_wrapped = build_remote_git_wrapper_command(&spec, &propagated_a, 60);
+        let local_wrapped = build_local_git_wrapper_command(&spec, &propagated_a);
+        assert!(remote_wrapped[2].contains("JOB_TASK=run-1"));
+        assert!(remote_wrapped[2].contains("FLEET_TRACE_ID=tr-1"));
+        assert!(local_wrapped[2].contains("JOB_TASK=run-1"));
+        assert!(local_wrapped[2].contains("FLEET_TRACE_ID=tr-1"));
+
+        // Cache key is derived from raw `opts.command`, not the per-run propagated command.
+        let key_a = derive_git_cache_key(None, &spec, &raw_cmd);
+        let key_b = derive_git_cache_key(None, &spec, &raw_cmd);
+        assert_eq!(key_a, key_b);
+        assert_ne!(
+            derive_git_cache_key(None, &spec, &propagated_a),
+            derive_git_cache_key(None, &spec, &propagated_b)
         );
     }
 }

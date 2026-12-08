@@ -1459,3 +1459,124 @@ fi
     assert_eq!(deliver_json["auto_close_requested"], true);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_git_mirror_preserves_job_task_and_trace_id_with_stable_cache_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let cfg_path = dir.path().join("fleet.toml");
+    let state_dir = dir.path().join("state");
+    let db_path = state_dir.join("fleet.db");
+    let repo_dir = dir.path().join("mirror-env-repo");
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::create_dir_all(&repo_dir)?;
+
+    std::fs::write(
+        &cfg_path,
+        r#"
+[backends.local]
+provider = "local"
+cpus = 4
+memory_mb = 8192
+max_jobs = 4
+"#,
+    )?;
+
+    // Initialize a real git repo with one commit for `--git-mirror`.
+    let run_git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run_git(&["init", "-b", "main"])?;
+    run_git(&["config", "user.email", "test@example.com"])?;
+    run_git(&["config", "user.name", "Test User"])?;
+    std::fs::write(repo_dir.join("README.md"), "hello git mirror\n")?;
+    run_git(&["add", "README.md"])?;
+    run_git(&["commit", "-m", "initial commit"])?;
+
+    let check_cmd = [
+        "sh",
+        "-c",
+        "test -n \"$JOB_TASK\" && test \"$JOB_TASK\" = \"git-mirror-env-1\" && test \"$FLEET_TRACE_ID\" = \"trace-git-mirror-test\"",
+    ];
+
+    // 1. First `--git-mirror` run must deliver JOB_TASK and FLEET_TRACE_ID to the child command.
+    let first = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_DB", &db_path)
+        .env_remove("JOB_TASK")
+        .env("FLEET_TRACE_ID", "trace-git-mirror-test")
+        .args([
+            "job",
+            "run",
+            "--id",
+            "git-mirror-env-1",
+            "--repo",
+            "demo/git-mirror-env",
+            "--check",
+            "env-check",
+            "--git-mirror",
+            &repo_dir.to_string_lossy(),
+            "--json",
+            "--",
+        ])
+        .args(check_cmd)
+        .output()?;
+    assert!(
+        first.status.success(),
+        "first --git-mirror run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout)?;
+    assert_eq!(first_json["cached"], false);
+    assert_eq!(first_json["exit_code"], 0);
+
+    // 2. Second `--git-mirror` run with a different task ID and FLEET_TRACE_ID must hit warm check_cache.
+    let second = Command::new(bin)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_DB", &db_path)
+        .env_remove("JOB_TASK")
+        .env("FLEET_TRACE_ID", "trace-git-mirror-second")
+        .args([
+            "job",
+            "run",
+            "--id",
+            "git-mirror-env-2",
+            "--repo",
+            "demo/git-mirror-env",
+            "--check",
+            "env-check",
+            "--git-mirror",
+            &repo_dir.to_string_lossy(),
+            "--json",
+            "--",
+        ])
+        .args(check_cmd)
+        .output()?;
+    assert!(
+        second.status.success(),
+        "second --git-mirror run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout)?;
+    assert_eq!(
+        second_json["cached"], true,
+        "expected warm check_cache hit when only task_id and FLEET_TRACE_ID changed: {second_json}"
+    );
+    Ok(())
+}
