@@ -244,6 +244,67 @@ class TestFleetPlugin(unittest.TestCase):
         self.assertFalse(stats["available"])
         self.assertEqual(stats["done"], 0)
 
+    def test_format_snapshot_propagates_per_host_temp_thresholds(self) -> None:
+        snap = {
+            "ts_ms": 1_700_000_000_000,
+            "summary": {"flow_score": 100, "bottleneck": "healthy", "online_backends": 2, "total_backends": 2, "queued_jobs": 0},
+            "nodes": [
+                {
+                    "health": "normal",
+                    "queued_jobs": 0,
+                    "telemetry": {
+                        "name": "lab",
+                        "availability": "online",
+                        "budget_cpus": 8,
+                        "used_cpus": 0,
+                        "budget_memory_mb": 24576,
+                        "used_memory_mb": 0,
+                        "used_jobs": 0,
+                        "max_jobs": 2,
+                        "total_memory_mb": 65536,
+                        "available_memory_mb": 42000,
+                        "disk_total_mb": 1000000,
+                        "disk_free_mb": 500000,
+                        "cpu_pct": 45.1,
+                        "temp_c": 102.0,
+                        "temp_crit_c": 115.0,
+                        "temp_warn_c": 110.0,
+                        "temp_crit_override_c": 114.0,
+                        "ssh_rtt_ms": 0,
+                    },
+                },
+                {
+                    "health": "normal",
+                    "queued_jobs": 0,
+                    "telemetry": {
+                        "name": "mini1",
+                        "availability": "online",
+                        "budget_cpus": 16,
+                        "used_cpus": 0,
+                        "budget_memory_mb": 57344,
+                        "used_memory_mb": 0,
+                        "used_jobs": 0,
+                        "max_jobs": 6,
+                        "total_memory_mb": 65536,
+                        "available_memory_mb": 55000,
+                        "disk_total_mb": 1000000,
+                        "disk_free_mb": 500000,
+                        "cpu_pct": 12.0,
+                        "temp_c": 44.0,
+                        "temp_crit_c": 105.0,
+                        "ssh_rtt_ms": 2,
+                    },
+                },
+            ],
+        }
+        formatted = fleet_plugin.format_snapshot(snap, scheduler_host="lab", window_sec=3600)
+        lab_cpu = formatted["hosts"][0]["cpu"]
+        mini1_cpu = formatted["hosts"][1]["cpu"]
+        self.assertEqual(lab_cpu["tempWarnC"], 110.0)
+        self.assertEqual(lab_cpu["tempCritC"], 114.0)
+        self.assertEqual(mini1_cpu["tempWarnC"], 88)
+        self.assertEqual(mini1_cpu["tempCritC"], 96)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -100,6 +100,8 @@ pub(crate) fn configured_backends_or_local(cfg: &FleetConfig) -> BTreeMap<String
             ssh: None,
             capabilities: Vec::new(),
             enabled: true,
+            temp_warn_c: None,
+            temp_crit_c: None,
         },
     );
     map
@@ -393,6 +395,8 @@ pub(crate) fn cmd_init(write: bool) -> Result<()> {
                 Vec::new()
             },
             enabled: true,
+            temp_warn_c: None,
+            temp_crit_c: None,
         },
     );
     let rendered = toml::to_string_pretty(&cfg)?;
@@ -2370,6 +2374,8 @@ mod tests {
                 ssh: None,
                 capabilities: Vec::new(),
                 enabled: true,
+                temp_warn_c: None,
+                temp_crit_c: None,
             },
         );
         let draining = BTreeSet::new();
@@ -2497,6 +2503,8 @@ mod tests {
                 ssh: None,
                 capabilities: Vec::new(),
                 enabled: true,
+                temp_warn_c: None,
+                temp_crit_c: None,
             },
         );
         backends.insert(
@@ -2510,6 +2518,8 @@ mod tests {
                 ssh: Some("worker-b".to_owned()),
                 capabilities: Vec::new(),
                 enabled: true,
+                temp_warn_c: None,
+                temp_crit_c: None,
             },
         );
         let local_paths = vec!["~/Work".to_owned()];

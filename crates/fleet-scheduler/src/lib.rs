@@ -320,6 +320,8 @@ mod tests {
             disk_free_mb: 400_000,
             temp_c: Some(55.0),
             temp_crit_c: Some(105.0),
+            temp_warn_c: None,
+            temp_crit_override_c: None,
             throttle_count: Some(0),
             ssh_rtt_ms: Some(12),
             capabilities: BTreeSet::from(["docker".to_owned()]),

@@ -153,6 +153,8 @@ fn backend() -> BackendTelemetry {
         disk_free_mb: 100_000,
         temp_c: None,
         temp_crit_c: None,
+        temp_warn_c: None,
+        temp_crit_override_c: None,
         throttle_count: None,
         ssh_rtt_ms: Some(0),
         capabilities: BTreeSet::new(),

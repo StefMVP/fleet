@@ -72,6 +72,8 @@ fn make_backend(
         disk_free_mb: 200_000,
         temp_c: Some(50.0),
         temp_crit_c: Some(temp_crit_c),
+        temp_warn_c: None,
+        temp_crit_override_c: None,
         throttle_count: Some(0),
         ssh_rtt_ms: Some(rtt_ms),
         capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),

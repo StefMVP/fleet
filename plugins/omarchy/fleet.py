@@ -304,6 +304,8 @@ def format_snapshot(
         mem_wait = round(float(tel.get("memory_pressure", 0.0)), 1)
         io_wait = round(float(tel.get("io_pressure", 0.0)), 1)
         temp_c = tel.get("temp_c")
+        temp_warn_c = tel.get("temp_warn_c")
+        temp_crit_c = tel.get("temp_crit_override_c")
 
         total_mem_mb = max(int(tel.get("total_memory_mb", 0)), int(tel.get("available_memory_mb", 0)), 1)
         avail_mem_mb = int(tel.get("available_memory_mb", 0))
@@ -349,6 +351,8 @@ def format_snapshot(
                     "load15": round(float(tel.get("load15", 0.0)), 2),
                     "wait": cpu_wait,
                     "tempC": round(float(temp_c), 1) if temp_c is not None else None,
+                    "tempWarnC": round(float(temp_warn_c), 1) if temp_warn_c is not None else 88,
+                    "tempCritC": round(float(temp_crit_c), 1) if temp_crit_c is not None else 96,
                     "level": level,
                 },
                 "ram": {

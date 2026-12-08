@@ -318,6 +318,27 @@ impl FleetConfig {
                     "backends.{name}.memory_mb must be >= 256"
                 )));
             }
+            if let Some(warn) = backend.temp_warn_c
+                && (!warn.is_finite() || !(30.0..=140.0).contains(&warn))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "backends.{name}.temp_warn_c must be in 30..=140"
+                )));
+            }
+            if let Some(crit) = backend.temp_crit_c
+                && (!crit.is_finite() || !(30.0..=140.0).contains(&crit))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "backends.{name}.temp_crit_c must be in 30..=140"
+                )));
+            }
+            if let (Some(warn), Some(crit)) = (backend.temp_warn_c, backend.temp_crit_c)
+                && warn >= crit
+            {
+                return Err(ConfigError::Validation(format!(
+                    "backends.{name}.temp_warn_c ({warn}) must be < temp_crit_c ({crit})"
+                )));
+            }
         }
         if !(0.0..=100.0).contains(&self.throughput.cpu_pressure_limit)
             || !self.throughput.cpu_pressure_limit.is_finite()
@@ -363,6 +384,32 @@ mod tests {
             expected_schema.trim(),
             "site.schema.json drifted from FleetConfig; regenerate with `fleet schema > site.schema.json`"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn backend_thermal_threshold_overrides_parse_and_validate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ok_toml = "
+[backends.lab]
+cpus = 8
+memory_mb = 24576
+temp_warn_c = 110.0
+temp_crit_c = 114.0
+";
+        let cfg = FleetConfig::from_toml(ok_toml)?;
+        let lab = cfg.backends.get("lab").ok_or("missing lab backend")?;
+        assert_eq!(lab.temp_warn_c, Some(110.0));
+        assert_eq!(lab.temp_crit_c, Some(114.0));
+
+        let bad_order = "
+[backends.lab]
+cpus = 8
+memory_mb = 24576
+temp_warn_c = 114.0
+temp_crit_c = 110.0
+";
+        assert!(FleetConfig::from_toml(bad_order).is_err());
         Ok(())
     }
 }
@@ -510,7 +557,7 @@ pub enum SandboxProviderKind {
     Fake,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BackendConfig {
     #[serde(default)]
@@ -527,6 +574,10 @@ pub struct BackendConfig {
     pub capabilities: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub temp_warn_c: Option<f64>,
+    #[serde(default)]
+    pub temp_crit_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

@@ -339,8 +339,9 @@ Item {
                   parts.push("ld " + Number(hostCol.host.cpu.load1 || 0).toFixed(1))
                   return parts.join(" · ")
                 }
-                color: hostCol.host.cpu && hostCol.host.cpu.tempC >= 88
-                  ? (hostCol.host.cpu.tempC >= 96 ? root.urgent : root.warn)
+                color: hostCol.host.cpu && hostCol.host.cpu.tempC !== null && hostCol.host.cpu.tempC !== undefined
+                  && hostCol.host.cpu.tempC >= (hostCol.host.cpu.tempWarnC || 88)
+                  ? (hostCol.host.cpu.tempC >= (hostCol.host.cpu.tempCritC || 96) ? root.urgent : root.warn)
                   : root.alpha(root.fg, 0.56)
                 font.family: root.fontFamily
                 font.pixelSize: root.captionSize

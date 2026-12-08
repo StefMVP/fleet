@@ -107,6 +107,10 @@ pub struct BackendTelemetry {
     pub temp_c: Option<f64>,
     #[serde(default)]
     pub temp_crit_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_warn_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_crit_override_c: Option<f64>,
     #[serde(default)]
     pub throttle_count: Option<u64>,
     pub ssh_rtt_ms: Option<u32>,
@@ -143,22 +147,49 @@ pub fn thermal_headroom_c(backend: &BackendTelemetry) -> Option<f64> {
     Some(effective_temp_crit_c(backend) - temp)
 }
 
-/// Monotonic thermal proximity penalty: rises smoothly as headroom shrinks below 30C,
-/// and applies a steep critical penalty (40+) at `<= 8C` headroom so healthy nodes win even
-/// over warm-base locality.
+/// Returns the effective temperature (Celsius) at which a backend is classified `NodeHealth::Warning`.
+pub fn effective_temp_warn_threshold_c(backend: &BackendTelemetry) -> f64 {
+    backend
+        .temp_warn_c
+        .filter(|c| c.is_finite() && (30.0..=140.0).contains(c))
+        .unwrap_or_else(|| effective_temp_crit_c(backend) - THERMAL_WARNING_HEADROOM_C)
+}
+
+/// Returns the effective temperature (Celsius) at which a backend is classified `NodeHealth::Critical`.
+pub fn effective_temp_crit_threshold_c(backend: &BackendTelemetry) -> f64 {
+    backend
+        .temp_crit_override_c
+        .filter(|c| c.is_finite() && (30.0..=140.0).contains(c))
+        .unwrap_or_else(|| effective_temp_crit_c(backend) - THERMAL_CRITICAL_HEADROOM_C)
+}
+
+/// Returns the effective temperature (Celsius) at which unpinned admission is rejected.
+pub fn effective_temp_reject_threshold_c(backend: &BackendTelemetry) -> f64 {
+    backend
+        .temp_crit_override_c
+        .filter(|c| c.is_finite() && (30.0..=140.0).contains(c))
+        .unwrap_or_else(|| effective_temp_crit_c(backend) - THERMAL_REJECT_HEADROOM_C)
+}
+
+/// Monotonic thermal proximity penalty: rises smoothly as temperature approaches the warning
+/// threshold, and applies a steep critical penalty (40+) at or above the critical threshold so
+/// healthy nodes win even over warm-base locality.
 pub fn thermal_proximity_penalty(backend: &BackendTelemetry) -> f64 {
-    let Some(headroom) = thermal_headroom_c(backend) else {
+    let Some(temp) = backend.temp_c.filter(|t| t.is_finite()) else {
         return 0.0;
     };
-    if headroom <= THERMAL_CRITICAL_HEADROOM_C {
-        40.0 + (THERMAL_CRITICAL_HEADROOM_C - headroom).max(0.0) * 5.0
-    } else if headroom <= THERMAL_WARNING_HEADROOM_C {
-        let span = THERMAL_WARNING_HEADROOM_C - THERMAL_CRITICAL_HEADROOM_C;
-        let frac = (THERMAL_WARNING_HEADROOM_C - headroom) / span;
+    let crit_thresh = effective_temp_crit_threshold_c(backend);
+    let warn_thresh = effective_temp_warn_threshold_c(backend).min(crit_thresh);
+    let ramp_span = 30.0 - THERMAL_WARNING_HEADROOM_C;
+    let ramp_start = warn_thresh - ramp_span;
+    if temp >= crit_thresh {
+        40.0 + (temp - crit_thresh).max(0.0) * 5.0
+    } else if temp >= warn_thresh {
+        let span = (crit_thresh - warn_thresh).max(1.0);
+        let frac = ((temp - warn_thresh) / span).clamp(0.0, 1.0);
         4.0 + frac * 16.0
-    } else if headroom < 30.0 {
-        let span = 30.0 - THERMAL_WARNING_HEADROOM_C;
-        ((30.0 - headroom) / span) * 4.0
+    } else if temp > ramp_start {
+        ((temp - ramp_start) / ramp_span) * 4.0
     } else {
         0.0
     }
@@ -214,14 +245,16 @@ fn check_admission_guards(
     }
     if limits.thermal_guard
         && !is_pinned
-        && let Some(headroom) = thermal_headroom_c(backend)
-        && headroom <= THERMAL_REJECT_HEADROOM_C
+        && let Some(temp) = backend.temp_c.filter(|t| t.is_finite())
     {
-        let temp = backend.temp_c.unwrap_or(0.0);
-        let crit = effective_temp_crit_c(backend);
-        return Err(format!(
-            "thermal headroom {headroom:.1}C <= {THERMAL_REJECT_HEADROOM_C:.1}C ({temp:.1}C / crit {crit:.1}C)"
-        ));
+        let reject_thresh = effective_temp_reject_threshold_c(backend);
+        if temp >= reject_thresh {
+            let crit = effective_temp_crit_c(backend);
+            let headroom = crit - temp;
+            return Err(format!(
+                "thermal limit exceeded ({temp:.1}C >= {reject_thresh:.1}C; headroom {headroom:.1}C / crit {crit:.1}C)"
+            ));
+        }
     }
     if let Some(max_jobs) = backend.max_jobs
         && backend.used_jobs >= max_jobs
@@ -554,26 +587,34 @@ pub fn classify_node_health_with_thermal(
     queued_jobs: u32,
     thermal_guard: bool,
 ) -> NodeHealth {
+    let thermal_critical = thermal_guard
+        && backend
+            .temp_c
+            .filter(|t| t.is_finite())
+            .is_some_and(|t| t >= effective_temp_crit_threshold_c(backend));
+    let thermal_warning = thermal_guard
+        && backend
+            .temp_c
+            .filter(|t| t.is_finite())
+            .is_some_and(|t| t >= effective_temp_warn_threshold_c(backend));
     if !backend.is_online()
-        || backend.cpu_pct >= 95.0
+        || (backend.cpu_pct >= 98.0 && backend.cpu_pressure >= 30.0)
         || backend.cpu_pressure >= 50.0
         || backend.memory_pressure >= 10.0
         || backend.io_pressure >= 50.0
         || backend.disk_free_mb <= 100 * 1024
-        || (thermal_guard
-            && thermal_headroom_c(backend).is_some_and(|h| h <= THERMAL_CRITICAL_HEADROOM_C))
+        || thermal_critical
     {
         return NodeHealth::Critical;
     }
     if backend.is_draining()
         || queued_jobs > 0
-        || backend.cpu_pct >= 80.0
-        || backend.cpu_pressure >= 20.0
+        || backend.cpu_pct >= 88.0
+        || backend.cpu_pressure >= 25.0
         || backend.memory_pressure >= 5.0
         || backend.io_pressure >= 25.0
         || backend.disk_free_mb <= 150 * 1024
-        || (thermal_guard
-            && thermal_headroom_c(backend).is_some_and(|h| h <= THERMAL_WARNING_HEADROOM_C))
+        || thermal_warning
     {
         return NodeHealth::Warning;
     }
@@ -783,6 +824,8 @@ mod tests {
             disk_free_mb: 1_000_000,
             temp_c: Some(115.0),
             temp_crit_c: Some(115.0),
+            temp_warn_c: None,
+            temp_crit_override_c: None,
             throttle_count: Some(100),
             ssh_rtt_ms: Some(0),
             capabilities: BTreeSet::new(),
@@ -845,6 +888,8 @@ mod tests {
             disk_free_mb: 500_000,
             temp_c: Some(55.0),
             temp_crit_c: Some(105.0),
+            temp_warn_c: None,
+            temp_crit_override_c: None,
             throttle_count: Some(0),
             ssh_rtt_ms: Some(rtt_ms),
             capabilities: BTreeSet::new(),
@@ -977,5 +1022,104 @@ mod tests {
         let ranked = rank_eligible_backends(&[hot, cool], &req, &strict, &BTreeSet::new(), 0);
         let names: Vec<&str> = ranked.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["worker-cool"]);
+    }
+
+    #[test]
+    fn per_backend_thermal_overrides_control_health_and_admission() {
+        let mut lab = hot_lab_backend();
+        lab.temp_crit_c = Some(115.0);
+        lab.temp_warn_c = Some(110.0);
+        lab.temp_crit_override_c = Some(114.0);
+
+        let req = PlacementRequest {
+            cpus: 2,
+            memory_mb: 2_048,
+            base_key: None,
+            required_capabilities: BTreeSet::new(),
+            priority: Priority::Normal,
+            queued_secs: 0,
+            pinned_backend: None,
+        };
+        let strict = ThroughputConfig {
+            thermal_guard: true,
+            ..ThroughputConfig::default()
+        };
+
+        // 108C is below lab's 110C warn override -> Normal and admitted.
+        lab.temp_c = Some(108.0);
+        assert_eq!(
+            classify_node_health_with_thermal(&lab, 0, true),
+            NodeHealth::Normal
+        );
+        assert_eq!(
+            select_backend(std::slice::from_ref(&lab), &req, &strict)
+                .selected
+                .as_deref(),
+            Some("local")
+        );
+
+        // 110.5C hits warn override (110C) but stays below crit (114C) -> Warning and still admitted.
+        lab.temp_c = Some(110.5);
+        assert_eq!(
+            classify_node_health_with_thermal(&lab, 0, true),
+            NodeHealth::Warning
+        );
+        assert_eq!(
+            select_backend(std::slice::from_ref(&lab), &req, &strict)
+                .selected
+                .as_deref(),
+            Some("local")
+        );
+
+        // 114.0C hits crit override -> Critical and rejected for unpinned placement.
+        lab.temp_c = Some(114.0);
+        assert_eq!(
+            classify_node_health_with_thermal(&lab, 0, true),
+            NodeHealth::Critical
+        );
+        assert!(
+            select_backend(std::slice::from_ref(&lab), &req, &strict)
+                .selected
+                .is_none()
+        );
+        assert!(thermal_proximity_penalty(&lab) >= 40.0);
+    }
+
+    #[test]
+    fn cpu_critical_requires_sustained_pressure_not_brief_burst() {
+        let mut node = mini_node("lab", 16, 99.0, 0);
+        node.cpu_pressure = 22.5;
+        assert_eq!(
+            classify_node_health_with_thermal(&node, 0, true),
+            NodeHealth::Warning
+        );
+
+        node.cpu_pct = 98.0;
+        node.cpu_pressure = 30.0;
+        assert_eq!(
+            classify_node_health_with_thermal(&node, 0, true),
+            NodeHealth::Critical
+        );
+
+        node.cpu_pct = 45.0;
+        node.cpu_pressure = 50.0;
+        assert_eq!(
+            classify_node_health_with_thermal(&node, 0, true),
+            NodeHealth::Critical
+        );
+
+        node.cpu_pct = 88.0;
+        node.cpu_pressure = 0.0;
+        assert_eq!(
+            classify_node_health_with_thermal(&node, 0, true),
+            NodeHealth::Warning
+        );
+
+        node.cpu_pct = 65.0;
+        node.cpu_pressure = 0.0;
+        assert_eq!(
+            classify_node_health_with_thermal(&node, 0, true),
+            NodeHealth::Busy
+        );
     }
 }

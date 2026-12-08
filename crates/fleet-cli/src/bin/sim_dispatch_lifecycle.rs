@@ -62,6 +62,8 @@ fn node(name: &str, draining: bool) -> BackendTelemetry {
         disk_free_mb: 250_000,
         temp_c: Some(55.0),
         temp_crit_c: Some(105.0),
+        temp_warn_c: None,
+        temp_crit_override_c: None,
         throttle_count: None,
         ssh_rtt_ms: Some(4),
         capabilities: BTreeSet::new(),
