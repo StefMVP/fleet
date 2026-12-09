@@ -167,6 +167,19 @@ pub const KNOWN_PRESETS: &[&str] = &[
     "design-lint",
 ];
 
+/// Ruff version the python-ruff preset runs through `uvx` when `ruff` is not on PATH.
+pub const PYTHON_RUFF_VERSION: &str = "0.17.6";
+
+/// Bash prefix that sets array `r` to the ruff command, or exits 1 with the fix.
+/// A missing ruff must fail the check, never fall back to a weaker one.
+fn python_ruff_resolve() -> String {
+    format!(
+        "if command -v ruff >/dev/null 2>&1; then r=(ruff); \
+         elif command -v uvx >/dev/null 2>&1; then r=(uvx -q ruff@{PYTHON_RUFF_VERSION}); \
+         else echo 'python-ruff: neither ruff nor uvx is on PATH. Install uv (mise use -g uv); the check then runs the pinned uvx ruff@{PYTHON_RUFF_VERSION}.' >&2; exit 1; fi;"
+    )
+}
+
 fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
     let spec = |name: &str,
                 tier: GateTier,
@@ -279,14 +292,20 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
                 "python-ruff",
                 GateTier::PreSubmit,
                 ".",
-                &["**/*.py"],
-                "ruff check . && ruff format --check .",
+                &["**/{*.py,pyproject.toml,ruff.toml,.ruff.toml}"],
+                &format!(
+                    "{} \"${{r[@]}}\" check . && \"${{r[@]}}\" format --check .",
+                    python_ruff_resolve()
+                ),
                 GateCacheMode::TreeHash,
                 false,
                 false,
                 2,
             );
-            ruff.autofix = Some("ruff check --fix . && ruff format .".to_owned());
+            ruff.autofix = Some(format!(
+                "{} \"${{r[@]}}\" check --fix . && \"${{r[@]}}\" format .",
+                python_ruff_resolve()
+            ));
             Ok(vec![
                 ruff,
                 spec(
@@ -797,6 +816,86 @@ autofix = "python3 scripts/check.py --fix"
             by_name["custom-gen"].autofix.as_deref(),
             Some("python3 scripts/check.py --fix")
         );
+        Ok(())
+    }
+
+    fn run_python_ruff_preset(
+        dir: &std::path::Path,
+    ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        let cfg = GateConfig::from_toml("presets = [\"python-ruff\"]\n")?;
+        let specs = cfg.resolve_checks()?;
+        let ruff = specs
+            .iter()
+            .find(|s| s.name == "python-ruff")
+            .ok_or("python-ruff preset missing")?;
+        Ok(std::process::Command::new("/bin/bash")
+            .args(["--noprofile", "--norc", "-c", &ruff.run])
+            .env_clear()
+            .env("PATH", dir)
+            .current_dir(dir)
+            .output()?)
+    }
+
+    fn fake_tool(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let log = dir.join("calls.log");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n", log.display()),
+        )?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+    }
+
+    #[test]
+    fn python_ruff_preset_never_passes_without_ruff() -> Result<(), Box<dyn std::error::Error>> {
+        // Neither ruff nor uvx: fail with a message that names the fix.
+        let empty = tempfile::tempdir()?;
+        let out = run_python_ruff_preset(empty.path())?;
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("mise use -g uv"), "stderr: {stderr}");
+
+        // Only uvx: run the pinned ruff for check and format.
+        let uvx_only = tempfile::tempdir()?;
+        fake_tool(uvx_only.path(), "uvx")?;
+        let out = run_python_ruff_preset(uvx_only.path())?;
+        assert!(out.status.success(), "{out:?}");
+        let calls = std::fs::read_to_string(uvx_only.path().join("calls.log"))?;
+        assert_eq!(
+            calls,
+            format!(
+                "uvx -q ruff@{PYTHON_RUFF_VERSION} check .\nuvx -q ruff@{PYTHON_RUFF_VERSION} format --check .\n"
+            )
+        );
+
+        // ruff on PATH wins over uvx.
+        let both = tempfile::tempdir()?;
+        fake_tool(both.path(), "uvx")?;
+        fake_tool(both.path(), "ruff")?;
+        let out = run_python_ruff_preset(both.path())?;
+        assert!(out.status.success(), "{out:?}");
+        let calls = std::fs::read_to_string(both.path().join("calls.log"))?;
+        assert_eq!(calls, "ruff check .\nruff format --check .\n");
+        Ok(())
+    }
+
+    #[test]
+    fn python_ruff_preset_reruns_on_ruff_config_change() -> Result<(), GateConfigError> {
+        let specs = GateConfig::from_toml("presets = [\"python-ruff\"]\n")?.resolve_checks()?;
+        for changed in ["ruff.toml", "pyproject.toml", "pkg/mod.py", "a/b/ruff.toml"] {
+            let pre =
+                select_gate_checks(&specs, GateTier::PreSubmit, &[changed.to_owned()], false)?;
+            assert_eq!(pre.len(), 1, "{changed}");
+            assert_eq!(pre[0].name, "python-ruff");
+        }
+        let pre = select_gate_checks(
+            &specs,
+            GateTier::PreSubmit,
+            &["README.md".to_owned()],
+            false,
+        )?;
+        assert_eq!(pre.len(), 0);
         Ok(())
     }
 }

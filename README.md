@@ -140,7 +140,7 @@ tools = ["git", "cargo"]          # Checked on each host by fleet env check
 | `local`, `docker`, `microsandbox` | Sandbox provider | `ssh` on a backend runs the provider on that host. |
 | [`plugins/omarchy`](plugins/omarchy/README.md) | Status bar | Reads `fleet snapshot --json`. |
 | `rust-workspace` | Gate preset | `cargo fmt`, Clippy, tests, `cargo-machete`, `cargo-deny`. |
-| `python-ruff` | Gate preset | Ruff lint, Ruff format, Python tests. |
+| `python-ruff` | Gate preset | Ruff lint, Ruff format, Python tests. Runs `ruff`, else the pinned `uvx ruff`; fails when neither is on PATH. |
 | `nextjs-biome` | Gate preset | Biome and `tsc` in `ui/`. |
 | `testing-playbook` | Gate preset | `test-guard` on changed tests. |
 | `sim-check` | Gate preset | Seeded simulation worlds from `sim.toml`. |
