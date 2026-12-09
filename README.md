@@ -55,7 +55,7 @@ fleet init --write
 fleet doctor
 ```
 
-To update several hosts, run `scripts/deploy.sh`. It builds once, checks that the binary supports the configured session host, installs on each host, restarts `fleet.service` on one host, and rolls back if the daemon does not stay up.
+To update several hosts, configure a `systemd_binary` environment in `.land/config.json` and run `land deploy --env hosts`. It builds once, runs preflight, installs atomically on each host, restarts `fleet.service`, and rolls back if the daemon does not stay up.
 
 Add a check graph to your repository and run the fast tier:
 
