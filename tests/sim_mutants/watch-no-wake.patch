@@ -1,19 +1,18 @@
-diff --git a/crates/fleet-dispatch/src/watch.rs b/crates/fleet-dispatch/src/watch.rs
---- a/crates/fleet-dispatch/src/watch.rs
-+++ b/crates/fleet-dispatch/src/watch.rs
-@@ -348,14 +348,7 @@ impl<'a> WatchEngine<'a> {
-             if !watch.should_notify() {
-                 continue;
-             }
--            let wake_res = self
--                .host
--                .send_signal(&watch.session_id, &watch.wake_signal());
--            let (woke, should_stamp) = match wake_res {
--                Ok(()) => (true, true),
--                Err(SessionHostError::NotFound(_)) => (false, true),
--                Err(_) => (false, false),
+diff --git i/crates/fleet-dispatch/src/watch.rs w/crates/fleet-dispatch/src/watch.rs
+index 392dbfb..14393e0 100644
+--- i/crates/fleet-dispatch/src/watch.rs
++++ w/crates/fleet-dispatch/src/watch.rs
+@@ -358,12 +358,7 @@ impl<'a> WatchEngine<'a> {
+ 
+         let mut events = Vec::new();
+         for owed in store.list_pending_notice_watches()? {
+-            let outcome = match self.host.send_signal(&owed.session_id, &owed.wake_signal()) {
+-                Ok(()) => NoticeOutcome::Delivered,
+-                Err(SessionHostError::NotFound(_)) => NoticeOutcome::SessionGone,
+-                // Host unreachable: the notice stays pending and retries next tick.
+-                Err(_) => continue,
 -            };
-+            let (woke, should_stamp) = (false, true);
-             if should_stamp {
-                 let stamped = store.stamp_watch_notified(&watch.id, now_ms)?;
-                 let label_cleared = sync_session_wait_label(store, self.host, &watch.session_id);
++            let outcome = NoticeOutcome::Delivered;
+             let mut settled = owed.clone();
+             settled.settle_notice(outcome, now_ms)?;
+             if store.save_watch_if_unchanged(&settled, &owed)? {

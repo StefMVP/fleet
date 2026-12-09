@@ -3,7 +3,7 @@ use std::path::Path;
 
 use fleet_core::scheduler::{BackendTelemetry, PlacementDecision, ResourceSample};
 use fleet_core::state::{AttemptId, JobRecord, JobState, LeaseEpoch, StateError};
-use fleet_core::watch::{WatchError, WatchKind, WatchRecord, WatchState};
+use fleet_core::watch::{WatchError, WatchNotice, WatchRecord, WatchState};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -140,6 +140,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("corrupt stored job state: {0}")]
     CorruptState(String),
+    #[error("concurrent update conflict: {0}")]
+    Conflict(String),
 }
 
 #[derive(Debug)]
@@ -841,11 +843,12 @@ impl FleetStore {
     }
 
     pub fn insert_watch(&mut self, watch: &WatchRecord) -> Result<(), StoreError> {
+        watch.validate()?;
         self.conn.execute(
-            "INSERT INTO watches (
-                id, kind, target, repo, session_id, state, detail,
-                created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            &format!(
+                "INSERT INTO watches ({WATCH_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+            ),
             params![
                 watch.id,
                 watch.kind.as_str(),
@@ -856,98 +859,104 @@ impl FleetStore {
                 watch.detail,
                 watch.created_at_ms,
                 watch.updated_at_ms,
-                watch.notified_at_ms,
-                i64::try_from(watch.stall_after_secs).unwrap_or(180),
+                watch.notice.settled_at_ms(),
+                secs_to_sql(watch.stall_after_secs),
+                watch.notice.as_str(),
+                watch.progress_mark,
+                watch.progress_at_ms,
+                secs_to_sql(watch.expire_after_secs),
             ],
         )?;
         Ok(())
+    }
+
+    fn query_watches(
+        &self,
+        filter: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<WatchRecord>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {WATCH_COLUMNS} FROM watches {filter}"))?;
+        let rows = stmt.query_map(args, row_to_watch)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     pub fn get_watch(&self, id: &str) -> Result<Option<WatchRecord>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT id, kind, target, repo, session_id, state, detail,
-                        created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-                 FROM watches WHERE id = ?1",
-                params![id],
-                row_to_watch,
+        Ok(self
+            .query_watches("WHERE id = ?1", &[&id])?
+            .into_iter()
+            .next())
+    }
+
+    /// Lists open (`active` or `stalled`) watches, or every watch when `open_only` is false.
+    pub fn list_watches(&self, open_only: bool) -> Result<Vec<WatchRecord>, StoreError> {
+        let filter = if open_only {
+            format!(
+                "WHERE state IN ({}) ORDER BY created_at_ms ASC, id ASC",
+                WatchState::open_sql_list()
             )
-            .optional()?
-            .transpose()
-    }
-
-    pub fn list_watches(&self, active_only: bool) -> Result<Vec<WatchRecord>, StoreError> {
-        let sql = if active_only {
-            "SELECT id, kind, target, repo, session_id, state, detail,
-                    created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-             FROM watches WHERE state = 'active'
-             ORDER BY created_at_ms ASC, id ASC"
         } else {
-            "SELECT id, kind, target, repo, session_id, state, detail,
-                    created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-             FROM watches
-             ORDER BY created_at_ms ASC, id ASC"
+            "ORDER BY created_at_ms ASC, id ASC".to_owned()
         };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], row_to_watch)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+        self.query_watches(&filter, &[])
     }
 
-    pub fn list_pending_notification_watches(&self) -> Result<Vec<WatchRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, target, repo, session_id, state, detail,
-                    created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-             FROM watches
-             WHERE state IN ('completed', 'failed', 'stalled') AND notified_at_ms IS NULL
-             ORDER BY updated_at_ms ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_watch)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+    /// Watches that owe the session an undelivered wake.
+    pub fn list_pending_notice_watches(&self) -> Result<Vec<WatchRecord>, StoreError> {
+        self.query_watches(
+            "WHERE notice = ?1 ORDER BY updated_at_ms ASC, id ASC",
+            &[&WatchNotice::Pending.as_str()],
+        )
     }
 
-    pub fn list_active_watches_for_session(
+    pub fn list_open_watches_for_session(
         &self,
         session_id: &str,
     ) -> Result<Vec<WatchRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, target, repo, session_id, state, detail,
-                    created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-             FROM watches
-             WHERE session_id = ?1 AND state = 'active'
-             ORDER BY created_at_ms ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![session_id], row_to_watch)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+        self.query_watches(
+            &format!(
+                "WHERE session_id = ?1 AND state IN ({}) ORDER BY created_at_ms ASC, id ASC",
+                WatchState::open_sql_list()
+            ),
+            &[&session_id],
+        )
     }
 
-    pub fn update_watch(&mut self, watch: &WatchRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+    /// Compare-and-set write: stores `next` only if the row still has `before`'s state and
+    /// notice. Returns false when another writer (for example `fleet watch cancel`) won.
+    pub fn save_watch_if_unchanged(
+        &mut self,
+        next: &WatchRecord,
+        before: &WatchRecord,
+    ) -> Result<bool, StoreError> {
+        next.validate()?;
+        let changed = self.conn.execute(
             "UPDATE watches
-             SET state = ?1, detail = ?2, updated_at_ms = ?3, notified_at_ms = ?4
-             WHERE id = ?5",
+             SET state = ?1, notice = ?2, notified_at_ms = ?3, detail = ?4,
+                 progress_mark = ?5, progress_at_ms = ?6, updated_at_ms = ?7
+             WHERE id = ?8 AND state = ?9 AND notice = ?10",
             params![
-                watch.state.as_str(),
-                watch.detail,
-                watch.updated_at_ms,
-                watch.notified_at_ms,
-                watch.id,
+                next.state.as_str(),
+                next.notice.as_str(),
+                next.notice.settled_at_ms(),
+                next.detail,
+                next.progress_mark,
+                next.progress_at_ms,
+                next.updated_at_ms,
+                next.id,
+                before.state.as_str(),
+                before.notice.as_str(),
             ],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
+    /// Loads a watch, applies one transition, and stores it with compare-and-set.
     pub fn transition_watch(
         &mut self,
         id: &str,
@@ -955,37 +964,19 @@ impl FleetStore {
         detail: Option<String>,
         now_ms: i64,
     ) -> Result<WatchRecord, StoreError> {
-        let tx = self.conn.transaction()?;
-        let mut watch = tx
-            .query_row(
-                "SELECT id, kind, target, repo, session_id, state, detail,
-                        created_at_ms, updated_at_ms, notified_at_ms, stall_after_secs
-                 FROM watches WHERE id = ?1",
-                params![id],
-                row_to_watch,
-            )
-            .optional()?
-            .transpose()?
+        let before = self
+            .get_watch(id)?
             .ok_or_else(|| StoreError::NotFound(id.to_owned()))?;
-        watch.transition(next, detail, now_ms)?;
-        tx.execute(
-            "UPDATE watches SET state = ?1, detail = ?2, updated_at_ms = ?3 WHERE id = ?4 AND state = 'active'",
-            params![watch.state.as_str(), watch.detail, watch.updated_at_ms, watch.id],
-        )?;
-        tx.commit()?;
-        Ok(watch)
-    }
-
-    /// Atomically stamps `notified_at_ms` on a terminal unnotified watch.
-    /// Returns `Ok(true)` if this call claimed the single notification, `Ok(false)` if already stamped.
-    pub fn stamp_watch_notified(&mut self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
-            "UPDATE watches
-             SET notified_at_ms = ?1, updated_at_ms = ?1
-             WHERE id = ?2 AND state != 'active' AND notified_at_ms IS NULL",
-            params![now_ms, id],
-        )?;
-        Ok(changed == 1)
+        let mut after = before.clone();
+        after.transition(next, detail, now_ms)?;
+        if self.save_watch_if_unchanged(&after, &before)? {
+            Ok(after)
+        } else {
+            Err(StoreError::Conflict(format!(
+                "watch '{id}' changed during {} -> {next}",
+                before.state
+            )))
+        }
     }
 
     pub fn acquire_lease(&self, lease: &LeaseRecord) -> Result<(), StoreError> {
@@ -1291,33 +1282,78 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     if !has_column(conn, "sandbox_tasks", "rev")? {
         conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN rev TEXT", [])?;
     }
+    if !has_column(conn, "watches", "notice")? {
+        migrate_watch_notice(conn)?;
+    }
     Ok(())
+}
+
+/// One-shot upgrade to explicit watch notices. Legacy `stalled` rows were terminal (the old
+/// engine stopped polling them), so they become `expired`; `notified_at_ms` becomes the notice.
+fn migrate_watch_notice(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         ALTER TABLE watches ADD COLUMN notice TEXT NOT NULL DEFAULT 'not-due';
+         ALTER TABLE watches ADD COLUMN progress_mark TEXT;
+         ALTER TABLE watches ADD COLUMN progress_at_ms INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE watches ADD COLUMN expire_after_secs INTEGER NOT NULL DEFAULT {expire};
+         UPDATE watches SET state = 'expired' WHERE state = 'stalled';
+         UPDATE watches SET
+             notice = CASE
+                 WHEN state IN ('completed', 'failed', 'expired') AND notified_at_ms IS NOT NULL
+                     THEN 'delivered'
+                 WHEN state IN ('completed', 'failed', 'expired') THEN 'pending'
+                 ELSE 'not-due'
+             END,
+             notified_at_ms = CASE
+                 WHEN state IN ('completed', 'failed', 'expired') THEN notified_at_ms
+                 ELSE NULL
+             END,
+             progress_at_ms = updated_at_ms;
+         CREATE INDEX IF NOT EXISTS idx_watches_notice ON watches (notice);
+         COMMIT;",
+        expire = fleet_core::watch::DEFAULT_EXPIRE_SECS,
+    ))?;
+    Ok(())
+}
+
+const WATCH_COLUMNS: &str = "id, kind, target, repo, session_id, state, detail, created_at_ms, \
+    updated_at_ms, notified_at_ms, stall_after_secs, notice, progress_mark, progress_at_ms, \
+    expire_after_secs";
+
+fn secs_to_sql(secs: u64) -> i64 {
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+fn sql_to_secs(raw: i64) -> u64 {
+    u64::try_from(raw.max(1)).unwrap_or(1)
 }
 
 fn row_to_watch(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WatchRecord, StoreError>> {
     let kind_raw: String = row.get(1)?;
     let state_raw: String = row.get(5)?;
-    let stall_raw: i64 = row.get(10)?;
+    let notified_at_ms: Option<i64> = row.get(9)?;
+    let notice_raw: String = row.get(11)?;
+    let corrupt = |e: WatchError| StoreError::CorruptState(e.to_string());
     let parsed = (|| -> Result<WatchRecord, StoreError> {
-        let kind: WatchKind = kind_raw
-            .parse()
-            .map_err(|e: WatchError| StoreError::CorruptState(e.to_string()))?;
-        let state: WatchState = state_raw
-            .parse()
-            .map_err(|e: WatchError| StoreError::CorruptState(e.to_string()))?;
-        Ok(WatchRecord {
+        let record = WatchRecord {
             id: row.get(0)?,
-            kind,
+            kind: kind_raw.parse().map_err(corrupt)?,
             target: row.get(2)?,
             repo: row.get(3)?,
             session_id: row.get(4)?,
-            state,
+            state: state_raw.parse().map_err(corrupt)?,
+            notice: WatchNotice::from_parts(&notice_raw, notified_at_ms).map_err(corrupt)?,
             detail: row.get(6)?,
+            progress_mark: row.get(12)?,
             created_at_ms: row.get(7)?,
             updated_at_ms: row.get(8)?,
-            notified_at_ms: row.get(9)?,
-            stall_after_secs: u64::try_from(stall_raw.max(1)).unwrap_or(180),
-        })
+            progress_at_ms: row.get(13)?,
+            stall_after_secs: sql_to_secs(row.get(10)?),
+            expire_after_secs: sql_to_secs(row.get(14)?),
+        };
+        record.validate().map_err(corrupt)?;
+        Ok(record)
     })();
     Ok(parsed)
 }
@@ -1327,6 +1363,63 @@ mod tests {
     use fleet_core::scheduler::{SizingVerdict, recommend_sizing};
 
     use super::*;
+
+    /// Rows copied from the live `~/.local/state/fleet/fleet.db` before the notice migration.
+    #[test]
+    fn legacy_watch_rows_migrate_to_explicit_notice() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fleet.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE watches (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, repo TEXT,
+                    session_id TEXT NOT NULL, state TEXT NOT NULL, detail TEXT,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    notified_at_ms INTEGER, stall_after_secs INTEGER NOT NULL DEFAULT 180);
+                 INSERT INTO watches VALUES ('w-gh-run-1796784770365-2009994', 'gh-run',
+                    '48216549977', 'acme-org/platform', 't6hm', 'stalled',
+                    'no progress for 180s', 1796784770365, 1796784955830, 1796784955830, 180);
+                 INSERT INTO watches VALUES ('w-gh-run-1796583430508-1849634', 'gh-run',
+                    '47688304174', NULL, 't633', 'cancelled', 'cancelled', 1796583430508,
+                    1796583635163, NULL, 600);
+                 INSERT INTO watches VALUES ('w-done-unnotified', 'gh-run', '1', NULL, 't1',
+                    'completed', 'conclusion=success', 10, 20, NULL, 180);",
+            )?;
+        }
+        for _ in 0..2 {
+            let store = FleetStore::open(&path)?;
+            let stalled = store
+                .get_watch("w-gh-run-1796784770365-2009994")?
+                .ok_or("missing stalled row")?;
+            assert_eq!(stalled.state, WatchState::Expired);
+            assert_eq!(
+                stalled.notice,
+                WatchNotice::Delivered {
+                    at_ms: 1_796_784_955_830
+                }
+            );
+            assert_eq!(stalled.progress_at_ms, 1_796_784_955_830);
+            let cancelled = store
+                .get_watch("w-gh-run-1796583430508-1849634")?
+                .ok_or("missing cancelled row")?;
+            assert_eq!(
+                (cancelled.state, cancelled.notice),
+                (WatchState::Cancelled, WatchNotice::NotDue)
+            );
+            assert!(
+                store.list_watches(true)?.is_empty(),
+                "no legacy row reopens"
+            );
+            let pending: Vec<String> = store
+                .list_pending_notice_watches()?
+                .into_iter()
+                .map(|w| w.id)
+                .collect();
+            assert_eq!(pending, vec!["w-done-unnotified".to_owned()]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn sqlite_enforces_attempt_fencing_across_reopen() -> Result<(), Box<dyn std::error::Error>> {

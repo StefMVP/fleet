@@ -2010,8 +2010,8 @@ pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()
         }
         for ev in watch_engine.poll_once(&mut store)? {
             println!(
-                "Watch {} -> {} (session={} woke={} label_cleared={})",
-                ev.watch_id, ev.state, ev.session_id, ev.woke, ev.label_cleared
+                "Watch {} -> {} (session={} notice={} label_cleared={})",
+                ev.watch_id, ev.state, ev.session_id, ev.notice, ev.label_cleared
             );
         }
         match child_wake.poll_once(host.as_ref(), SystemClock.now_ms()) {

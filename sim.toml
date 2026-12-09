@@ -99,4 +99,6 @@ timeout = 90
 mutants = [
     "tests/sim_mutants/watch-no-wake.patch",
     "tests/sim_mutants/watch-skip-label-clear.patch",
+    "tests/sim_mutants/watch-stall-terminal.patch",
+    "tests/sim_mutants/watch-skip-stalled-poll.patch",
 ]

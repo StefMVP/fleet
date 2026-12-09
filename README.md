@@ -14,7 +14,7 @@ Turn the spare machines on your desk into one cluster. fleet runs coding agents,
 - **Checks you can trust.** `fleet gate` runs your repository's checks in tiers, skips what did not change, and stops at the first failure.
 - **Work that fleet did not start still counts.** `fleet lease` holds CPU and memory for other work, so the scheduler does not pile more on top.
 - **The same tools on every box.** `fleet env check` and `fleet env sync` keep tools and assets the same on each host.
-- **No polling.** `fleet watch` waits for a GitHub run, a landing or a job, then wakes your agent session.
+- **No polling.** `fleet watch` waits for a GitHub run, a landing or a job, then wakes your agent session. A stall sends a warning wake and the watch keeps going until the final wake.
 - **See the whole cluster.** `fleet top` shows host health and the bottleneck. `fleet sizing` shows how big each kind of job really is.
 
 ## Architecture

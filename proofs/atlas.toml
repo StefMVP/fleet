@@ -47,9 +47,11 @@ safe = "watch-lifecycle/safe.cfg"
 unsafe = [
   "watch-lifecycle/unsafe-double-wake.cfg",
   "watch-lifecycle/unsafe-stale-label.cfg",
+  "watch-lifecycle/unsafe-stall-terminal.cfg",
+  "watch-lifecycle/unsafe-skip-stalled-poll.cfg",
 ]
 sources = [
-  { path = "crates/fleet-core/src/watch.rs", sha256 = "a6f91dbc2620e1469437e7d9f3ff2aa8aa23bb6a65c3eeb167c1e82cd0de0de0" },
+  { path = "crates/fleet-core/src/watch.rs", sha256 = "8ef554e2b187064fe45b15ca2899e07ee6f8c6a2366067cad1b19b5947abcc9d" },
 ]
 
 [[model]]
