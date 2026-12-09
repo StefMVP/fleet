@@ -17,3 +17,9 @@ tier = "land"
 inputs = ["proofs/**", "scripts/run-tlc-proofs.sh"]
 run = "if [ \"${FLEET_SKIP_TLC:-0}\" = \"1\" ]; then exit 0; fi; bash scripts/run-tlc-proofs.sh"
 cost_hint_s = 20
+
+[check.shellcheck]
+tier = "pre-submit"
+inputs = ["**/*.sh"]
+run = "git ls-files -z '*.sh' | xargs -0 -r shellcheck"
+cost_hint_s = 2
