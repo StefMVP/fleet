@@ -1,0 +1,13 @@
+diff --git i/crates/fleet-core/src/watch.rs w/crates/fleet-core/src/watch.rs
+index 76959db..be00100 100644
+--- i/crates/fleet-core/src/watch.rs
++++ w/crates/fleet-core/src/watch.rs
+@@ -105,7 +105,7 @@ impl WatchState {
+ 
+     /// Open watches are still polled and keep the session's `waiting=` label.
+     pub const fn is_open(self) -> bool {
+-        matches!(self, Self::Active | Self::Stalled)
++        matches!(self, Self::Active)
+     }
+ 
+     pub const fn is_terminal(self) -> bool {

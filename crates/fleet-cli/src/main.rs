@@ -539,17 +539,25 @@ fn dispatch_gate(command: GateCommands) -> Result<()> {
 #[derive(Debug, Subcommand)]
 enum WatchCommands {
     /// Register an external wait (`gh-run`, `land`, `job`) and set `waiting=<kind>:<target>` on the session.
+    ///
+    /// The session gets one wake per stall episode (no progress for `--stall-secs`) and one
+    /// final wake (completed, failed, or expired). A stall never ends the watch.
     Add {
         #[arg(long)]
         kind: String,
+        /// gh-run: run ID, `OWNER/REPO:ID`, or the run URL. land: submission ID. job: task or job ID.
         #[arg(long)]
         target: String,
         #[arg(long)]
         repo: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long = "stall-secs", default_value_t = 180)]
-        stall_secs: u64,
+        /// Seconds without progress before a stall wake [default: gh-run 420, land/job 180].
+        #[arg(long = "stall-secs")]
+        stall_secs: Option<u64>,
+        /// Seconds after registration before the watch expires with a final wake [default: 86400].
+        #[arg(long = "expire-secs")]
+        expire_secs: Option<u64>,
         #[arg(long)]
         id: Option<String>,
         #[arg(long)]
@@ -838,6 +846,7 @@ fn dispatch_watch(command: WatchCommands) -> Result<()> {
             repo,
             session,
             stall_secs,
+            expire_secs,
             id,
             json,
         } => watch::cmd_watch_add(watch::WatchAddOpts {
@@ -847,6 +856,7 @@ fn dispatch_watch(command: WatchCommands) -> Result<()> {
             repo,
             session,
             stall_secs,
+            expire_secs,
             json,
         }),
         WatchCommands::Ls { all, json } => watch::cmd_watch_ls(all, json),

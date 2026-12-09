@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use fleet_adapters::clock::{Clock, SystemClock};
-use fleet_core::watch::{WatchKind, WatchRecord};
+use fleet_core::watch::{WatchKind, WatchLimits, WatchRecord};
 use fleet_dispatch::watch::{SystemWatchProbe, WAIT_LABEL_KEY, WatchEngine};
 use fleet_store::FleetStore;
 
@@ -14,7 +14,8 @@ pub(crate) struct WatchAddOpts {
     pub(crate) target: String,
     pub(crate) repo: Option<String>,
     pub(crate) session: Option<String>,
-    pub(crate) stall_secs: u64,
+    pub(crate) stall_secs: Option<u64>,
+    pub(crate) expire_secs: Option<u64>,
     pub(crate) json: bool,
 }
 
@@ -32,6 +33,11 @@ pub(crate) fn cmd_watch_add(opts: WatchAddOpts) -> Result<()> {
         })
         .context("missing --session (and $HC_TERMINAL_ID is not set)")?;
 
+    let defaults = WatchLimits::for_kind(kind);
+    let limits = WatchLimits {
+        stall_after_secs: opts.stall_secs.unwrap_or(defaults.stall_after_secs),
+        expire_after_secs: opts.expire_secs.unwrap_or(defaults.expire_after_secs),
+    };
     let now_ms = SystemClock.now_ms();
     let id = opts
         .id
@@ -39,15 +45,7 @@ pub(crate) fn cmd_watch_add(opts: WatchAddOpts) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("w-{}-{}-{}", kind.as_str(), now_ms, std::process::id()));
 
-    let watch = WatchRecord::new(
-        id,
-        kind,
-        opts.target,
-        opts.repo,
-        session_id,
-        opts.stall_secs,
-        now_ms,
-    )?;
+    let watch = WatchRecord::new(id, kind, opts.target, opts.repo, session_id, limits, now_ms)?;
 
     let cfg = commands::load_config_or_default();
     let host = commands::build_session_host(&cfg)?;
@@ -67,12 +65,14 @@ pub(crate) fn cmd_watch_add(opts: WatchAddOpts) -> Result<()> {
         );
     } else {
         println!(
-            "WATCH {} kind={} target={} session={} stall={}s label={}={} applied={}",
+            "WATCH {} kind={} target={} repo={} session={} stall={}s expire={}s label={}={} applied={}",
             outcome.watch.id,
             outcome.watch.kind,
             outcome.watch.target,
+            outcome.watch.repo.as_deref().unwrap_or("-"),
             outcome.watch.session_id,
             outcome.watch.stall_after_secs,
+            outcome.watch.expire_after_secs,
             WAIT_LABEL_KEY,
             outcome.watch.wait_label_value(),
             outcome.label_applied,
@@ -92,21 +92,20 @@ pub(crate) fn cmd_watch_ls(all: bool, json: bool) -> Result<()> {
             if all {
                 "No watches recorded."
             } else {
-                "No active watches."
+                "No open watches."
             }
         );
     } else {
         for w in &watches {
             println!(
-                "{}\t{}\t{}:{}\tsession={}\trepo={}\tnotified={}\tdetail={}",
+                "{}\t{}\t{}:{}\tsession={}\trepo={}\tnotice={}\tdetail={}",
                 w.id,
                 w.state,
                 w.kind,
                 w.target,
                 w.session_id,
                 w.repo.as_deref().unwrap_or("-"),
-                w.notified_at_ms
-                    .map_or_else(|| "-".to_owned(), |ts| ts.to_string()),
+                w.notice,
                 w.detail.as_deref().unwrap_or("-"),
             );
         }

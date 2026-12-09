@@ -54,6 +54,8 @@ run_tlc "$ROOT/proofs/session-attach/SessionAttachment.tla" "$ROOT/proofs/sessio
 run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/safe.cfg" pass
 run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/unsafe-double-wake.cfg" fail
 run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/unsafe-stale-label.cfg" fail
+run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/unsafe-stall-terminal.cfg" fail
+run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-lifecycle/unsafe-skip-stalled-poll.cfg" fail
 
 run_tlc "$ROOT/proofs/scheduler-admission/SchedulerAdmission.tla" "$ROOT/proofs/scheduler-admission/safe.cfg" pass
 run_tlc "$ROOT/proofs/scheduler-admission/SchedulerAdmission.tla" "$ROOT/proofs/scheduler-admission/unsafe-skip-cap.cfg" fail

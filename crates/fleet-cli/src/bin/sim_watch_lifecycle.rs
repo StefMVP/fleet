@@ -8,9 +8,12 @@ use std::sync::Mutex;
 use fleet_adapters::clock::{Clock, SimClock};
 use fleet_adapters::session_host::{CreateSessionRequest, SessionHost, SimSessionHost};
 use fleet_core::signals::FleetSignal;
-use fleet_core::watch::{WatchKind, WatchRecord, WatchState};
+use fleet_core::watch::{WatchKind, WatchLimits, WatchNotice, WatchRecord, WatchState};
 use fleet_dispatch::watch::{WAIT_LABEL_KEY, WatchEngine, WatchProbe, WatchProbeResult};
 use fleet_store::FleetStore;
+
+/// Largest clock step between two sim ticks.
+const MAX_TICK_MS: i64 = 35_000;
 
 struct Lcg(u64);
 
@@ -38,9 +41,34 @@ fn emit(event: &serde_json::Value) {
     }
 }
 
+/// Ground truth of one external target. `Succeeded` and `Failed` are sticky, like real runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetTruth {
+    Running { progress: u32 },
+    Unreachable { progress: u32 },
+    Succeeded { at_ms: i64 },
+    Failed { at_ms: i64 },
+}
+
+impl TargetTruth {
+    const fn finished_at(self) -> Option<i64> {
+        match self {
+            Self::Succeeded { at_ms } | Self::Failed { at_ms } => Some(at_ms),
+            Self::Running { .. } | Self::Unreachable { .. } => None,
+        }
+    }
+
+    const fn progress(self) -> u32 {
+        match self {
+            Self::Running { progress } | Self::Unreachable { progress } => progress,
+            Self::Succeeded { .. } | Self::Failed { .. } => 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SimProbeState {
-    outcomes: BTreeMap<String, WatchProbeResult>,
+    truth: BTreeMap<String, TargetTruth>,
     probe_times_by_epoch: BTreeMap<(u32, String), Vec<i64>>,
     daemon_epoch: u32,
 }
@@ -56,16 +84,32 @@ impl<'a> SimWatchProbe<'a> {
         Self {
             clock,
             state: Mutex::new(SimProbeState {
-                outcomes: BTreeMap::new(),
+                truth: BTreeMap::new(),
                 probe_times_by_epoch: BTreeMap::new(),
                 daemon_epoch: 0,
             }),
         }
     }
 
-    fn set_outcome(&self, id: &str, outcome: WatchProbeResult) {
+    fn truth(&self, id: &str) -> TargetTruth {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.truth.get(id).copied())
+            .unwrap_or(TargetTruth::Running { progress: 0 })
+    }
+
+    /// Applies a target change; finished targets never change again.
+    fn set_truth(&self, id: &str, next: TargetTruth) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.outcomes.insert(id.to_owned(), outcome);
+            let cur = guard
+                .truth
+                .get(id)
+                .copied()
+                .unwrap_or(TargetTruth::Running { progress: 0 });
+            if cur.finished_at().is_none() {
+                guard.truth.insert(id.to_owned(), next);
+            }
         }
     }
 
@@ -105,15 +149,103 @@ impl WatchProbe for SimWatchProbe<'_> {
             .entry((epoch, watch.id.clone()))
             .or_default()
             .push(now);
-        guard
-            .outcomes
+        match guard
+            .truth
             .get(&watch.id)
-            .cloned()
-            .unwrap_or(WatchProbeResult::Pending {
-                detail: Some("in-progress".to_owned()),
-                progress_changed: false,
-            })
+            .copied()
+            .unwrap_or(TargetTruth::Running { progress: 0 })
+        {
+            TargetTruth::Running { progress } => WatchProbeResult::Pending {
+                mark: format!("p{progress}"),
+                detail: Some(format!("running p{progress}")),
+            },
+            TargetTruth::Unreachable { .. } => WatchProbeResult::ProbeError("transient".to_owned()),
+            TargetTruth::Succeeded { .. } => WatchProbeResult::Completed {
+                detail: Some("ok".to_owned()),
+            },
+            TargetTruth::Failed { .. } => WatchProbeResult::Failed {
+                detail: Some("exit=1".to_owned()),
+            },
+        }
     }
+}
+
+/// Counts wakes per watch: (terminal wakes, stall wakes, duplicate event ids).
+fn count_wakes(
+    signals: &[(String, FleetSignal)],
+) -> (
+    BTreeMap<String, usize>,
+    BTreeMap<String, usize>,
+    Vec<String>,
+) {
+    let mut terminal: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stalls: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, sig) in signals {
+        if let FleetSignal::EventWake { event_id, .. } = sig
+            && let Some(rest) = event_id.strip_prefix("watch:")
+        {
+            *seen.entry(event_id.clone()).or_insert(0) += 1;
+            if let Some((wid, _)) = rest.split_once(":stalled:") {
+                *stalls.entry(wid.to_owned()).or_insert(0) += 1;
+            } else if let Some((wid, _)) = rest.rsplit_once(':') {
+                *terminal.entry(wid.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    let dups = seen
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(id, _)| id)
+        .collect();
+    (terminal, stalls, dups)
+}
+
+fn violation(name: &str, tick: u32, extra: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"event": "invariant", "name": name, "tick": tick, "detail": extra})
+}
+
+fn check_watch(
+    w: &WatchRecord,
+    truth: TargetTruth,
+    terminal_wakes: usize,
+    now: i64,
+    tick: u32,
+) -> Result<(), serde_json::Value> {
+    let ctx = serde_json::json!({"watch_id": w.id, "state": w.state, "notice": w.notice});
+    if terminal_wakes > 1 {
+        return Err(violation("duplicate_terminal_wake", tick, &ctx));
+    }
+    if w.state.is_terminal() && w.state.owes_wake() {
+        let delivered = matches!(w.notice, WatchNotice::Delivered { .. });
+        if !delivered || terminal_wakes != 1 {
+            return Err(violation("missing_wake_on_terminal", tick, &ctx));
+        }
+    }
+    if w.state == WatchState::Cancelled && terminal_wakes != 0 {
+        return Err(violation("cancelled_watch_sent_wake", tick, &ctx));
+    }
+    if w.state == WatchState::Expired {
+        let limit_ms = i64::try_from(w.expire_after_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        if w.updated_at_ms.saturating_sub(w.created_at_ms) < limit_ms {
+            return Err(violation("expired_before_deadline", tick, &ctx));
+        }
+    }
+    // A finished target must reach a terminal state within one poll interval plus one tick,
+    // whatever stall wakes came before.
+    if let Some(finished) = truth.finished_at()
+        && !matches!(
+            w.state,
+            WatchState::Completed
+                | WatchState::Failed
+                | WatchState::Expired
+                | WatchState::Cancelled
+        )
+        && now.saturating_sub(finished) > w.kind.poll_interval_ms() + MAX_TICK_MS
+    {
+        return Err(violation("outcome_lost_after_stall", tick, &ctx));
+    }
+    Ok(())
 }
 
 fn check_invariants(
@@ -121,79 +253,68 @@ fn check_invariants(
     host: &SimSessionHost,
     probe: &SimWatchProbe<'_>,
     sessions: &[String],
+    now: i64,
     tick: u32,
 ) -> Result<(), serde_json::Value> {
     if let Some((wid, delta)) = probe.gh_cadence_violation(store) {
-        return Err(serde_json::json!({
-            "event": "invariant",
-            "name": "gh_run_poll_cadence_violated",
-            "tick": tick,
-            "watch_id": wid,
-            "delta_ms": delta,
-        }));
+        return Err(violation(
+            "gh_run_poll_cadence_violated",
+            tick,
+            &serde_json::json!({"watch_id": wid, "delta_ms": delta}),
+        ));
     }
-
     let Ok(signals) = host.delivered_signals() else {
-        return Err(serde_json::json!({"event": "invariant", "name": "host_signals_unavailable"}));
+        return Err(violation(
+            "host_signals_unavailable",
+            tick,
+            &serde_json::Value::Null,
+        ));
     };
-    let mut wake_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, sig) in &signals {
-        if let FleetSignal::EventWake { event_id, .. } = sig
-            && let Some(wid) = event_id.strip_prefix("watch:")
-        {
-            *wake_counts.entry(wid.to_owned()).or_insert(0) += 1;
-        }
+    let (terminal, _stalls, dups) = count_wakes(&signals);
+    if !dups.is_empty() {
+        return Err(violation(
+            "duplicate_wake_event",
+            tick,
+            &serde_json::json!(dups),
+        ));
     }
-
     let Ok(all_watches) = store.list_watches(false) else {
-        return Err(serde_json::json!({"event": "invariant", "name": "store_list_failed"}));
+        return Err(violation(
+            "store_list_failed",
+            tick,
+            &serde_json::Value::Null,
+        ));
     };
     for w in &all_watches {
-        let wakes = wake_counts.get(&w.id).copied().unwrap_or(0);
-        if wakes > 1 {
-            return Err(serde_json::json!({
-                "event": "invariant",
-                "name": "duplicate_wake_sent",
-                "tick": tick,
-                "watch_id": w.id,
-                "wakes": wakes,
-            }));
-        }
-        if w.state.requires_wake() && (w.notified_at_ms.is_none() || wakes != 1) {
-            return Err(serde_json::json!({
-                "event": "invariant",
-                "name": "missing_wake_on_terminal",
-                "tick": tick,
-                "watch_id": w.id,
-                "state": w.state,
-                "wakes": wakes,
-                "notified": w.notified_at_ms.is_some(),
-            }));
-        }
-        if w.state == WatchState::Cancelled && wakes != 0 {
-            return Err(serde_json::json!({
-                "event": "invariant",
-                "name": "cancelled_watch_sent_wake",
-                "tick": tick,
-                "watch_id": w.id,
-            }));
-        }
+        let wakes = terminal.get(&w.id).copied().unwrap_or(0);
+        check_watch(w, probe.truth(&w.id), wakes, now, tick)?;
     }
-
     for sid in sessions {
-        let active_count = all_watches
+        let open: Vec<String> = all_watches
             .iter()
-            .filter(|w| &w.session_id == sid && w.state.is_active())
-            .count();
+            .filter(|w| &w.session_id == sid && w.state.is_open())
+            .map(WatchRecord::wait_label_value)
+            .collect();
         let label = host.session_label(sid, WAIT_LABEL_KEY).unwrap_or(None);
-        if active_count == 0 && label.is_some() {
-            return Err(serde_json::json!({
-                "event": "invariant",
-                "name": "stale_wait_label_after_terminal",
-                "tick": tick,
-                "session_id": sid,
-                "label": label,
-            }));
+        let pending_terminal = all_watches.iter().any(|w| {
+            &w.session_id == sid && w.state.is_terminal() && w.notice == WatchNotice::Pending
+        });
+        match (&label, open.is_empty()) {
+            (Some(_), true) if !pending_terminal => {
+                return Err(violation(
+                    "stale_wait_label_after_terminal",
+                    tick,
+                    &serde_json::json!({"session_id": sid, "label": label}),
+                ));
+            }
+            (None, false) => {
+                return Err(violation(
+                    "missing_wait_label_while_open",
+                    tick,
+                    &serde_json::json!({"session_id": sid, "open": open}),
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -229,94 +350,155 @@ struct SimWorld<'a> {
     next_watch_seq: u32,
 }
 
+fn register_watch(world: &mut SimWorld<'_>, tick: u32) -> Result<(), serde_json::Value> {
+    world.next_watch_seq += 1;
+    let kind = match world.rng.next_u32(3) {
+        0 => WatchKind::GhRun,
+        1 => WatchKind::Land,
+        _ => WatchKind::Job,
+    };
+    let sid = world.sessions[usize::try_from(world.rng.next_u32(2)).unwrap_or(0)].clone();
+    let wid = format!("w-{}", world.next_watch_seq);
+    let limits = WatchLimits {
+        stall_after_secs: if kind == WatchKind::GhRun { 180 } else { 45 },
+        expire_after_secs: if world.rng.next_u32(4) == 0 {
+            400
+        } else {
+            86_400
+        },
+    };
+    let Ok(rec) = WatchRecord::new(
+        &wid,
+        kind,
+        format!("{}", 1000 + world.next_watch_seq),
+        Some("StefMVP/fleet".to_owned()),
+        &sid,
+        limits,
+        world.clock.now_ms(),
+    ) else {
+        return Err(violation("watch_new_failed", tick, &serde_json::json!(wid)));
+    };
+    if world.engine.register(&mut world.store, rec).is_err() {
+        return Err(violation(
+            "watch_register_failed",
+            tick,
+            &serde_json::json!(wid),
+        ));
+    }
+    Ok(())
+}
+
 fn step_sim_tick(world: &mut SimWorld<'_>, tick: u32) -> Result<(), serde_json::Value> {
     world
         .clock
         .advance_ms(i64::from(10_000 + world.rng.next_u32(25_000)));
+    let now = world.clock.now_ms();
 
     if tick < 28 && world.rng.next_u32(3) == 0 {
-        world.next_watch_seq += 1;
-        let kind = match world.rng.next_u32(3) {
-            0 => WatchKind::GhRun,
-            1 => WatchKind::Land,
-            _ => WatchKind::Job,
-        };
-        let sid = &world.sessions[usize::try_from(world.rng.next_u32(2)).unwrap_or(0)];
-        let wid = format!("w-{}", world.next_watch_seq);
-        let target = format!("t-{}", 1000 + world.next_watch_seq);
-        let stall_secs = if kind == WatchKind::GhRun { 180 } else { 45 };
-        let Ok(rec) = WatchRecord::new(
-            &wid,
-            kind,
-            &target,
-            Some("StefMVP/fleet".to_owned()),
-            sid,
-            stall_secs,
-            world.clock.now_ms(),
-        ) else {
-            return Err(serde_json::json!({"event": "invariant", "name": "watch_new_failed"}));
-        };
-        let expected_label = rec.wait_label_value();
-        let Ok(reg) = world.engine.register(&mut world.store, rec) else {
-            return Err(serde_json::json!({"event": "invariant", "name": "watch_register_failed"}));
-        };
-        if !reg.label_applied
-            || world
-                .host
-                .session_label(sid, WAIT_LABEL_KEY)
-                .unwrap_or(None)
-                != Some(expected_label)
-        {
-            return Err(serde_json::json!({
-                "event": "invariant",
-                "name": "missing_wait_label_on_active",
-                "tick": tick,
-                "watch_id": wid,
-            }));
-        }
+        register_watch(world, tick)?;
     }
 
-    let active = world.store.list_watches(true).unwrap_or_default();
-    for w in &active {
-        match world.rng.next_u32(6) {
-            0 => world.probe.set_outcome(
-                &w.id,
-                WatchProbeResult::Completed {
-                    detail: Some("ok".to_owned()),
-                },
-            ),
-            1 => world.probe.set_outcome(
-                &w.id,
-                WatchProbeResult::Failed {
-                    detail: Some("exit=1".to_owned()),
-                },
-            ),
-            2 => world
+    for w in world.store.list_watches(true).unwrap_or_default() {
+        let progress = world.probe.truth(&w.id).progress();
+        match world.rng.next_u32(30) {
+            0 => world
                 .probe
-                .set_outcome(&w.id, WatchProbeResult::ProbeError("transient".to_owned())),
-            3 => {
+                .set_truth(&w.id, TargetTruth::Succeeded { at_ms: now }),
+            1 => world
+                .probe
+                .set_truth(&w.id, TargetTruth::Failed { at_ms: now }),
+            2..=5 => world
+                .probe
+                .set_truth(&w.id, TargetTruth::Unreachable { progress }),
+            6 => {
                 let _ = world.engine.cancel(&mut world.store, &w.id);
             }
-            _ => world.probe.set_outcome(
+            7..=11 => world.probe.set_truth(
                 &w.id,
-                WatchProbeResult::Pending {
-                    detail: Some("running".to_owned()),
-                    progress_changed: false,
+                TargetTruth::Running {
+                    progress: progress + 1,
                 },
             ),
+            // Silent ticks: no progress, so stalls happen.
+            _ => world
+                .probe
+                .set_truth(&w.id, TargetTruth::Running { progress }),
         }
     }
 
     if world.engine.poll_once(&mut world.store).is_err() {
-        return Err(serde_json::json!({"event": "invariant", "name": "poll_once_failed"}));
+        return Err(violation(
+            "poll_once_failed",
+            tick,
+            &serde_json::Value::Null,
+        ));
     }
-    check_invariants(&world.store, world.host, world.probe, &world.sessions, tick)?;
-    emit(&serde_json::json!({
-        "event": "tick",
-        "tick": tick,
-        "now_ms": world.clock.now_ms(),
-    }));
+    check_invariants(
+        &world.store,
+        world.host,
+        world.probe,
+        &world.sessions,
+        world.clock.now_ms(),
+        tick,
+    )?;
+    emit(&serde_json::json!({"event": "tick", "tick": tick, "now_ms": world.clock.now_ms()}));
     Ok(())
+}
+
+/// Finishes every still-running target and checks that each open watch converges.
+fn final_drain(world: &mut SimWorld<'_>) -> Result<serde_json::Value, serde_json::Value> {
+    let ids: Vec<String> = world
+        .store
+        .list_watches(false)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    let now = world.clock.now_ms();
+    for id in &ids {
+        world
+            .probe
+            .set_truth(id, TargetTruth::Succeeded { at_ms: now });
+    }
+    for _ in 0..3 {
+        world
+            .clock
+            .advance_ms(WatchKind::GhRun.poll_interval_ms() + 5_000);
+        if world.engine.poll_once(&mut world.store).is_err() {
+            return Err(violation(
+                "final_poll_failed",
+                999,
+                &serde_json::Value::Null,
+            ));
+        }
+    }
+    check_invariants(
+        &world.store,
+        world.host,
+        world.probe,
+        &world.sessions,
+        world.clock.now_ms(),
+        999,
+    )?;
+    let watches = world.store.list_watches(false).unwrap_or_default();
+    if let Some(open) = watches.iter().find(|w| !w.state.is_terminal()) {
+        return Err(violation(
+            "watch_open_after_drain",
+            999,
+            &serde_json::json!({"watch_id": open.id, "state": open.state}),
+        ));
+    }
+    let signals = world.host.delivered_signals().unwrap_or_default();
+    let (_, stalls, _) = count_wakes(&signals);
+    let mut by_state: BTreeMap<&str, usize> = BTreeMap::new();
+    for w in &watches {
+        *by_state.entry(w.state.as_str()).or_insert(0) += 1;
+    }
+    Ok(serde_json::json!({
+        "watches": watches.len(),
+        "by_state": by_state,
+        "stall_wakes": stalls.values().sum::<usize>(),
+    }))
 }
 
 fn main() -> ExitCode {
@@ -361,31 +543,20 @@ fn main() -> ExitCode {
         }
     }
 
-    // Drain any remaining active watches to completion and verify full final convergence.
-    for w in world.store.list_watches(true).unwrap_or_default() {
-        world.probe.set_outcome(
-            &w.id,
-            WatchProbeResult::Completed {
-                detail: Some("final-drain".to_owned()),
-            },
-        );
+    match final_drain(&mut world) {
+        Ok(summary) => {
+            emit(&serde_json::json!({
+                "event": "complete",
+                "seed": seed,
+                "watches_created": world.next_watch_seq,
+                "summary": summary,
+                "ok": true
+            }));
+            ExitCode::SUCCESS
+        }
+        Err(inv) => {
+            emit(&inv);
+            ExitCode::from(1)
+        }
     }
-    world.clock.advance_ms(65_000);
-    if world.engine.poll_once(&mut world.store).is_err() {
-        emit(&serde_json::json!({"event": "invariant", "name": "final_poll_failed"}));
-        return ExitCode::from(1);
-    }
-    if let Err(inv) = check_invariants(&world.store, world.host, world.probe, &world.sessions, 999)
-    {
-        emit(&inv);
-        return ExitCode::from(1);
-    }
-
-    emit(&serde_json::json!({
-        "event": "complete",
-        "seed": seed,
-        "watches_created": world.next_watch_seq,
-        "ok": true
-    }));
-    ExitCode::SUCCESS
 }

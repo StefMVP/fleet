@@ -1,0 +1,13 @@
+diff --git i/crates/fleet-core/src/watch.rs w/crates/fleet-core/src/watch.rs
+index 76959db..8c344d8 100644
+--- i/crates/fleet-core/src/watch.rs
++++ w/crates/fleet-core/src/watch.rs
+@@ -412,7 +412,7 @@ impl WatchRecord {
+     }
+ 
+     pub fn is_poll_due(&self, last_polled_ms: Option<i64>, now_ms: i64) -> bool {
+-        if !self.state.is_open() {
++        if self.state != WatchState::Active {
+             return false;
+         }
+         match last_polled_ms {
