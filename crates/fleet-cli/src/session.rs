@@ -15,7 +15,7 @@ use fleet_adapters::workspace_trust::{TrustEnv, prepare_workspace_trust};
 use fleet_core::config::FleetConfig;
 use fleet_core::owner::{OwnerPolicy, PaneContext};
 use fleet_core::paths::expand_tilde;
-use fleet_core::state::JobRecord;
+use fleet_core::state::{JobRecord, JobState};
 use fleet_dispatch::worktree;
 use fleet_store::FleetStore;
 
@@ -932,11 +932,73 @@ fn select_close_targets(
     Ok(selected)
 }
 
+/// Why `fleet close --done` keeps a done child open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeepReason {
+    /// The session has `fleet.keep_open=1`.
+    KeepOpenLabel,
+    /// The child's ledger job is not delivered or dropped: the lead has not accepted it.
+    OpenLedgerJob { job_id: String, state: JobState },
+}
+
+impl std::fmt::Display for KeepReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeepOpenLabel => write!(f, "{KEEP_OPEN_LABEL_KEY}=1"),
+            Self::OpenLedgerJob { job_id, state } => {
+                write!(f, "ledger job {job_id} is {state:?}, not delivered")
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CloseOutcome {
+    pub(crate) closed: Vec<SessionInfo>,
+    pub(crate) kept: Vec<(SessionInfo, KeepReason)>,
+}
+
+/// `--done` without `--force` closes only accepted children. A child named explicitly
+/// (`fleet close <T> --done`) is closed regardless.
+fn partition_done_targets(
+    host: &dyn SessionHost,
+    opts: &CloseOpts,
+    targets: Vec<SessionInfo>,
+    open_jobs: &[JobRecord],
+) -> CloseOutcome {
+    let explicit: BTreeSet<&str> = opts.terminals.iter().map(String::as_str).collect();
+    let job_by_session: BTreeMap<&str, &JobRecord> = open_jobs
+        .iter()
+        .filter_map(|j| j.session_id.as_deref().map(|sid| (sid, j)))
+        .collect();
+    let mut outcome = CloseOutcome {
+        closed: Vec::new(),
+        kept: Vec::new(),
+    };
+    for t in targets {
+        if explicit.contains(t.id.as_str()) || explicit.contains(t.label.as_str()) {
+            outcome.closed.push(t);
+        } else if let Some(job) = job_by_session.get(t.id.as_str()) {
+            let reason = KeepReason::OpenLedgerJob {
+                job_id: job.id.clone(),
+                state: job.state,
+            };
+            outcome.kept.push((t, reason));
+        } else if has_keep_open_label(host, &t.id) {
+            outcome.kept.push((t, KeepReason::KeepOpenLabel));
+        } else {
+            outcome.closed.push(t);
+        }
+    }
+    outcome
+}
+
 fn run_close_with_host(
     host: &dyn SessionHost,
     opts: &CloseOpts,
     caller_session: Option<&str>,
-) -> Result<Vec<SessionInfo>> {
+    open_jobs: &[JobRecord],
+) -> Result<CloseOutcome> {
     let resolved_space = match opts.space.as_deref() {
         Some(raw) => {
             let sp = host.resolve_workspace(Some(raw), Path::new("."), caller_session)?;
@@ -948,23 +1010,22 @@ fn run_close_with_host(
         None => None,
     };
     let sessions = host.list_all_sessions()?;
-    let mut targets =
-        select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
-    if opts.done && !opts.force {
-        let explicit: BTreeSet<&str> = opts.terminals.iter().map(String::as_str).collect();
-        targets.retain(|t| {
-            explicit.contains(t.id.as_str())
-                || explicit.contains(t.label.as_str())
-                || !has_keep_open_label(host, &t.id)
-        });
-    }
+    let targets = select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
+    let outcome = if opts.done && !opts.force {
+        partition_done_targets(host, opts, targets, open_jobs)
+    } else {
+        CloseOutcome {
+            closed: targets,
+            kept: Vec::new(),
+        }
+    };
     if !opts.dry_run {
-        for target in &targets {
+        for target in &outcome.closed {
             host.close_session(&target.id)
                 .with_context(|| format!("close session {}", target.id))?;
         }
     }
-    Ok(targets)
+    Ok(outcome)
 }
 
 fn has_keep_open_label(host: &dyn SessionHost, session_id: &str) -> bool {
@@ -1003,17 +1064,34 @@ pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
         .ok()
         .filter(|v| !v.trim().is_empty());
 
-    let targets = run_close_with_host(host.as_ref(), opts, caller.as_deref())?;
+    let open_jobs = FleetStore::open(&commands::default_db_path())?.list_open_jobs()?;
+    let outcome = run_close_with_host(host.as_ref(), opts, caller.as_deref(), &open_jobs)?;
+    let targets = &outcome.closed;
 
     if opts.json {
+        let kept: Vec<serde_json::Value> = outcome
+            .kept
+            .iter()
+            .map(|(s, reason)| serde_json::json!({"id": s.id, "reason": reason.to_string()}))
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "dry_run": opts.dry_run,
                 "closed": targets,
+                "kept": kept,
             }))?
         );
-    } else if targets.is_empty() {
+        return Ok(());
+    }
+    for (s, reason) in &outcome.kept {
+        println!(
+            "Kept {} (name={}): {reason}; deliver or drop it first, or close it by ID",
+            s.id,
+            display_name(s),
+        );
+    }
+    if targets.is_empty() {
         println!("No done child sessions to close.");
     } else {
         let verb = if opts.dry_run {
@@ -1021,7 +1099,7 @@ pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
         } else {
             "Closed"
         };
-        for s in &targets {
+        for s in targets {
             println!(
                 "{verb} {} (status={} parent={} name={})",
                 s.id,
@@ -1246,15 +1324,85 @@ mod tests {
         dry.terminals = vec![child.id.clone()];
         dry.force = true;
         dry.dry_run = true;
-        let planned = run_close_with_host(&host, &dry, Some(&lead.id))?;
+        let planned = run_close_with_host(&host, &dry, Some(&lead.id), &[])?.closed;
         assert_eq!(planned.len(), 1);
         assert_eq!(host.list_sessions()?.len(), 2);
 
         let mut apply = dry;
         apply.dry_run = false;
-        let closed = run_close_with_host(&host, &apply, Some(&lead.id))?;
+        let closed = run_close_with_host(&host, &apply, Some(&lead.id), &[])?.closed;
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].id, child.id);
+        assert_eq!(host.list_sessions()?.len(), 1);
+        Ok(())
+    }
+
+    /// Regression: `fleet close --done` closed two workers whose agent turn had ended while
+    /// their ledger jobs were still Running (not accepted), so they lost their land wakes.
+    #[test]
+    fn close_done_keeps_children_with_open_ledger_jobs() -> Result<(), Box<dyn std::error::Error>> {
+        let host = SimSessionHost::new();
+        let mk = |label: &str, parent: Option<String>| {
+            host.create_session(&CreateSessionRequest {
+                label: label.to_owned(),
+                cwd: PathBuf::from("/work"),
+                workspace_hint: Some("sp1".to_owned()),
+                parent_session: parent,
+                command: vec!["claude".to_owned()],
+                metadata: BTreeMap::new(),
+            })
+        };
+        let lead = mk("lead", None)?;
+        let busy = mk("bay-timer-slim", Some(lead.id.clone()))?;
+        let accepted = mk("deploy-promote", Some(lead.id.clone()))?;
+        for s in [&busy, &accepted] {
+            host.set_session_state(&s.id, AgentStatus::Done, Some(1))?;
+        }
+        let mut store = FleetStore::open_in_memory()?;
+        for (name, sess) in [("bay-timer-slim", &busy), ("deploy-promote", &accepted)] {
+            seed_worker_job(&mut store, name, "/repo", name, &sess.id, None, 1_000)?;
+        }
+        store.transition_job(
+            "deploy-promote",
+            JobState::Delivered,
+            fleet_core::state::AttemptId(1),
+            fleet_core::state::LeaseEpoch(1),
+            Some("/proof.md"),
+            2_000,
+        )?;
+        let open_jobs = store.list_open_jobs()?;
+
+        let mut done = base_opts();
+        done.done = true;
+        done.dry_run = true;
+        // Guard off (no ledger facts): both done children would close.
+        assert_eq!(
+            run_close_with_host(&host, &done, Some(&lead.id), &[])?
+                .closed
+                .len(),
+            2
+        );
+
+        done.dry_run = false;
+        let outcome = run_close_with_host(&host, &done, Some(&lead.id), &open_jobs)?;
+        let closed: Vec<&str> = outcome.closed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(closed, vec![accepted.id.as_str()]);
+        assert_eq!(outcome.kept.len(), 1);
+        assert_eq!(outcome.kept[0].0.id, busy.id);
+        assert_eq!(
+            outcome.kept[0].1,
+            KeepReason::OpenLedgerJob {
+                job_id: "bay-timer-slim".to_owned(),
+                state: JobState::Running,
+            }
+        );
+
+        // Naming the child explicitly still closes it.
+        let mut explicit = base_opts();
+        explicit.done = true;
+        explicit.terminals = vec![busy.id.clone()];
+        let outcome = run_close_with_host(&host, &explicit, Some(&lead.id), &open_jobs)?;
+        assert_eq!(outcome.closed.len(), 1);
         assert_eq!(host.list_sessions()?.len(), 1);
         Ok(())
     }
@@ -1413,7 +1561,7 @@ mod tests {
         let mut opts = base_opts();
         opts.done = true;
         opts.keep_open = vec!["w3-flag".to_owned()];
-        let closed = run_close_with_host(&host, &opts, Some(&lead.id))?;
+        let closed = run_close_with_host(&host, &opts, Some(&lead.id), &[])?.closed;
         let closed_ids: Vec<&str> = closed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(closed_ids, vec![w1.id.as_str()]);
 
