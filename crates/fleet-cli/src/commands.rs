@@ -2271,6 +2271,12 @@ fn probe_entitlements_report(cfg: &FleetConfig) -> serde_json::Value {
     let mut warnings = Vec::new();
     let mut identity_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
+    let mut probed_accounts: Vec<(
+        String,
+        String,
+        bool,
+        fleet_core::entitlement::ClientEntitlementSnapshot,
+    )> = Vec::new();
     for (acct_name, acct_cfg) in &cfg.workers.accounts {
         let client_id = match acct_cfg.client {
             fleet_core::config::ClientKind::Codex => "codex",
@@ -2288,8 +2294,28 @@ fn probe_entitlements_report(cfg: &FleetConfig) -> serde_json::Value {
                 .or_default()
                 .push(acct_name.clone());
         }
+        probed_accounts.push((
+            acct_name.clone(),
+            client_id.to_owned(),
+            acct_cfg.enabled,
+            snap,
+        ));
+    }
+
+    let candidates: Vec<_> = probed_accounts
+        .iter()
+        .map(|(_, _, _, snap)| fleet_core::entitlement::LaunchCandidate {
+            snapshot: snap.clone(),
+            resolved_model: None,
+            resolved_effort: None,
+        })
+        .collect();
+    let reconciled = fleet_core::entitlement::reconcile_shared_identities(&candidates);
+
+    for ((acct_name, client_id, enabled, _), cand) in probed_accounts.into_iter().zip(reconciled) {
+        let snap = cand.snapshot;
         let eligibility = evaluate_entitlement(&snap, None, &ApiOptIn::Disallowed);
-        if acct_cfg.enabled
+        if enabled
             && snap.billing != fleet_core::config::BillingMode::ApiKey
             && let AccountEligibility::Blocked { ref reason } = eligibility
         {

@@ -1395,15 +1395,22 @@ fi
     )?;
 
     let fake_home = dir.path().join("home");
+    let fake_bin = dir.path().join("bin");
     std::fs::create_dir_all(fake_home.join(".gemini/antigravity-cli"))?;
+    std::fs::create_dir_all(&fake_bin)?;
     std::fs::write(
         fake_home.join(".gemini/antigravity-cli/settings.json"),
         "{}",
     )?;
+    let fake_agy = fake_bin.join("agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755))?;
+    let test_path = format!("{}:/usr/bin:/bin", fake_bin.display());
 
     // 1. Spawn worker WITHOUT `--repo` or `--branch`.
     let spawn = Command::new(bin)
         .env("HOME", &fake_home)
+        .env("PATH", &test_path)
         .env("FLEET_CONFIG", &cfg_path)
         .env("FLEET_STATE_DIR", &state_dir)
         .env("FLEET_DB", &db_path)
@@ -1627,7 +1634,7 @@ fn cli_spawn_and_doctor_enforce_entitlement_subscription_only_fallback()
 
     std::fs::write(
         codex1.join("auth.json"),
-        serde_json::json!({"auth_mode": "chatgpt", "tokens": {"id_token": free_jwt, "access_token": free_jwt, "refresh_token": "r"}}).to_string(),
+        serde_json::json!({"auth_mode": "chatgpt", "last_refresh": "2026-12-09T05:48:27Z", "tokens": {"id_token": free_jwt, "access_token": free_jwt, "refresh_token": "r"}}).to_string(),
     )?;
     std::fs::write(
         codex1.join("models_cache.json"),
@@ -1637,12 +1644,13 @@ fn cli_spawn_and_doctor_enforce_entitlement_subscription_only_fallback()
 
     std::fs::write(
         codex2.join("auth.json"),
-        serde_json::json!({"auth_mode": "chatgpt", "tokens": {"id_token": pro_jwt, "access_token": pro_jwt, "refresh_token": "r"}}).to_string(),
+        serde_json::json!({"auth_mode": "chatgpt", "last_refresh": "2026-12-05T05:48:27Z", "tokens": {"id_token": pro_jwt, "access_token": pro_jwt, "refresh_token": "r"}}).to_string(),
     )?;
     std::fs::write(
         codex2.join("models_cache.json"),
         serde_json::json!({"models": [{"slug": "gpt-6.2-astra"}]}).to_string(),
     )?;
+    std::fs::write(codex2.join("config.toml"), "model = \"gpt-6.2-astra\"\n")?;
 
     std::fs::write(
         codex_api.join("auth.json"),
@@ -1794,5 +1802,14 @@ picks.claude = { model = "claude-opus-5-5", effort = "medium" }
             .any(|w| w.contains("free")),
         "expected free-plan warning in {warns:?}"
     );
+    let sub2_doc = doc_json["entitlements"]["accounts"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|row| row["account"] == "sub2"))
+        .ok_or("missing sub2 account in doctor report")?;
+    assert_eq!(
+        sub2_doc["plan"]["tier_kind"], "free",
+        "doctor must reconcile shared identity plan freshness: {sub2_doc}"
+    );
+    assert_eq!(sub2_doc["eligibility"]["status"], "blocked");
     Ok(())
 }

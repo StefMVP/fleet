@@ -22,7 +22,6 @@ description = "Run coding agents and isolated jobs across your machines with hig
 
 [workspace.dependencies]
 anyhow = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
 globset = "0.4"
 rusqlite = { version = "0.41", features = ["bundled"] }
