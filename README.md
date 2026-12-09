@@ -55,6 +55,8 @@ fleet init --write
 fleet doctor
 ```
 
+To update several hosts, run `scripts/deploy.sh`. It builds once, checks that the binary supports the configured session host, installs on each host, restarts `fleet.service` on one host, and rolls back if the daemon does not stay up.
+
 Add a check graph to your repository and run the fast tier:
 
 ```sh
