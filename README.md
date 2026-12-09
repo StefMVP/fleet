@@ -147,7 +147,8 @@ tools = ["git", "cargo"]          # Checked on each host by fleet env check
 
 `fleet gate init` detects the stacks in a repository and selects the presets.
 
-## Verification and security
+<details>
+<summary><b>Verification and security</b></summary>
 
 - **Explicit state machines.** Each job attempt carries an `(attempt, lease_epoch)` fence. A stale worker cannot write progress or proof.
 - **TLA+.** TLC checks 7 specs (21 safe and unsafe configs): dispatch fencing, scheduler admission, drain and rebalance, sandbox cleanup, session attach, watch wakes and lease lifecycle.
@@ -156,6 +157,8 @@ tools = ["git", "cargo"]          # Checked on each host by fleet env check
 - **Safe Rust.** The workspace sets `unsafe_code = "forbid"` and denies `unwrap`, `expect` and `panic` in Clippy.
 - **Supply chain.** `cargo-deny` checks licenses, advisories and sources.
 - **Owner checkouts.** Fleet resolves paths and reads the Git worktree registry before it spawns. It refuses plain folders, foreign repositories and links into owner files.
+
+</details>
 
 ## License
 
