@@ -7,15 +7,18 @@ use anyhow::{Context, Result, bail};
 use fleet_adapters::agent_client::{
     ClientProfile, ClientRegistry, ProfileLaunchRequest, build_profile_launch_argv,
 };
+use fleet_adapters::alert::SystemAlertSink;
 use fleet_adapters::clock::{Clock, SystemClock};
-use fleet_adapters::session_host::{
-    AgentStatus, CreateSessionRequest, SessionHost, SessionInfo, SessionLiveness,
-};
-use fleet_adapters::workspace_trust::{TrustEnv, prepare_workspace_trust};
-use fleet_core::config::FleetConfig;
+use fleet_adapters::entitlement::SystemEntitlementProbe;
+use fleet_adapters::session_host::{AgentStatus, SessionHost, SessionInfo, SessionLiveness};
+use fleet_adapters::workspace_trust::TrustEnv;
+use fleet_core::entitlement::{FallbackMode, FallbackResolution};
 use fleet_core::owner::{OwnerPolicy, PaneContext};
 use fleet_core::paths::expand_tilde;
 use fleet_core::state::{JobRecord, JobState};
+use fleet_dispatch::launch::{
+    CoordinatedSpawnRequest, execute_spawn_with_fallback, preview_launch_resolution,
+};
 use fleet_dispatch::worktree;
 use fleet_store::FleetStore;
 
@@ -35,6 +38,8 @@ pub(crate) struct SpawnOpts {
     pub(crate) cwd: Option<String>,
     pub(crate) space: Option<String>,
     pub(crate) client: Option<String>,
+    pub(crate) account: Option<String>,
+    pub(crate) no_fallback: bool,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) fast: bool,
@@ -188,7 +193,7 @@ pub(crate) fn ensure_parent_report_instruction(
         "{prompt}{sep}When done or blocked, notify the lead immediately:\nhc send {parent} \"<one-line summary> <report path>\""
     ))
 }
-fn load_child_default(
+pub(crate) fn load_child_default(
     client_id: &str,
     configured_path: Option<&str>,
 ) -> (Option<String>, Option<String>) {
@@ -218,35 +223,6 @@ fn load_child_default(
         }
     }
     (None, None)
-}
-
-fn resolve_job_class_pick(
-    cfg: &FleetConfig,
-    explicit_class: Option<&str>,
-    name: &str,
-    client_id: &str,
-) -> (Option<String>, Option<String>) {
-    let class_name = explicit_class.map(str::to_owned).or_else(|| {
-        let lower = name.to_ascii_lowercase();
-        cfg.workers.classes.iter().find_map(|(cname, rule)| {
-            rule.match_words
-                .iter()
-                .any(|w| lower.contains(&w.to_ascii_lowercase()))
-                .then(|| cname.clone())
-        })
-    });
-    let Some(cname) = class_name else {
-        return (None, None);
-    };
-    let Some(rule) = cfg.workers.classes.get(&cname) else {
-        return (None, None);
-    };
-    let Some(pin) = rule.picks.get(client_id) else {
-        return (None, None);
-    };
-    let model = (!pin.model.trim().is_empty()).then(|| pin.model.clone());
-    let effort = (!pin.effort.trim().is_empty()).then(|| pin.effort.clone());
-    (model, effort)
 }
 
 fn pick_client_profile(
@@ -485,44 +461,6 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
     };
     let prompt = ensure_parent_report_instruction(raw_prompt, caller_session.as_deref());
 
-    let (class_model, class_effort) =
-        resolve_job_class_pick(&cfg, opts.job_class.as_deref(), &name, &profile.id);
-    let (default_model, default_effort) =
-        load_child_default(&profile.id, cfg.workers.child_defaults_path.as_deref());
-
-    let model = opts
-        .model
-        .clone()
-        .or(class_model)
-        .or_else(|| profile.default_model.clone())
-        .or(default_model);
-    let effort = opts
-        .effort
-        .clone()
-        .or(class_effort)
-        .or_else(|| profile.default_effort.clone())
-        .or_else(|| {
-            profile
-                .supports_effort()
-                .then_some(default_effort)
-                .flatten()
-        });
-
-    let mut argv = build_profile_launch_argv(
-        &profile,
-        &ProfileLaunchRequest {
-            model: model.clone(),
-            effort: effort.clone(),
-            fast: opts.fast,
-            reason: opts.reason.clone(),
-            prompt,
-            cwd: Some(cwd.clone()),
-        },
-    )?;
-    if !opts.extra_args.is_empty() {
-        argv.extend(opts.extra_args.iter().cloned());
-    }
-
     let trace_id = fleet_core::state::resolve_trace_id();
     let mut metadata = BTreeMap::new();
     match opts.role {
@@ -546,6 +484,40 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         metadata.insert(KEEP_OPEN_LABEL_KEY.to_owned(), "1".to_owned());
     }
 
+    let child_defaults_path = cfg.workers.child_defaults_path.clone();
+    let load_defaults = |cid: &str| load_child_default(cid, child_defaults_path.as_deref());
+    let is_installed = |bin: &str| commands::probe_tool(bin);
+    let fallback_mode = if opts.no_fallback {
+        FallbackMode::FailFastNoFallback
+    } else {
+        FallbackMode::AllowSubscriptionFallback
+    };
+    let coord_req = CoordinatedSpawnRequest {
+        label: name.clone(),
+        cwd: cwd.clone(),
+        workspace_hint: resolved_space.clone(),
+        parent_session: caller_session.clone(),
+        requested_client_id: profile.id.clone(),
+        explicit_account: opts.account.clone(),
+        explicit_model: opts.model.clone(),
+        explicit_effort: opts.effort.clone(),
+        job_class: opts.job_class.clone(),
+        fast: opts.fast,
+        reason: opts.reason.clone(),
+        prompt,
+        extra_args: opts.extra_args.clone(),
+        base_metadata: metadata.clone(),
+        fallback_mode,
+        allow_fallback_clients: cfg.workers.fallback_clients.clone(),
+        trust_base_env: TrustEnv::from_env(),
+        prepare_trust: true,
+        load_child_defaults: &load_defaults,
+        is_client_installed: &is_installed,
+    };
+
+    let probe = SystemEntitlementProbe::from_env();
+    let now_ms = SystemClock.now_ms();
+
     if opts.dry_run {
         #[cfg(feature = "herdr")]
         let spawn_path: Option<String> = if host.name() == "herdr" {
@@ -558,45 +530,83 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         #[cfg(not(feature = "herdr"))]
         let spawn_path: Option<String> = std::env::var("PATH").ok();
 
+        let (resolution, _snaps) =
+            preview_launch_resolution(&cfg, &registry, &probe, &coord_req, now_ms)?;
+        let (eff_profile, argv, env_map, account_out, billing_out) =
+            if let Some(sel) = resolution.selected() {
+                let p = registry.resolve(&sel.client_id)?;
+                let mut cmd = build_profile_launch_argv(
+                    &p,
+                    &ProfileLaunchRequest {
+                        model: sel.model.clone(),
+                        effort: sel.effort.clone(),
+                        fast: opts.fast,
+                        reason: opts.reason.clone(),
+                        prompt: coord_req.prompt.clone(),
+                        cwd: Some(cwd.clone()),
+                    },
+                )?;
+                if !opts.extra_args.is_empty() {
+                    cmd.extend(opts.extra_args.iter().cloned());
+                }
+                (
+                    p,
+                    cmd,
+                    sel.env.clone(),
+                    sel.account.clone(),
+                    Some(sel.billing),
+                )
+            } else {
+                (profile.clone(), Vec::new(), BTreeMap::new(), None, None)
+            };
+
+        let mut dry_metadata = metadata;
+        if !dry_metadata.contains_key("herdr.role") {
+            dry_metadata.insert("fleet.client".to_owned(), eff_profile.id.clone());
+        }
+        if let Some(ref acct) = account_out {
+            dry_metadata.insert("fleet.account".to_owned(), acct.clone());
+        }
+
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "dry_run": true,
                 "host": host.name(),
                 "name": name,
-                "client": profile.id,
-                "trust_strategy": profile.trust_strategy,
+                "client": eff_profile.id,
+                "account": account_out,
+                "billing": billing_out,
+                "trust_strategy": eff_profile.trust_strategy,
                 "workspace": resolved_space,
                 "parent": caller_session,
                 "cwd": cwd,
                 "argv": argv,
+                "env": env_map,
                 "path": spawn_path,
                 "hidden": opts.hidden,
                 "trace_id": trace_id,
-                "metadata": metadata,
+                "metadata": dry_metadata,
+                "resolution": resolution,
             }))?
         );
         return Ok(());
     }
 
-    let trust_prep = prepare_workspace_trust(profile.trust_strategy, &cwd, &TrustEnv::from_env())
-        .with_context(|| {
-        format!(
-            "prepare workspace trust ({:?}) for client '{}' in {}",
-            profile.trust_strategy,
-            profile.id,
-            cwd.display()
-        )
-    })?;
+    let outcome = execute_spawn_with_fallback(
+        &cfg,
+        &registry,
+        &probe,
+        host.as_ref(),
+        &SystemAlertSink,
+        &coord_req,
+        now_ms,
+    )?;
 
-    let created = host.create_session(&CreateSessionRequest {
-        label: name.clone(),
-        cwd: cwd.clone(),
-        workspace_hint: resolved_space.clone(),
-        parent_session: caller_session.clone(),
-        command: argv.clone(),
-        metadata,
-    })?;
+    let created = outcome.session;
+    let selected = outcome.selected;
+    let argv = outcome.argv;
+    let trust_prep = outcome.trust;
 
     if !opts.hidden && !created.is_mounted() {
         bail!(
@@ -635,17 +645,50 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "session": created,
-                "client": profile.id,
+                "client": selected.client_id,
+                "account": selected.account,
+                "billing": selected.billing,
+                "env": selected.env,
                 "trust": trust_prep,
                 "argv": argv,
+                "resolution": outcome.resolution,
+                "runtime_rejections": outcome.runtime_rejections,
                 "open_done_children": open_done_ids,
             }))?
         );
     } else {
+        match &outcome.resolution {
+            FallbackResolution::FallbackSameClient {
+                from_account,
+                reason,
+                ..
+            } => {
+                eprintln!(
+                    "Notice: {} account {} unavailable ({reason}); fell back to subscription account {}",
+                    selected.client_id,
+                    from_account.as_deref().unwrap_or("default"),
+                    selected.account.as_deref().unwrap_or("default"),
+                );
+            }
+            FallbackResolution::FallbackOtherClient {
+                from_client,
+                reason,
+                ..
+            } => {
+                eprintln!(
+                    "Notice: client '{from_client}' unavailable ({reason}); fell back to subscription client '{}' (model={})",
+                    selected.client_id,
+                    selected.model.as_deref().unwrap_or("default"),
+                );
+            }
+            FallbackResolution::Primary { .. }
+            | FallbackResolution::ExplicitApiSelected { .. }
+            | FallbackResolution::Blocked { .. } => {}
+        }
         println!(
             "Spawned {} ({}) -> terminal={} space={} tab={} attachment={} status={}",
             name,
-            profile.id,
+            selected.client_id,
             created.id,
             created.workspace_id().unwrap_or("-"),
             created.tab_id().unwrap_or("-"),
@@ -1303,20 +1346,22 @@ mod tests {
     fn run_close_with_host_respects_dry_run_and_closes_done_children()
     -> Result<(), Box<dyn std::error::Error>> {
         let host = SimSessionHost::new();
-        let lead = host.create_session(&CreateSessionRequest {
+        let lead = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
             label: "lead".to_owned(),
             cwd: PathBuf::from("/work"),
             workspace_hint: Some("sp-taste".to_owned()),
             parent_session: None,
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
-        let child = host.create_session(&CreateSessionRequest {
+        let child = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
             label: "w1-done".to_owned(),
             cwd: PathBuf::from("/work"),
             workspace_hint: Some("sp-taste".to_owned()),
             parent_session: Some(lead.id.clone()),
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
         // FakeSessionHost starts sessions as Working; test explicit --force dry-run vs apply.
@@ -1343,12 +1388,13 @@ mod tests {
     fn close_done_keeps_children_with_open_ledger_jobs() -> Result<(), Box<dyn std::error::Error>> {
         let host = SimSessionHost::new();
         let mk = |label: &str, parent: Option<String>| {
-            host.create_session(&CreateSessionRequest {
+            host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
                 label: label.to_owned(),
                 cwd: PathBuf::from("/work"),
                 workspace_hint: Some("sp1".to_owned()),
                 parent_session: parent,
                 command: vec!["claude".to_owned()],
+                env: BTreeMap::new(),
                 metadata: BTreeMap::new(),
             })
         };
@@ -1519,36 +1565,40 @@ mod tests {
     fn close_done_and_deliver_honor_keep_open_flag_and_label()
     -> Result<(), Box<dyn std::error::Error>> {
         let host = SimSessionHost::new();
-        let lead = host.create_session(&CreateSessionRequest {
+        let lead = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
             label: "lead".to_owned(),
             cwd: PathBuf::from("/work"),
             workspace_hint: Some("sp1".to_owned()),
             parent_session: None,
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
-        let w1 = host.create_session(&CreateSessionRequest {
+        let w1 = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
             label: "w1".to_owned(),
             cwd: PathBuf::from("/work"),
             workspace_hint: Some("sp1".to_owned()),
             parent_session: Some(lead.id.clone()),
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
-        let w2 = host.create_session(&CreateSessionRequest {
+        let w2 = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
             label: "w2-keep".to_owned(),
             cwd: PathBuf::from("/work"),
             workspace_hint: Some("sp1".to_owned()),
             parent_session: Some(lead.id.clone()),
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
-        let w3 = host.create_session(&CreateSessionRequest {
+        let w3 = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
             label: "w3-flag".to_owned(),
             cwd: PathBuf::from("/work"),
             workspace_hint: Some("sp1".to_owned()),
             parent_session: Some(lead.id.clone()),
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
 

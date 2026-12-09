@@ -1345,6 +1345,7 @@ fn cli_broken_pipe_on_stdout_exits_cleanly_without_panic() -> Result<(), Box<dyn
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn cli_worker_spawn_without_repo_seeds_job_and_deliver_succeeds_with_auto_close()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::PermissionsExt;
@@ -1393,8 +1394,16 @@ fi
         ),
     )?;
 
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(fake_home.join(".gemini/antigravity-cli"))?;
+    std::fs::write(
+        fake_home.join(".gemini/antigravity-cli/settings.json"),
+        "{}",
+    )?;
+
     // 1. Spawn worker WITHOUT `--repo` or `--branch`.
     let spawn = Command::new(bin)
+        .env("HOME", &fake_home)
         .env("FLEET_CONFIG", &cfg_path)
         .env("FLEET_STATE_DIR", &state_dir)
         .env("FLEET_DB", &db_path)
@@ -1577,6 +1586,213 @@ max_jobs = 4
     assert_eq!(
         second_json["cached"], true,
         "expected warm check_cache hit when only task_id and FLEET_TRACE_ID changed: {second_json}"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_spawn_and_doctor_enforce_entitlement_subscription_only_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let fake_home = dir.path().join("home");
+    let work = dir.path().join("work");
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&work)?;
+    std::fs::create_dir_all(&bin_dir)?;
+    for tool in ["codex", "claude", "agy", "opencode"] {
+        let p = bin_dir.join(tool);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    // Real Codex free-downgraded account + duplicate-identity second home + API-key toggle account.
+    let codex1 = fake_home.join(".codex");
+    let codex2 = fake_home.join(".codex-second");
+    let codex_api = fake_home.join(".codex-api");
+    let claude_dir = fake_home.join(".claude");
+    std::fs::create_dir_all(&codex1)?;
+    std::fs::create_dir_all(&codex2)?;
+    std::fs::create_dir_all(&codex_api)?;
+    std::fs::create_dir_all(&claude_dir)?;
+
+    // Header: {"alg":"none"} -> eyJhbGciOiJub25lIn0
+    // Free payload: {"exp":1800000000,"https://api.openai.com/auth":{"chatgpt_plan_type":"free","chatgpt_account_id":"shared-acct"}}
+    let free_jwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjE4MDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6ImZyZWUiLCJjaGF0Z3B0X2FjY291bnRfaWQiOiJzaGFyZWQtYWNjdCJ9fQ.sig";
+    // Pro payload sharing the exact same account_id.
+    let pro_jwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjE4MDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBybyIsImNoYXRncHRfYWNjb3VudF9pZCI6InNoYXJlZC1hY2N0In19.sig";
+
+    std::fs::write(
+        codex1.join("auth.json"),
+        serde_json::json!({"auth_mode": "chatgpt", "tokens": {"id_token": free_jwt, "access_token": free_jwt, "refresh_token": "r"}}).to_string(),
+    )?;
+    std::fs::write(
+        codex1.join("models_cache.json"),
+        serde_json::json!({"models": [{"slug": "gpt-6-luna"}]}).to_string(),
+    )?;
+    std::fs::write(codex1.join("config.toml"), "model = \"gpt-6.2-astra\"\n")?;
+
+    std::fs::write(
+        codex2.join("auth.json"),
+        serde_json::json!({"auth_mode": "chatgpt", "tokens": {"id_token": pro_jwt, "access_token": pro_jwt, "refresh_token": "r"}}).to_string(),
+    )?;
+    std::fs::write(
+        codex2.join("models_cache.json"),
+        serde_json::json!({"models": [{"slug": "gpt-6.2-astra"}]}).to_string(),
+    )?;
+
+    std::fs::write(
+        codex_api.join("auth.json"),
+        serde_json::json!({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-promo-test"}).to_string(),
+    )?;
+    std::fs::write(
+        codex_api.join("models_cache.json"),
+        serde_json::json!({"models": [{"slug": "gpt-6.2-astra"}]}).to_string(),
+    )?;
+
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        serde_json::json!({"claudeAiOauth": {"subscriptionType": "max", "expiresAt": 1_890_000_000_000_i64, "refreshToken": "r"}}).to_string(),
+    )?;
+
+    let cfg_path = dir.path().join("fleet.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[owner]
+name = "test"
+
+[session_host]
+adapter = "tmux"
+
+[workers]
+fallback_clients = ["claude"]
+
+[workers.accounts.sub1]
+client = "codex"
+home = "~/.codex"
+billing = "subscription"
+
+[workers.accounts.sub2]
+client = "codex"
+home = "~/.codex-second"
+billing = "subscription"
+
+[workers.accounts.promo-api]
+client = "codex"
+home = "~/.codex-api"
+billing = "api-key"
+
+[workers.classes.diagnosis]
+match = ["reflect"]
+picks.codex = { model = "gpt-6.2-astra", effort = "medium" }
+picks.claude = { model = "claude-opus-5-5", effort = "medium" }
+"#,
+    )?;
+
+    let test_path = format!("{}:/usr/bin:/bin", bin_dir.display());
+
+    // 1. Auto spawn on Codex falls back to Claude subscription (skipping duplicate-identity sub2 and promo-api).
+    let auto_out = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CODEX_HOME")
+        .args([
+            "spawn",
+            "--name",
+            "reflect-check",
+            "--client",
+            "codex",
+            "--model",
+            "gpt-6.2-astra",
+            "--cwd",
+            &work.to_string_lossy(),
+            "--task",
+            "check",
+            "--dry-run",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        auto_out.status.success(),
+        "auto dry-run failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_json: serde_json::Value = serde_json::from_slice(&auto_out.stdout)?;
+    assert_eq!(auto_json["client"], "claude", "auto_json={auto_json}");
+    assert_eq!(auto_json["billing"], "subscription");
+    assert_eq!(auto_json["resolution"]["outcome"], "fallback-other-client");
+
+    // 2. Explicit `--account promo-api` toggle selects the API-key account with CODEX_HOME set.
+    let api_out = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env_remove("CODEX_HOME")
+        .args([
+            "spawn",
+            "--name",
+            "explicit-api",
+            "--client",
+            "codex",
+            "--account",
+            "promo-api",
+            "--model",
+            "gpt-6.2-astra",
+            "--cwd",
+            &work.to_string_lossy(),
+            "--task",
+            "check",
+            "--dry-run",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        api_out.status.success(),
+        "explicit api dry-run failed: {}",
+        String::from_utf8_lossy(&api_out.stderr)
+    );
+    let api_json: serde_json::Value = serde_json::from_slice(&api_out.stdout)?;
+    assert_eq!(api_json["client"], "codex");
+    assert_eq!(api_json["account"], "promo-api");
+    assert_eq!(api_json["billing"], "api-key");
+    assert_eq!(api_json["resolution"]["outcome"], "explicit-api-selected");
+    assert_eq!(
+        api_json["env"]["CODEX_HOME"].as_str(),
+        Some(codex_api.to_string_lossy().as_ref())
+    );
+
+    // 3. `fleet doctor --json` surfaces both the free-plan mismatch and the duplicate provider identity.
+    let doc_out = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("PATH", &test_path)
+        .env("FLEET_CONFIG", &cfg_path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["doctor", "--json"])
+        .output()?;
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout)?;
+    assert_eq!(doc_json["entitlements"]["healthy"], false);
+    let warns = doc_json["entitlements"]["warnings"]
+        .as_array()
+        .ok_or("missing warnings array")?;
+    assert!(
+        warns
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|w| w.contains("duplicate provider identity")),
+        "expected duplicate identity warning in {warns:?}"
+    );
+    assert!(
+        warns
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|w| w.contains("free")),
+        "expected free-plan warning in {warns:?}"
     );
     Ok(())
 }

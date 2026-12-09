@@ -1,12 +1,16 @@
 version = 1
 
 state_paths = [
+    "crates/fleet-core/src/entitlement.rs",
+    "crates/fleet-core/src/quota.rs",
     "crates/fleet-core/src/scheduler.rs",
     "crates/fleet-core/src/state.rs",
     "crates/fleet-core/src/watch.rs",
     "crates/fleet-store/src/lib.rs",
     "crates/fleet-job/src/lib.rs",
+    "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/lib.rs",
+    "crates/fleet-dispatch/src/session_health.rs",
     "crates/fleet-dispatch/src/watch.rs",
     "crates/fleet-scheduler/src/rebalance.rs",
     "crates/fleet-host-herdr/src/lib.rs",
@@ -101,4 +105,30 @@ mutants = [
     "tests/sim_mutants/watch-skip-label-clear.patch",
     "tests/sim_mutants/watch-stall-terminal.patch",
     "tests/sim_mutants/watch-skip-stalled-poll.patch",
+]
+
+[[target]]
+id = "entitlement-fallback"
+cmd = ["cargo", "run", "--quiet", "--bin", "sim_entitlement_fallback", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-core/src/entitlement.rs",
+    "crates/fleet-core/src/quota.rs",
+    "crates/fleet-adapters/src/entitlement.rs",
+    "crates/fleet-adapters/src/agent_client.rs",
+    "crates/fleet-adapters/src/alert.rs",
+    "crates/fleet-adapters/src/session_host.rs",
+    "crates/fleet-dispatch/src/launch.rs",
+    "crates/fleet-dispatch/src/session_health.rs",
+    "crates/fleet-dispatch/src/watch.rs",
+    "crates/fleet-dispatch/src/child_wake.rs",
+    "crates/fleet-cli/src/bin/sim_entitlement_fallback.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/entitlement-allow-api-fallback.patch",
+    "tests/sim_mutants/entitlement-skip-model-check.patch",
+    "tests/sim_mutants/launch-skip-startup-fallback-cleanup.patch",
+    "tests/sim_mutants/watch-wake-unhealthy-session.patch",
+    "tests/sim_mutants/session-health-duplicate-alerts.patch",
 ]

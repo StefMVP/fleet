@@ -13,6 +13,7 @@ use fleet_adapters::session_host::{
     AgentStatus, CreateSessionRequest, SessionAttachment, SessionHost, SessionHostError,
     SessionInfo, SessionLiveness, StartupBlockerKind,
 };
+use fleet_core::entitlement::detect_session_fatal_error;
 use fleet_core::signals::FleetSignal;
 use serde::Deserialize;
 
@@ -354,10 +355,14 @@ impl<R: HerdrRunner> HerdrSessionHost<R> {
                 });
             }
             last_status = parse_agent_status(detail.status.as_ref());
-            if matches!(
-                last_status,
-                AgentStatus::Working | AgentStatus::Idle | AgentStatus::Done
-            ) {
+            if matches!(last_status, AgentStatus::Working | AgentStatus::Done) {
+                break;
+            }
+            if last_status == AgentStatus::Idle {
+                // Allow one settle tick for immediate turn-1 model/auth/quota errors to render.
+                if attempt + 1 < attempts {
+                    self.runner.sleep(self.startup_probe_interval);
+                }
                 break;
             }
             if attempt + 1 < attempts {
@@ -825,11 +830,11 @@ pub fn strip_ansi(raw: &str) -> String {
     out
 }
 
-/// Pure detector for interactive startup dialogs that block unattended agent launches
-/// (e.g. Claude Code's `Quick safety check` / `Yes, I trust this folder` / `No, exit` modal,
-/// or Codex's directory trust confirmation).
+/// Pure detector for interactive startup dialogs and fatal provider/model/auth/quota errors
+/// that block unattended agent launches across Codex, Claude Code, `OpenCode`, and Antigravity.
 pub fn detect_startup_blocker(screen: &str) -> Option<StartupBlockerKind> {
-    let clean = strip_ansi(screen).to_ascii_lowercase();
+    let stripped = strip_ansi(screen);
+    let clean = stripped.to_ascii_lowercase();
     let claude_trust = (clean.contains("quick safety check")
         && clean.contains("trust this folder"))
         || (clean.contains("yes, i trust this folder") && clean.contains("no, exit"))
@@ -837,10 +842,9 @@ pub fn detect_startup_blocker(screen: &str) -> Option<StartupBlockerKind> {
     let codex_trust = clean.contains("do you trust the contents of this directory")
         || (clean.contains("trust this directory") && clean.contains("don't trust"));
     if claude_trust || codex_trust {
-        Some(StartupBlockerKind::WorkspaceTrustPrompt)
-    } else {
-        None
+        return Some(StartupBlockerKind::WorkspaceTrustPrompt);
     }
+    detect_session_fatal_error(&stripped).map(|(kind, _)| StartupBlockerKind::from(kind))
 }
 
 fn screen_excerpt(screen: &str, max_lines: usize) -> String {
@@ -1151,6 +1155,11 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
             {
                 args.push(format!("FLEET_TRACE_ID={trace_id}"));
             }
+            for (k, v) in &req.env {
+                if !k.trim().is_empty() {
+                    args.push(format!("{k}={v}"));
+                }
+            }
         }
         args.extend(req.command.iter().cloned());
 
@@ -1285,6 +1294,11 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
     fn get_label(&self, session_id: &str, key: &str) -> Result<Option<String>, SessionHostError> {
         let detail = self.get_terminal(session_id)?;
         Ok(detail.labels.get(key).cloned())
+    }
+
+    fn read_screen(&self, session_id: &str, lines: usize) -> Result<String, SessionHostError> {
+        let count = lines.max(1).to_string();
+        self.run_core(&["read", session_id, "--lines", &count])
     }
 
     fn attach_orphans(
@@ -1734,6 +1748,7 @@ mod tests {
                 "--prompt-interactive".to_owned(),
                 "check".to_owned(),
             ],
+            env: BTreeMap::new(),
             metadata: BTreeMap::from([("fleet.client".to_owned(), "agy".to_owned())]),
         })?;
         assert!(created.is_attached());
@@ -1823,6 +1838,7 @@ mod tests {
                 "--prompt-interactive".to_owned(),
                 "hi".to_owned(),
             ],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
         assert_eq!(created.agent.as_deref(), Some("agy"));
@@ -1936,6 +1952,24 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            detect_startup_blocker(
+                "■ The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account."
+            ),
+            Some(StartupBlockerKind::ModelNotSupported)
+        );
+        assert_eq!(
+            detect_startup_blocker(
+                "Individual quota reached. Please upgrade your subscription to increase your limits."
+            ),
+            Some(StartupBlockerKind::QuotaExhausted)
+        );
+        assert_eq!(
+            detect_startup_blocker(
+                "Free usage limit reached. Connect a provider or subscribe to OpenCode Go."
+            ),
+            Some(StartupBlockerKind::QuotaExhausted)
+        );
     }
 
     #[test]
@@ -1951,6 +1985,7 @@ mod tests {
             workspace_hint: Some("sp-fleet".to_owned()),
             parent_session: Some("t1".to_owned()),
             command: vec!["claude".to_owned(), "build ui".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::from([("fleet.client".to_owned(), "claude".to_owned())]),
         };
 

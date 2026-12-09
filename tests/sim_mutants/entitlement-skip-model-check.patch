@@ -1,0 +1,32 @@
+diff --git i/crates/fleet-core/src/entitlement.rs w/crates/fleet-core/src/entitlement.rs
+index 619158d..22c914a 100644
+--- i/crates/fleet-core/src/entitlement.rs
++++ w/crates/fleet-core/src/entitlement.rs
+@@ -413,26 +413,7 @@ pub fn evaluate_entitlement(
+     }
+ 
+     match &snap.model_support {
+-        ModelSupport::Known { models } => {
+-            if let Some(model) = effective_model
+-                && !models.iter().any(|avail| avail.eq_ignore_ascii_case(model))
+-            {
+-                let reason = match snap.plan {
+-                    SubscriptionPlan::Free => EligibilityBlockReason::PlanDowngradedToFree {
+-                        model: model.to_owned(),
+-                    },
+-                    SubscriptionPlan::Paid { .. }
+-                    | SubscriptionPlan::ApiKey
+-                    | SubscriptionPlan::Local
+-                    | SubscriptionPlan::Unknown => EligibilityBlockReason::ModelNotSupported {
+-                        model: model.to_owned(),
+-                        available_count: models.len(),
+-                    },
+-                };
+-                return AccountEligibility::Blocked { reason };
+-            }
+-        }
+-        ModelSupport::NotChecked => {}
++        ModelSupport::Known { .. } | ModelSupport::NotChecked => {}
+     }
+ 
+     AccountEligibility::Eligible {

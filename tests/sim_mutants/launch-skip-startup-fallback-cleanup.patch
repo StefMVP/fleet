@@ -1,0 +1,15 @@
+diff --git i/crates/fleet-dispatch/src/launch.rs w/crates/fleet-dispatch/src/launch.rs
+index 55b46f8..22177ba 100644
+--- i/crates/fleet-dispatch/src/launch.rs
++++ w/crates/fleet-dispatch/src/launch.rs
+@@ -470,9 +470,7 @@ pub fn execute_spawn_with_fallback(
+                 && req.fallback_mode == FallbackMode::AllowSubscriptionFallback
+                 && matches!(api_opt_in, ApiOptIn::Disallowed) =>
+             {
+-                // Close the broken tab immediately so it never lingers as a zombie `idle` tab.
+-                let _ = host.close_session(&session_id);
+-
++                let _ = &session_id;
+                 let reason = blocker_to_reason(kind, selected.model.as_deref(), &detail);
+                 if let Some(failed) = candidates.iter().find(|c| {
+                     c.snapshot.client_id == selected.client_id

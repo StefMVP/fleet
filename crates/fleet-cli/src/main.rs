@@ -194,6 +194,12 @@ enum Commands {
         /// Coding agent client (`agy`, `claude`, `codex`, `opencode`, `cursor`, `pi`, or any CLI/profile).
         #[arg(long, alias = "engine")]
         client: Option<String>,
+        /// Explicit account name from `[workers.accounts]` (the only way to toggle onto an `api-key` account).
+        #[arg(long)]
+        account: Option<String>,
+        /// Fail instead of automatically falling back to another configured subscription client.
+        #[arg(long)]
+        no_fallback: bool,
         /// Model override (defaults to job-class or child-defaults for the selected client).
         #[arg(long)]
         model: Option<String>,
@@ -1040,6 +1046,8 @@ fn run() -> Result<()> {
             cwd,
             space,
             client,
+            account,
+            no_fallback,
             model,
             effort,
             fast,
@@ -1063,6 +1071,8 @@ fn run() -> Result<()> {
             cwd,
             space,
             client,
+            account,
+            no_fallback,
             model,
             effort,
             fast,

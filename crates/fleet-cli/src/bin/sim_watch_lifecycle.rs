@@ -329,6 +329,7 @@ fn create_sim_sessions(host: &SimSessionHost) -> Result<Vec<String>, ExitCode> {
             workspace_hint: Some("work".to_owned()),
             parent_session: None,
             command: vec!["sh".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         }) else {
             emit(&serde_json::json!({"event": "invariant", "name": "session_create_failed"}));

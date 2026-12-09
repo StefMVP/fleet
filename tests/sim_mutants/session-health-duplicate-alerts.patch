@@ -1,0 +1,20 @@
+diff --git i/crates/fleet-dispatch/src/session_health.rs w/crates/fleet-dispatch/src/session_health.rs
+index ee27aef..57f23a3 100644
+--- i/crates/fleet-dispatch/src/session_health.rs
++++ w/crates/fleet-dispatch/src/session_health.rs
+@@ -120,14 +120,7 @@ impl SessionHealthWatcher {
+                 }
+ 
+                 let token = format!("{kind_str}:{}", session.turn.unwrap_or(0));
+-                let already_alerted = self.alerted.get(&session.id).map(String::as_str)
+-                    == Some(token.as_str())
+-                    || host
+-                        .get_label(&session.id, SESSION_ERROR_ALERTED_LABEL_KEY)
+-                        .ok()
+-                        .flatten()
+-                        .as_deref()
+-                        == Some(token.as_str());
++                let already_alerted = false;
+ 
+                 let display_label = if session.label.trim().is_empty() {
+                     session.id.clone()

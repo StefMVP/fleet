@@ -26,9 +26,15 @@ checkout = "~/src/app"
 [repos."example-org/app"]
 ci_workflow = "Checks"
 
+[workers]
+# Ordered subscription-backed clients for automatic fallback when the primary client loses
+# model access, credentials, or quota. Paid api-key accounts are explicit-toggle only (`--account`).
+fallback_clients = ["claude", "agy", "codex"]
+
 [workers.accounts.primary]
 client = "codex"
 home = "~/.codex"
+billing = "subscription"
 enabled = true
 dispatch = true
 

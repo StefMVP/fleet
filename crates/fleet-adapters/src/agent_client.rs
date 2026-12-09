@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fleet_core::config::{ClientKind, ClientProfileConfig, WorkspaceTrustStrategy};
+use fleet_core::config::{ClientKind, ClientProfileConfig, EffortFlagMode, WorkspaceTrustStrategy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,6 +13,12 @@ pub enum AgentClientError {
     InvalidSessionId { client: ClientKind, session: String },
     #[error("effort '{effort}' is not supported by {client:?}")]
     InvalidEffort { client: ClientKind, effort: String },
+    #[error("effort '{effort}' conflicts with effort-encoded model '{model}' for {client:?}")]
+    ConflictingEffort {
+        client: ClientKind,
+        model: String,
+        effort: String,
+    },
     #[error("high effort or fast mode requires a non-empty task-specific reason")]
     MissingReason,
     #[error("client executable must not be empty")]
@@ -55,6 +61,7 @@ pub struct ClientProfile {
     pub model_flag: Option<String>,
     pub effort_flag: Option<String>,
     pub effort_template: Option<String>,
+    pub effort_mode: EffortFlagMode,
     pub resume_subcommand: bool,
     pub resume_flag: String,
     pub default_model: Option<String>,
@@ -64,7 +71,7 @@ pub struct ClientProfile {
 
 impl ClientProfile {
     pub fn supports_effort(&self) -> bool {
-        self.effort_flag.is_some()
+        self.effort_flag.is_some() && self.effort_mode != EffortFlagMode::Unsupported
     }
 }
 
@@ -133,6 +140,21 @@ impl ClientRegistry {
                     .effort_template
                     .clone()
                     .or_else(|| base.as_ref().and_then(|b| b.effort_template.clone())),
+                effort_mode: cfg
+                    .effort_mode
+                    .or_else(|| base.as_ref().map(|b| b.effort_mode))
+                    .unwrap_or_else(|| {
+                        if cfg
+                            .effort_flag
+                            .as_ref()
+                            .or_else(|| base.as_ref().and_then(|b| b.effort_flag.as_ref()))
+                            .is_some()
+                        {
+                            EffortFlagMode::SeparateFlag
+                        } else {
+                            EffortFlagMode::Unsupported
+                        }
+                    }),
                 resume_subcommand: cfg.resume_subcommand
                     || base.as_ref().is_some_and(|b| b.resume_subcommand),
                 resume_flag: cfg.resume_flag.clone().unwrap_or_else(|| {
@@ -189,6 +211,7 @@ impl ClientRegistry {
             model_flag: Some("--model".to_owned()),
             effort_flag: None,
             effort_template: None,
+            effort_mode: EffortFlagMode::Unsupported,
             resume_subcommand: false,
             resume_flag: "--resume".to_owned(),
             default_model: None,
@@ -246,6 +269,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             model_flag: Some("--model".to_owned()),
             effort_flag: Some("--effort".to_owned()),
             effort_template: None,
+            effort_mode: EffortFlagMode::OmitWhenModelHasEffortSuffix,
             resume_subcommand: false,
             resume_flag: "--resume".to_owned(),
             default_model: None,
@@ -262,6 +286,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             model_flag: Some("--model".to_owned()),
             effort_flag: Some("--effort".to_owned()),
             effort_template: None,
+            effort_mode: EffortFlagMode::SeparateFlag,
             resume_subcommand: false,
             resume_flag: "--resume".to_owned(),
             default_model: None,
@@ -283,6 +308,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             model_flag: Some("--model".to_owned()),
             effort_flag: Some("-c".to_owned()),
             effort_template: Some("model_reasoning_effort=\"{effort}\"".to_owned()),
+            effort_mode: EffortFlagMode::SeparateFlag,
             resume_subcommand: true,
             resume_flag: "resume".to_owned(),
             default_model: None,
@@ -299,6 +325,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             model_flag: Some("--model".to_owned()),
             effort_flag: None,
             effort_template: None,
+            effort_mode: EffortFlagMode::Unsupported,
             resume_subcommand: false,
             resume_flag: "--resume".to_owned(),
             default_model: None,
@@ -315,6 +342,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             model_flag: Some("--model".to_owned()),
             effort_flag: None,
             effort_template: None,
+            effort_mode: EffortFlagMode::Unsupported,
             resume_subcommand: false,
             resume_flag: "--session".to_owned(),
             default_model: None,
@@ -331,6 +359,7 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             model_flag: Some("--model".to_owned()),
             effort_flag: Some("--thinking".to_owned()),
             effort_template: None,
+            effort_mode: EffortFlagMode::SeparateFlag,
             resume_subcommand: false,
             resume_flag: "--resume".to_owned(),
             default_model: None,
@@ -340,6 +369,16 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
     ]
 }
 
+fn model_effort_suffix(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    for suffix in ["xhigh", "medium", "high", "low", "max"] {
+        if lower.ends_with(&format!("-{suffix}")) {
+            return Some(suffix);
+        }
+    }
+    None
+}
+
 pub fn build_profile_launch_argv(
     profile: &ClientProfile,
     req: &ProfileLaunchRequest,
@@ -347,8 +386,10 @@ pub fn build_profile_launch_argv(
     if profile.executable.trim().is_empty() {
         return Err(AgentClientError::EmptyExecutable);
     }
+    let effective_model = req.model.as_deref().or(profile.default_model.as_deref());
     let mut expensive = req.fast;
     let effective_effort = req.effort.as_deref().or(profile.default_effort.as_deref());
+    let mut emit_effort = effective_effort;
     if let Some(effort) = effective_effort {
         if !profile.supports_effort() {
             return Err(AgentClientError::InvalidEffort {
@@ -361,6 +402,29 @@ pub fn build_profile_launch_argv(
                 client: profile.kind,
                 effort: effort.to_owned(),
             });
+        }
+        match profile.effort_mode {
+            EffortFlagMode::SeparateFlag => {}
+            EffortFlagMode::OmitWhenModelHasEffortSuffix => {
+                if let Some(model) = effective_model
+                    && let Some(encoded) = model_effort_suffix(model)
+                {
+                    if !encoded.eq_ignore_ascii_case(effort) {
+                        return Err(AgentClientError::ConflictingEffort {
+                            client: profile.kind,
+                            model: model.to_owned(),
+                            effort: effort.to_owned(),
+                        });
+                    }
+                    emit_effort = None;
+                }
+            }
+            EffortFlagMode::Unsupported => {
+                return Err(AgentClientError::InvalidEffort {
+                    client: profile.kind,
+                    effort: effort.to_owned(),
+                });
+            }
         }
         if matches!(effort, "high" | "xhigh" | "max") && req.effort.is_some() {
             expensive = true;
@@ -379,7 +443,6 @@ pub fn build_profile_launch_argv(
             flag.clone()
         }
     }));
-    let effective_model = req.model.as_deref().or(profile.default_model.as_deref());
     if let Some(model) = effective_model
         && !model.trim().is_empty()
         && !(profile.kind == ClientKind::Cursor && model == "auto")
@@ -388,7 +451,7 @@ pub fn build_profile_launch_argv(
         argv.push(flag.clone());
         argv.push(model.to_owned());
     }
-    if let Some(effort) = effective_effort
+    if let Some(effort) = emit_effort
         && let Some(flag) = &profile.effort_flag
     {
         argv.push(flag.clone());
@@ -590,6 +653,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn registry_resolves_all_clients_and_custom_toml_overrides()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut overrides = BTreeMap::new();
@@ -603,6 +667,7 @@ mod tests {
                 model_flag: Some("--model".to_owned()),
                 effort_flag: Some("--level".to_owned()),
                 effort_template: None,
+                effort_mode: None,
                 resume_subcommand: false,
                 resume_flag: Some("--session".to_owned()),
                 default_model: Some("fast-1".to_owned()),
@@ -621,7 +686,8 @@ mod tests {
         assert_eq!(reg.resolve("cursor-agent")?.id, "cursor");
         assert_eq!(reg.resolve("pi")?.id, "pi");
 
-        // Antigravity uses --prompt-interactive for interactive sessions.
+        // Antigravity omits redundant --effort when model already encodes the effort suffix,
+        // and rejects conflicting effort/model combinations loudly.
         let agy_argv = build_profile_launch_argv(
             &reg.resolve("antigravity")?,
             &ProfileLaunchRequest {
@@ -639,11 +705,27 @@ mod tests {
                 "agy",
                 "--model",
                 "gemini-4-neon-medium",
-                "--effort",
-                "medium",
                 "--prompt-interactive",
                 "verify branch"
             ]
+        );
+        assert_eq!(
+            build_profile_launch_argv(
+                &reg.resolve("antigravity")?,
+                &ProfileLaunchRequest {
+                    model: Some("gemini-4-neon-medium".to_owned()),
+                    effort: Some("xhigh".to_owned()),
+                    fast: false,
+                    reason: "testing conflict".to_owned(),
+                    prompt: Some("verify branch".to_owned()),
+                    cwd: None,
+                },
+            ),
+            Err(AgentClientError::ConflictingEffort {
+                client: ClientKind::Antigravity,
+                model: "gemini-4-neon-medium".to_owned(),
+                effort: "xhigh".to_owned(),
+            })
         );
 
         // Custom configured client works without hardcoding.
@@ -706,6 +788,7 @@ mod tests {
                 model_flag: None,
                 effort_flag: None,
                 effort_template: None,
+                effort_mode: None,
                 resume_subcommand: false,
                 resume_flag: None,
                 default_model: None,

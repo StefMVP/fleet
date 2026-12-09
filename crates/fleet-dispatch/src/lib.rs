@@ -1,4 +1,6 @@
 pub mod child_wake;
+pub mod launch;
+pub mod session_health;
 pub mod watch;
 pub mod worktree;
 
@@ -84,6 +86,7 @@ impl<'a> Dispatcher<'a> {
             workspace_hint: req.workspace_hint.clone(),
             parent_session: None,
             command: req.command.clone(),
+            env: std::collections::BTreeMap::new(),
             metadata: std::collections::BTreeMap::new(),
         })?;
         let now_ms = self.clock.now_ms();
@@ -110,6 +113,7 @@ impl<'a> Dispatcher<'a> {
             workspace_hint: None,
             parent_session: None,
             command,
+            env: std::collections::BTreeMap::new(),
             metadata: std::collections::BTreeMap::new(),
         })?;
         let now_ms = self.clock.now_ms();

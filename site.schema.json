@@ -93,6 +93,7 @@
         "child_defaults_path": null,
         "classes": {},
         "default_account": null,
+        "fallback_clients": [],
         "tasks": {}
       }
     }
@@ -102,6 +103,18 @@
     "AccountConfig": {
       "type": "object",
       "properties": {
+        "billing": {
+          "description": "Optional explicit billing mode. When omitted, the entitlement adapter infers it\nfrom the account's credentials. `api-key` accounts are explicit-toggle only and never\nparticipate in automatic fallback.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BillingMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "client": {
           "$ref": "#/$defs/ClientKind",
           "default": "codex"
@@ -113,6 +126,14 @@
         "enabled": {
           "type": "boolean",
           "default": true
+        },
+        "env_var": {
+          "description": "Optional environment variable used to point the client CLI at `home`\n(for example `CODEX_HOME` or `CLAUDE_CONFIG_DIR`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "home": {
           "type": "string"
@@ -196,6 +217,15 @@
         "memory_mb"
       ]
     },
+    "BillingMode": {
+      "type": "string",
+      "enum": [
+        "subscription",
+        "api-key",
+        "free-tier",
+        "local"
+      ]
+    },
     "ClientKind": {
       "type": "string",
       "enum": [
@@ -236,6 +266,17 @@
           "type": [
             "string",
             "null"
+          ],
+          "default": null
+        },
+        "effort_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortFlagMode"
+            },
+            {
+              "type": "null"
+            }
           ],
           "default": null
         },
@@ -296,6 +337,25 @@
       "additionalProperties": false,
       "required": [
         "executable"
+      ]
+    },
+    "EffortFlagMode": {
+      "oneOf": [
+        {
+          "description": "Always pass the client's effort flag when an effort is selected.",
+          "type": "string",
+          "const": "separate-flag"
+        },
+        {
+          "description": "Omit the separate effort flag when the model slug already carries an effort suffix\n(`-low`, `-medium`, `-high`, `-xhigh`, `-max`), and reject conflicting model/effort pairs.",
+          "type": "string",
+          "const": "omit-when-model-has-effort-suffix"
+        },
+        {
+          "description": "Client does not accept an effort flag.",
+          "type": "string",
+          "const": "unsupported"
+        }
       ]
     },
     "GithubConfig": {
@@ -605,6 +665,14 @@
             "null"
           ],
           "default": null
+        },
+        "fallback_clients": {
+          "description": "Ordered subscription-backed client IDs to try automatically if the requested client\nloses model access, credentials, or subscription quota (e.g. `[\"claude\", \"agy\", \"codex\"]`).\nPaid API-key accounts are never selected automatically.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
         },
         "tasks": {
           "type": "object",

@@ -31,6 +31,10 @@ required-features = ["herdr"]
 name = "sim_watch_lifecycle"
 path = "src/bin/sim_watch_lifecycle.rs"
 
+[[bin]]
+name = "sim_entitlement_fallback"
+path = "src/bin/sim_entitlement_fallback.rs"
+
 [features]
 default = []
 herdr = ["dep:fleet-host-herdr"]

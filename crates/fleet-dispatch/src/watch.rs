@@ -358,6 +358,11 @@ impl<'a> WatchEngine<'a> {
 
         let mut events = Vec::new();
         for owed in store.list_pending_notice_watches()? {
+            if crate::session_health::is_session_unhealthy(self.host, &owed.session_id) {
+                // Defer wake while the waiting session is blocked on a fatal provider/model/auth error.
+                // Once the session recovers and `fleet.error` clears, the pending notice delivers automatically.
+                continue;
+            }
             let outcome = match self.host.send_signal(&owed.session_id, &owed.wake_signal()) {
                 Ok(()) => NoticeOutcome::Delivered,
                 Err(SessionHostError::NotFound(_)) => NoticeOutcome::SessionGone,
@@ -456,6 +461,7 @@ mod tests {
                 workspace_hint: Some("work".to_owned()),
                 parent_session: None,
                 command: vec!["sh".to_owned()],
+                env: BTreeMap::new(),
                 metadata: BTreeMap::new(),
             })?
             .id)

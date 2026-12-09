@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use fleet_core::entitlement::SessionFatalErrorKind;
 use fleet_core::signals::FleetSignal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +36,37 @@ pub enum SessionHostError {
 #[serde(rename_all = "kebab-case")]
 pub enum StartupBlockerKind {
     WorkspaceTrustPrompt,
+    ModelNotSupported,
+    AuthExpiredOrMissing,
+    QuotaExhausted,
+    ProviderBillingBlocked,
+    InvalidLaunchFlags,
+}
+
+impl StartupBlockerKind {
+    /// Whether this startup blocker indicates the selected client/account cannot run
+    /// and a subscription fallback candidate should be tried.
+    pub const fn warrants_subscription_fallback(self) -> bool {
+        match self {
+            Self::ModelNotSupported
+            | Self::AuthExpiredOrMissing
+            | Self::QuotaExhausted
+            | Self::ProviderBillingBlocked => true,
+            Self::WorkspaceTrustPrompt | Self::InvalidLaunchFlags => false,
+        }
+    }
+}
+
+impl From<SessionFatalErrorKind> for StartupBlockerKind {
+    fn from(kind: SessionFatalErrorKind) -> Self {
+        match kind {
+            SessionFatalErrorKind::ModelNotSupported => Self::ModelNotSupported,
+            SessionFatalErrorKind::AuthExpiredOrMissing => Self::AuthExpiredOrMissing,
+            SessionFatalErrorKind::QuotaExhausted => Self::QuotaExhausted,
+            SessionFatalErrorKind::ProviderBillingBlocked => Self::ProviderBillingBlocked,
+            SessionFatalErrorKind::InvalidLaunchFlags => Self::InvalidLaunchFlags,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +215,7 @@ pub struct CreateSessionRequest {
     pub workspace_hint: Option<String>,
     pub parent_session: Option<String>,
     pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -250,6 +283,11 @@ pub trait SessionHost: Send + Sync + std::fmt::Debug {
     /// Read a single key/value label on a session, if the host exposes session labels.
     fn get_label(&self, _session_id: &str, _key: &str) -> Result<Option<String>, SessionHostError> {
         Ok(None)
+    }
+
+    /// Read recent terminal screen output if the host supports screen inspection.
+    fn read_screen(&self, _session_id: &str, _lines: usize) -> Result<String, SessionHostError> {
+        Ok(String::new())
     }
 
     /// Reconcile and attach any live unattached child sessions whose ancestor belongs to a
@@ -359,12 +397,15 @@ impl SessionHost for TmuxSessionHost {
         ];
         let joined_cmd;
         if !req.command.is_empty() {
-            joined_cmd = req
-                .command
-                .iter()
-                .map(|c| shell_quote(c))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let mut parts: Vec<String> = Vec::new();
+            if !req.env.is_empty() {
+                parts.push("env".to_owned());
+                for (k, v) in &req.env {
+                    parts.push(shell_quote(&format!("{k}={v}")));
+                }
+            }
+            parts.extend(req.command.iter().map(|c| shell_quote(c)));
+            joined_cmd = parts.join(" ");
             args.push(joined_cmd.as_str());
         }
         let id = self.run_tmux(&args)?.trim().to_owned();
@@ -403,6 +444,14 @@ impl SessionHost for TmuxSessionHost {
             .map_or(session_id, |(sess, _)| sess);
         let _ = self.run_tmux(&["kill-session", "-t", session])?;
         Ok(())
+    }
+
+    fn read_screen(&self, session_id: &str, lines: usize) -> Result<String, SessionHostError> {
+        let target = session_id
+            .split_once(':')
+            .map_or(session_id, |(_, pane)| pane);
+        let start = format!("-{}", lines.max(1));
+        self.run_tmux(&["capture-pane", "-p", "-t", target, "-S", &start])
     }
 }
 
@@ -599,6 +648,9 @@ struct SimHostState {
     prompts: Vec<(String, String)>,
     signals: Vec<(String, FleetSignal)>,
     labels: BTreeMap<(String, String), String>,
+    screens: BTreeMap<String, String>,
+    session_envs: BTreeMap<String, BTreeMap<String, String>>,
+    next_spawn_blocker: Option<(StartupBlockerKind, String)>,
 }
 
 impl SimSessionHost {
@@ -647,6 +699,39 @@ impl SimSessionHost {
         session.turn = turn;
         Ok(())
     }
+
+    pub fn set_session_screen(
+        &self,
+        session_id: &str,
+        screen: impl Into<String>,
+    ) -> Result<(), SessionHostError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| SessionHostError::Unavailable("sim host lock poisoned".to_owned()))?;
+        if !guard.sessions.contains_key(session_id) {
+            return Err(SessionHostError::NotFound(session_id.to_owned()));
+        }
+        guard.screens.insert(session_id.to_owned(), screen.into());
+        Ok(())
+    }
+
+    pub fn set_next_spawn_blocker(&self, kind: StartupBlockerKind, detail: impl Into<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.next_spawn_blocker = Some((kind, detail.into()));
+        }
+    }
+
+    pub fn session_env(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, SessionHostError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| SessionHostError::Unavailable("sim host lock poisoned".to_owned()))?;
+        Ok(guard.session_envs.get(session_id).cloned())
+    }
 }
 
 impl SessionHost for SimSessionHost {
@@ -683,7 +768,15 @@ impl SessionHost for SimSessionHost {
             parent_id: req.parent_session.clone(),
             turn: Some(0),
         };
-        guard.sessions.insert(id, info.clone());
+        guard.sessions.insert(id.clone(), info.clone());
+        guard.session_envs.insert(id.clone(), req.env.clone());
+        if let Some((kind, detail)) = guard.next_spawn_blocker.take() {
+            return Err(SessionHostError::StartupBlocked {
+                session_id: id,
+                kind,
+                detail,
+            });
+        }
         Ok(info)
     }
 
@@ -749,6 +842,8 @@ impl SessionHost for SimSessionHost {
             .remove(session_id)
             .ok_or_else(|| SessionHostError::NotFound(session_id.to_owned()))?;
         guard.labels.retain(|(sid, _), _| sid != session_id);
+        guard.screens.remove(session_id);
+        guard.session_envs.remove(session_id);
         Ok(())
     }
 
@@ -780,6 +875,17 @@ impl SessionHost for SimSessionHost {
     fn get_label(&self, session_id: &str, key: &str) -> Result<Option<String>, SessionHostError> {
         self.session_label(session_id, key)
     }
+
+    fn read_screen(&self, session_id: &str, _lines: usize) -> Result<String, SessionHostError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| SessionHostError::Unavailable("fake host lock poisoned".to_owned()))?;
+        if !guard.sessions.contains_key(session_id) {
+            return Err(SessionHostError::NotFound(session_id.to_owned()));
+        }
+        Ok(guard.screens.get(session_id).cloned().unwrap_or_default())
+    }
 }
 
 /// Shared contract compliance suite that every `SessionHost` adapter must satisfy.
@@ -790,6 +896,7 @@ pub fn assert_session_host_contract(host: &dyn SessionHost) -> Result<(), Sessio
         workspace_hint: Some("work".to_owned()),
         parent_session: None,
         command: vec!["sh".to_owned()],
+        env: BTreeMap::new(),
         metadata: BTreeMap::new(),
     })?;
     let Some(created_ws) = created.workspace_id() else {

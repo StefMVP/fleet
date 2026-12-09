@@ -100,6 +100,19 @@ pub enum WorkspaceTrustStrategy {
     CodexToml,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffortFlagMode {
+    /// Always pass the client's effort flag when an effort is selected.
+    #[default]
+    SeparateFlag,
+    /// Omit the separate effort flag when the model slug already carries an effort suffix
+    /// (`-low`, `-medium`, `-high`, `-xhigh`, `-max`), and reject conflicting model/effort pairs.
+    OmitWhenModelHasEffortSuffix,
+    /// Client does not accept an effort flag.
+    Unsupported,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClientProfileConfig {
@@ -116,6 +129,8 @@ pub struct ClientProfileConfig {
     pub effort_flag: Option<String>,
     #[serde(default)]
     pub effort_template: Option<String>,
+    #[serde(default)]
+    pub effort_mode: Option<EffortFlagMode>,
     #[serde(default)]
     pub resume_subcommand: bool,
     #[serde(default)]
@@ -516,6 +531,15 @@ pub enum ClientKind {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BillingMode {
+    Subscription,
+    ApiKey,
+    FreeTier,
+    Local,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
@@ -526,6 +550,15 @@ pub struct AccountConfig {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub dispatch: bool,
+    /// Optional explicit billing mode. When omitted, the entitlement adapter infers it
+    /// from the account's credentials. `api-key` accounts are explicit-toggle only and never
+    /// participate in automatic fallback.
+    #[serde(default)]
+    pub billing: Option<BillingMode>,
+    /// Optional environment variable used to point the client CLI at `home`
+    /// (for example `CODEX_HOME` or `CLAUDE_CONFIG_DIR`).
+    #[serde(default)]
+    pub env_var: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -541,6 +574,11 @@ pub struct WorkersConfig {
     pub default_account: Option<String>,
     #[serde(default)]
     pub child_defaults_path: Option<String>,
+    /// Ordered subscription-backed client IDs to try automatically if the requested client
+    /// loses model access, credentials, or subscription quota (e.g. `["claude", "agy", "codex"]`).
+    /// Paid API-key accounts are never selected automatically.
+    #[serde(default)]
+    pub fallback_clients: Vec<String>,
     #[serde(default)]
     pub tasks: BTreeMap<String, BTreeMap<String, TaskPinConfig>>,
     #[serde(default)]

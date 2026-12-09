@@ -6,11 +6,14 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use fleet_adapters::alert::SystemAlertSink;
 use fleet_adapters::clock::{Clock, SystemClock};
+use fleet_adapters::entitlement::{EntitlementProbe, SystemEntitlementProbe};
 use fleet_adapters::sandbox::{LocalDirSandboxProvider, SandboxProvider, SshDirSandboxProvider};
 use fleet_adapters::session_host::{JsonSessionHost, SessionHost, TmuxSessionHost};
 use fleet_adapters::transport::Transport;
 use fleet_core::config::{BackendConfig, FleetConfig, SandboxProviderKind, SessionHostAdapter};
+use fleet_core::entitlement::{AccountEligibility, ApiOptIn, evaluate_entitlement};
 use fleet_core::scheduler::{
     JobActivityObservation, PlacementRequest, Priority, SizingVerdict, classify_job_health,
     rank_eligible_backends, recommend_sizing,
@@ -18,6 +21,8 @@ use fleet_core::scheduler::{
 use fleet_core::signals::FleetSignal;
 use fleet_core::state::{AttemptId, JobState, LeaseEpoch};
 use fleet_dispatch::child_wake::ChildWakeWatcher;
+use fleet_dispatch::launch::doctor_client_kinds;
+use fleet_dispatch::session_health::SessionHealthWatcher;
 use fleet_dispatch::watch::{SystemWatchProbe, WatchEngine};
 use fleet_job::JobEngine;
 use fleet_job::source::{
@@ -1980,10 +1985,27 @@ pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()
     let host = build_session_host(&cfg)?;
     let mut watch_engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
     let mut child_wake = ChildWakeWatcher::default();
+    let mut session_health = SessionHealthWatcher::new();
+    let alert_sink = SystemAlertSink;
     let mut store = FleetStore::open(&default_db_path())?;
     let mut ticks = 0_u64;
     loop {
         let _ = reconcile_orphan_sessions(host.as_ref());
+        match session_health.poll_once(host.as_ref(), &alert_sink) {
+            Ok(events) => {
+                for ev in events {
+                    if ev.alert_emitted {
+                        eprintln!(
+                            "SessionHealth {} ({}) fatal error: {} -> {}",
+                            ev.session_id, ev.label, ev.kind, ev.excerpt
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("fleet serve: session-health warning: {err}");
+            }
+        }
         match reap_dead_running_tasks(
             &cfg,
             &mut store,
@@ -2241,11 +2263,128 @@ fn probe_orphaned_msb_vms(github_runners: &serde_json::Value) -> serde_json::Val
     })
 }
 
+#[allow(clippy::too_many_lines)]
+fn probe_entitlements_report(cfg: &FleetConfig) -> serde_json::Value {
+    let probe = SystemEntitlementProbe::from_env();
+    let now_ms = SystemClock.now_ms();
+    let mut accounts_json = Vec::new();
+    let mut warnings = Vec::new();
+    let mut identity_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (acct_name, acct_cfg) in &cfg.workers.accounts {
+        let client_id = match acct_cfg.client {
+            fleet_core::config::ClientKind::Codex => "codex",
+            fleet_core::config::ClientKind::Claude => "claude",
+            fleet_core::config::ClientKind::Antigravity => "agy",
+            fleet_core::config::ClientKind::Opencode => "opencode",
+            fleet_core::config::ClientKind::Cursor => "cursor",
+            fleet_core::config::ClientKind::Pi => "pi",
+            fleet_core::config::ClientKind::Custom => "custom",
+        };
+        let snap = probe.probe_account(client_id, acct_name, acct_cfg, now_ms);
+        if let Some(ref ident) = snap.account_identity {
+            identity_owners
+                .entry(ident.clone())
+                .or_default()
+                .push(acct_name.clone());
+        }
+        let eligibility = evaluate_entitlement(&snap, None, &ApiOptIn::Disallowed);
+        if acct_cfg.enabled
+            && snap.billing != fleet_core::config::BillingMode::ApiKey
+            && let AccountEligibility::Blocked { ref reason } = eligibility
+        {
+            warnings.push(format!("account '{acct_name}' ({client_id}): {reason}"));
+        }
+        accounts_json.push(serde_json::json!({
+            "account": acct_name,
+            "client": client_id,
+            "home": snap.home,
+            "billing": snap.billing,
+            "plan": snap.plan,
+            "credentials": snap.credential_state,
+            "quota": snap.quota,
+            "default_model": snap.default_model,
+            "eligibility": eligibility,
+        }));
+    }
+
+    for (ident, owners) in &identity_owners {
+        if owners.len() > 1 {
+            warnings.push(format!(
+                "duplicate provider identity '{ident}' shared by accounts: {}",
+                owners.join(", ")
+            ));
+        }
+    }
+
+    let mut clients_json = Vec::new();
+    for (client_id, client_kind) in doctor_client_kinds() {
+        let snap = probe.probe_default_client(client_id, client_kind, now_ms);
+        let (child_model, _) = crate::session::load_child_default(
+            client_id,
+            cfg.workers.child_defaults_path.as_deref(),
+        );
+        let default_elig = evaluate_entitlement(&snap, None, &ApiOptIn::Disallowed);
+        let child_elig = child_model
+            .as_deref()
+            .map(|m| evaluate_entitlement(&snap, Some(m), &ApiOptIn::Disallowed));
+
+        let mut class_issues = Vec::new();
+        for (class_name, rule) in &cfg.workers.classes {
+            if let Some(pin) = rule.picks.get(client_id)
+                && !pin.model.trim().is_empty()
+                && let AccountEligibility::Blocked { reason } =
+                    evaluate_entitlement(&snap, Some(&pin.model), &ApiOptIn::Disallowed)
+            {
+                class_issues.push(format!(
+                    "class '{class_name}' model '{}': {reason}",
+                    pin.model
+                ));
+            }
+        }
+        if !class_issues.is_empty() {
+            warnings.push(format!(
+                "default client '{client_id}': {}",
+                class_issues.join("; ")
+            ));
+        }
+
+        clients_json.push(serde_json::json!({
+            "client": client_id,
+            "billing": snap.billing,
+            "plan": snap.plan,
+            "credentials": snap.credential_state,
+            "quota": snap.quota,
+            "default_model": snap.default_model,
+            "default_eligibility": default_elig,
+            "child_default_model": child_model,
+            "child_default_eligibility": child_elig,
+            "class_issues": class_issues,
+        }));
+    }
+
+    if cfg.workers.fallback_clients.is_empty() {
+        warnings.push(
+            "workers.fallback_clients is empty; configure ordered subscription clients (e.g. [\"claude\", \"agy\", \"codex\"]) for automatic subscription-only fallback".to_owned(),
+        );
+    }
+
+    serde_json::json!({
+        "healthy": warnings.is_empty(),
+        "fallback_clients": cfg.workers.fallback_clients,
+        "accounts": accounts_json,
+        "clients": clients_json,
+        "warnings": warnings,
+    })
+}
+
 pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
     let cfg_path = default_config_path();
+    let cfg = load_config_or_default();
     let daemon_topology = probe_daemon_topology();
     let github_runners = probe_github_runners();
     let orphaned_msb_vms = probe_orphaned_msb_vms(&github_runners);
+    let entitlements = probe_entitlements_report(&cfg);
     let report = serde_json::json!({
         "config_path": cfg_path,
         "config_exists": check_path_exists(&cfg_path),
@@ -2253,6 +2392,7 @@ pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
         "github_runners": github_runners,
         "orphaned_msb_vms": orphaned_msb_vms,
         "daemon_topology": daemon_topology,
+        "entitlements": entitlements,
         "tools": {
             "git": probe_tool("git"),
             "tmux": probe_tool("tmux"),
@@ -2272,6 +2412,11 @@ pub(crate) fn cmd_doctor(json: bool) -> Result<()> {
         println!("Fleet doctor:\n{pretty}");
         if let Some(warn) = report["daemon_topology"]["warning"].as_str() {
             eprintln!("WARNING: {warn}");
+        }
+        if let Some(warns) = report["entitlements"]["warnings"].as_array() {
+            for w in warns.iter().filter_map(serde_json::Value::as_str) {
+                eprintln!("WARNING (entitlement): {w}");
+            }
         }
     }
     Ok(())

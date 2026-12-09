@@ -157,6 +157,9 @@ impl ChildWakeWatcher {
         } else {
             child.label.as_str()
         };
+        if crate::session_health::is_session_unhealthy(host, parent_id) {
+            return None;
+        }
         let signal = FleetSignal::EventWake {
             event_id: format!("child-done:{}:{child_turn}", child.id),
             summary: format!(
@@ -212,6 +215,7 @@ mod tests {
             workspace_hint: Some("sp1".to_owned()),
             parent_session: parent.map(str::to_owned),
             command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
             metadata: BTreeMap::new(),
         })?;
         Ok(info.id)

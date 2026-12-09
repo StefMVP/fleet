@@ -1,0 +1,44 @@
+diff --git i/crates/fleet-core/src/entitlement.rs w/crates/fleet-core/src/entitlement.rs
+index 619158d..e120b7e 100644
+--- i/crates/fleet-core/src/entitlement.rs
++++ w/crates/fleet-core/src/entitlement.rs
+@@ -336,11 +336,6 @@ pub fn evaluate_entitlement(
+     }
+ 
+     match snap.billing {
+-        BillingMode::ApiKey if !allow_explicit_api => {
+-            return AccountEligibility::Blocked {
+-                reason: EligibilityBlockReason::ApiKeyRequiresExplicitOptIn,
+-            };
+-        }
+         BillingMode::ApiKey
+         | BillingMode::Subscription
+         | BillingMode::FreeTier
+diff --git i/crates/fleet-dispatch/src/launch.rs w/crates/fleet-dispatch/src/launch.rs
+index 55b46f8..4f47264 100644
+--- i/crates/fleet-dispatch/src/launch.rs
++++ w/crates/fleet-dispatch/src/launch.rs
+@@ -381,23 +381,6 @@ pub fn execute_spawn_with_fallback(
+             });
+         };
+ 
+-        // Defense in depth: automatic mode must NEVER launch an ApiKey candidate.
+-        if matches!(api_opt_in, ApiOptIn::Disallowed) && selected.billing == BillingMode::ApiKey {
+-            let rej = CandidateRejection {
+-                client_id: selected.client_id.clone(),
+-                account: selected.account.clone(),
+-                billing: selected.billing,
+-                model: selected.model.clone(),
+-                reason: EligibilityBlockReason::ApiKeyRequiresExplicitOptIn,
+-            };
+-            runtime_rejections.push(rej);
+-            candidates.retain(|c| {
+-                !(c.snapshot.client_id == selected.client_id
+-                    && c.snapshot.account == selected.account)
+-            });
+-            continue;
+-        }
+-
+         let profile = registry.resolve(&selected.client_id).map_err(|source| {
+             LaunchCoordinatorError::UnknownClient {
+                 client: selected.client_id.clone(),

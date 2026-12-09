@@ -1,11 +1,11 @@
 diff --git i/crates/fleet-dispatch/src/watch.rs w/crates/fleet-dispatch/src/watch.rs
-index 392dbfb..14393e0 100644
+index 9cda1d2..4e9ade4 100644
 --- i/crates/fleet-dispatch/src/watch.rs
 +++ w/crates/fleet-dispatch/src/watch.rs
-@@ -358,12 +358,7 @@ impl<'a> WatchEngine<'a> {
- 
-         let mut events = Vec::new();
-         for owed in store.list_pending_notice_watches()? {
+@@ -363,12 +363,7 @@ impl<'a> WatchEngine<'a> {
+                 // Once the session recovers and `fleet.error` clears, the pending notice delivers automatically.
+                 continue;
+             }
 -            let outcome = match self.host.send_signal(&owed.session_id, &owed.wake_signal()) {
 -                Ok(()) => NoticeOutcome::Delivered,
 -                Err(SessionHostError::NotFound(_)) => NoticeOutcome::SessionGone,

@@ -605,6 +605,7 @@ fn main() -> ExitCode {
             model_flag: Some("--model".to_owned()),
             effort_flag: None,
             effort_template: None,
+            effort_mode: None,
             resume_subcommand: false,
             resume_flag: Some("--resume".to_owned()),
             default_model: None,
@@ -689,6 +690,7 @@ fn main() -> ExitCode {
             },
             parent_session: Some("t1".to_owned()),
             command: launch_cmd,
+            env: BTreeMap::new(),
             metadata: BTreeMap::from([("fleet.client".to_owned(), profile.id.clone())]),
         });
         let Ok(info) = res else {
@@ -718,6 +720,7 @@ fn main() -> ExitCode {
         workspace_hint: Some("sp-fleet".to_owned()),
         parent_session: Some("t1".to_owned()),
         command: vec!["claude".to_owned(), "task".to_owned()],
+        env: BTreeMap::new(),
         metadata: BTreeMap::from([("fleet.client".to_owned(), "claude".to_owned())]),
     });
     if !matches!(
@@ -739,6 +742,7 @@ fn main() -> ExitCode {
         workspace_hint: Some("sp-fleet".to_owned()),
         parent_session: Some("t1".to_owned()),
         command: vec!["claude".to_owned(), "task".to_owned()],
+        env: BTreeMap::new(),
         metadata: BTreeMap::from([("fleet.client".to_owned(), "claude".to_owned())]),
     });
     if !matches!(
@@ -760,6 +764,7 @@ fn main() -> ExitCode {
         workspace_hint: Some("sp-fleet".to_owned()),
         parent_session: Some("t1".to_owned()),
         command: vec!["agy".to_owned(), "task".to_owned()],
+        env: BTreeMap::new(),
         metadata: BTreeMap::from([("fleet.client".to_owned(), "agy".to_owned())]),
     });
     runner.set_app_availability(SimAppAvailability::Reachable);
@@ -943,6 +948,7 @@ fn main() -> ExitCode {
         workspace_hint: Some("nonexistent-space".to_owned()),
         parent_session: Some("t1".to_owned()),
         command: vec!["claude".to_owned()],
+        env: BTreeMap::new(),
         metadata: BTreeMap::new(),
     });
     if bad.is_ok() {

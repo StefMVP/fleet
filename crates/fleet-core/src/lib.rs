@@ -1,6 +1,7 @@
 pub mod brief_lint;
 pub mod cli_guard;
 pub mod config;
+pub mod entitlement;
 pub mod gate;
 pub mod owner;
 pub mod paths;
