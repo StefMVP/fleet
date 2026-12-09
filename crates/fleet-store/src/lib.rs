@@ -8,9 +8,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 const SCHEMA_SQL: &str = r"
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 15000;
 
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
@@ -157,15 +154,13 @@ impl FleetStore {
             })?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        migrate_schema(&conn)?;
+        init_schema(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        migrate_schema(&conn)?;
+        init_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -1288,12 +1283,55 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Creates the schema and runs every migration under one write lock. Concurrent first opens
+/// of a fresh DB (for example `fleet batch` workers) then serialize: the busy handler covers
+/// `BEGIN IMMEDIATE`, while an autocommit read-to-write upgrade in WAL mode fails at once.
+fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
+    enable_wal(conn)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let applied = conn
+        .execute_batch(SCHEMA_SQL)
+        .map_err(StoreError::from)
+        .and_then(|()| migrate_schema(conn));
+    match applied {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Bounded retries for the WAL switch: 250 x 20 ms = 5 s.
+const WAL_SWITCH_ATTEMPTS: u32 = 250;
+
+/// Switching a fresh file to WAL needs an exclusive lock, and SQLite reports BUSY for it
+/// without calling the busy handler. The mode is persistent, so a retry after the winner's
+/// switch is a no-op.
+fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
+    let mut attempt = 1;
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(_) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && attempt < WAL_SWITCH_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// One-shot upgrade to explicit watch notices. Legacy `stalled` rows were terminal (the old
 /// engine stopped polling them), so they become `expired`; `notified_at_ms` becomes the notice.
 fn migrate_watch_notice(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         ALTER TABLE watches ADD COLUMN notice TEXT NOT NULL DEFAULT 'not-due';
+        "ALTER TABLE watches ADD COLUMN notice TEXT NOT NULL DEFAULT 'not-due';
          ALTER TABLE watches ADD COLUMN progress_mark TEXT;
          ALTER TABLE watches ADD COLUMN progress_at_ms INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE watches ADD COLUMN expire_after_secs INTEGER NOT NULL DEFAULT {expire};
@@ -1310,8 +1348,7 @@ fn migrate_watch_notice(conn: &Connection) -> Result<(), StoreError> {
                  ELSE NULL
              END,
              progress_at_ms = updated_at_ms;
-         CREATE INDEX IF NOT EXISTS idx_watches_notice ON watches (notice);
-         COMMIT;",
+         CREATE INDEX IF NOT EXISTS idx_watches_notice ON watches (notice);",
         expire = fleet_core::watch::DEFAULT_EXPIRE_SECS,
     ))?;
     Ok(())
@@ -1363,6 +1400,36 @@ mod tests {
     use fleet_core::scheduler::{SizingVerdict, recommend_sizing};
 
     use super::*;
+
+    /// Regression: `fleet batch` starts several processes on one fresh DB. Each saw the notice
+    /// column missing and ran the migration, so the later ones failed with
+    /// "duplicate column name: notice".
+    #[test]
+    fn concurrent_open_of_fresh_db_migrates_once() -> Result<(), Box<dyn std::error::Error>> {
+        const OPENERS: usize = 8;
+        for round in 0..10 {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(format!("fleet-{round}.db"));
+            let barrier = std::sync::Barrier::new(OPENERS);
+            let failures: Vec<String> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..OPENERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            FleetStore::open(&path).err().map(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            });
+            assert_eq!(failures, Vec::<String>::new(), "round {round}");
+            assert_eq!(FleetStore::open(&path)?.list_watches(false)?, Vec::new());
+        }
+        Ok(())
+    }
 
     /// Rows copied from the live `~/.local/state/fleet/fleet.db` before the notice migration.
     #[test]
