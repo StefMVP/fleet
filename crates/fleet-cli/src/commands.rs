@@ -2278,15 +2278,7 @@ fn probe_entitlements_report(cfg: &FleetConfig) -> serde_json::Value {
         fleet_core::entitlement::ClientEntitlementSnapshot,
     )> = Vec::new();
     for (acct_name, acct_cfg) in &cfg.workers.accounts {
-        let client_id = match acct_cfg.client {
-            fleet_core::config::ClientKind::Codex => "codex",
-            fleet_core::config::ClientKind::Claude => "claude",
-            fleet_core::config::ClientKind::Antigravity => "agy",
-            fleet_core::config::ClientKind::Opencode => "opencode",
-            fleet_core::config::ClientKind::Cursor => "cursor",
-            fleet_core::config::ClientKind::Pi => "pi",
-            fleet_core::config::ClientKind::Custom => "custom",
-        };
+        let client_id = acct_cfg.client.client_id();
         let snap = probe.probe_account(client_id, acct_name, acct_cfg, now_ms);
         if let Some(ref ident) = snap.account_identity {
             identity_owners

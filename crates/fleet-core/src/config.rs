@@ -382,6 +382,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn client_enabled_follows_subscription_accounts_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let raw = r#"
+[workers.accounts.codex1]
+enabled = false
+client = "codex"
+billing = "subscription"
+home = "~/.codex"
+
+[workers.accounts.codex2]
+enabled = false
+client = "codex"
+home = "~/.codex-second"
+
+[workers.accounts.codex-api]
+client = "codex"
+billing = "api-key"
+home = "~/.codex-api"
+
+[workers.accounts.claude1]
+client = "claude"
+home = "~/.claude"
+"#;
+        let cfg = FleetConfig::from_toml(raw)?;
+        // Only disabled subscription accounts plus an enabled api-key account: off.
+        assert!(!cfg.workers.client_enabled("codex"));
+        // One enabled subscription account (billing unset means subscription): on.
+        assert!(cfg.workers.client_enabled("claude"));
+        // No accounts at all: on.
+        assert!(cfg.workers.client_enabled("agy"));
+        assert!(cfg.workers.client_enabled("opencode"));
+
+        let mut on = cfg.clone();
+        if let Some(acct) = on.workers.accounts.get_mut("codex2") {
+            acct.enabled = true;
+        }
+        assert!(on.workers.client_enabled("codex"));
+        Ok(())
+    }
+
+    #[test]
     fn examples_fleet_toml_parses_and_schema_matches() -> Result<(), Box<dyn std::error::Error>> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -583,6 +624,50 @@ pub struct WorkersConfig {
     pub tasks: BTreeMap<String, BTreeMap<String, TaskPinConfig>>,
     #[serde(default)]
     pub classes: BTreeMap<String, JobClassConfig>,
+}
+
+impl ClientKind {
+    /// Registry client id for this account kind.
+    #[must_use]
+    pub const fn client_id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+            Self::Opencode => "opencode",
+            Self::Cursor => "cursor",
+            Self::Pi => "pi",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl AccountConfig {
+    /// Configured billing mode; unset means subscription.
+    #[must_use]
+    pub fn billing_or_default(&self) -> BillingMode {
+        self.billing.unwrap_or(BillingMode::Subscription)
+    }
+}
+
+impl WorkersConfig {
+    /// Whether a client is enabled, from `[workers.accounts]` only.
+    ///
+    /// A client with no accounts is enabled. A client with accounts is enabled only when
+    /// at least one of its accounts is enabled and uses subscription billing. API-key
+    /// accounts are explicit-only and never enable a client.
+    #[must_use]
+    pub fn client_enabled(&self, client_id: &str) -> bool {
+        let mut accounts = self
+            .accounts
+            .values()
+            .filter(|a| a.client.client_id() == client_id)
+            .peekable();
+        if accounts.peek().is_none() {
+            return true;
+        }
+        accounts.any(|a| a.enabled && a.billing_or_default() == BillingMode::Subscription)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]

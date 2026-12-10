@@ -1169,6 +1169,7 @@ pub(crate) fn cmd_clients(json: bool) -> Result<()> {
                 "id": p.id,
                 "executable": p.executable,
                 "installed": installed,
+                "enabled": cfg.workers.client_enabled(&p.id),
                 "aliases": p.aliases,
                 "prompt_flag": p.prompt_flag,
                 "supports_effort": p.supports_effort(),
@@ -1192,11 +1193,17 @@ pub(crate) fn cmd_clients(json: bool) -> Result<()> {
                 .get("installed")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let enabled = row
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let model = row
                 .get("default_model")
                 .and_then(|v| v.as_str())
                 .unwrap_or("-");
-            println!("{id:<12} installed={installed:<5} bin={exe:<14} default_model={model}");
+            println!(
+                "{id:<12} installed={installed:<5} enabled={enabled:<5} bin={exe:<14} default_model={model}"
+            );
         }
     }
     Ok(())

@@ -710,7 +710,7 @@ impl EntitlementProbe for SystemEntitlementProbe {
                     account_identity: None,
                     refreshed_at_ms: None,
                     availability,
-                    billing: account.billing.unwrap_or(BillingMode::Subscription),
+                    billing: account.billing_or_default(),
                     plan: SubscriptionPlan::Unknown,
                     credential_state: CredentialState::NotApplicable,
                     paid_api_env_override: None,
@@ -997,7 +997,7 @@ impl EntitlementProbe for SimEntitlementProbe {
             } else {
                 AccountAvailability::Dispatchable
             },
-            billing: account.billing.unwrap_or(BillingMode::Subscription),
+            billing: account.billing_or_default(),
             plan: SubscriptionPlan::Unknown,
             credential_state: CredentialState::Missing,
             paid_api_env_override: None,
