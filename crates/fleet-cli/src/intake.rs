@@ -109,22 +109,60 @@ pub(crate) struct RepoCatalogEntry {
     pub(crate) path: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BotExclusions {
+    pub(crate) space_ids: BTreeSet<String>,
+    pub(crate) names: BTreeSet<String>,
+}
+
+impl BotExclusions {
+    pub(crate) fn is_bot_space(&self, id: &str, name: &str) -> bool {
+        let id = id.trim();
+        if !id.is_empty() && self.space_ids.contains(id) {
+            return true;
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        !lower.is_empty() && self.names.contains(&lower)
+    }
+
+    pub(crate) fn is_bot_ref(&self, token: &str) -> bool {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.space_ids.contains(trimmed) || self.names.contains(&trimmed.to_ascii_lowercase())
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.space_ids.extend(other.space_ids);
+        self.names.extend(other.names);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct IntakeContext {
     pub(crate) spaces: Vec<OpenSpace>,
     pub(crate) repos: Vec<RepoCatalogEntry>,
+    pub(crate) bot_exclusions: BotExclusions,
     pub(crate) default_folder: String,
     pub(crate) enforce_fs_exists: bool,
 }
 
 impl IntakeContext {
+    fn eligible_spaces(&self) -> Vec<&OpenSpace> {
+        self.spaces
+            .iter()
+            .filter(|sp| !self.bot_exclusions.is_bot_space(&sp.id, &sp.name))
+            .collect()
+    }
+
     fn allowed_folders(&self) -> BTreeSet<&str> {
         let mut set = BTreeSet::new();
         set.insert(self.default_folder.as_str());
         for repo in &self.repos {
             set.insert(repo.path.as_str());
         }
-        for sp in &self.spaces {
+        for sp in self.eligible_spaces() {
             if !sp.folder.is_empty() {
                 set.insert(sp.folder.as_str());
             }
@@ -273,7 +311,7 @@ impl IntakeExecutor for LiveExecutor {
         }
 
         // Re-read `herdr-app ls` to resolve the newly created space ID by name/folder.
-        let spaces = gather_open_spaces();
+        let spaces = list_all_open_spaces();
         if let Some(found) = spaces
             .iter()
             .rev()
@@ -460,9 +498,18 @@ fn run_intake(
                 alternatives: alternatives.clone(),
                 undo_hint: None,
             }
+        } else if ctx.bot_exclusions.is_bot_ref(confirm) {
+            return error_decision(
+                ctx,
+                opts.client.clone(),
+                &format!(
+                    "--confirm-space '{confirm}' targets a bot space; voice dispatch does not route to bots"
+                ),
+                RouterSource::HeuristicFallback,
+            );
         } else if let Some(sp) = ctx
-            .spaces
-            .iter()
+            .eligible_spaces()
+            .into_iter()
             .find(|s| s.id == confirm || s.name.eq_ignore_ascii_case(confirm))
         {
             IntakeDecision {
@@ -525,6 +572,7 @@ fn run_intake(
     if plan.confidence < CONFIDENCE_THRESHOLD && !confirmed {
         plan.status = IntakeStatus::NeedsConfirm;
         plan.undo_hint = None;
+        plan.alternatives = build_confirm_alternatives(&plan, text, ctx);
         plan.reason = format!(
             "{} (confidence {:.2} < {:.2}; re-run with --confirm-space <id|new>)",
             plan.reason, plan.confidence, CONFIDENCE_THRESHOLD
@@ -548,9 +596,11 @@ fn execute_plan(
                 "append_existing requires a validated live space_id".clone_into(&mut plan.reason);
                 return plan;
             };
-            if !ctx.spaces.iter().any(|s| s.id == space_id) {
+            if ctx.bot_exclusions.is_bot_ref(&space_id)
+                || !ctx.eligible_spaces().iter().any(|s| s.id == space_id)
+            {
                 plan.status = IntakeStatus::Error;
-                plan.reason = format!("space_id '{space_id}' is not an open Herdr space");
+                plan.reason = format!("space_id '{space_id}' is not an eligible open Herdr space");
                 return plan;
             }
             if let Some(ref lead) = plan.lead_terminal {
@@ -640,8 +690,8 @@ fn apply_guardrails_to_proposal(
     match proposal.action {
         IntakeAction::AppendExisting => {
             let matched = proposal.space_id.as_deref().and_then(|sid| {
-                ctx.spaces
-                    .iter()
+                ctx.eligible_spaces()
+                    .into_iter()
                     .find(|s| s.id == sid || s.name.eq_ignore_ascii_case(sid))
             });
             if let Some(sp) = matched {
@@ -770,8 +820,8 @@ fn heuristic_route(
 
     let mut candidates: Vec<IntakeAlternative> = Vec::new();
 
-    for sp in &ctx.spaces {
-        let score = score_space(&lower_text, &tokens, sp);
+    for sp in ctx.eligible_spaces() {
+        let score = score_space(&lower_text, &tokens, sp, &ctx.default_folder);
         if score > 0.0 {
             candidates.push(IntakeAlternative {
                 action: IntakeAction::AppendExisting,
@@ -850,26 +900,105 @@ fn heuristic_route(
     (primary, Vec::new())
 }
 
-fn score_space(lower_text: &str, tokens: &BTreeSet<String>, sp: &OpenSpace) -> f64 {
+fn push_unique_alt(out: &mut Vec<IntakeAlternative>, cand: IntakeAlternative) {
+    let dup = out.iter().any(|existing| {
+        existing.action == cand.action
+            && existing.space_id == cand.space_id
+            && existing.folder == cand.folder
+    });
+    if !dup {
+        out.push(cand);
+    }
+}
+
+fn build_confirm_alternatives(
+    plan: &IntakeDecision,
+    text: &str,
+    ctx: &IntakeContext,
+) -> Vec<IntakeAlternative> {
+    let mut out: Vec<IntakeAlternative> = Vec::new();
+
+    push_unique_alt(
+        &mut out,
+        IntakeAlternative {
+            action: plan.action,
+            space_id: plan.space_id.clone(),
+            space_name: if plan.space_name.is_empty() {
+                derive_space_name(text, &plan.folder)
+            } else {
+                plan.space_name.clone()
+            },
+            folder: plan.folder.clone(),
+            confidence: plan.confidence,
+            reason: plan.reason.clone(),
+        },
+    );
+    for alt in &plan.alternatives {
+        if out.len() >= 2 {
+            break;
+        }
+        push_unique_alt(&mut out, alt.clone());
+    }
+    if out.len() < 2 && !out.iter().any(|a| a.action == IntakeAction::CreateSpace) {
+        let folder = validate_folder(&plan.folder, ctx);
+        push_unique_alt(
+            &mut out,
+            IntakeAlternative {
+                action: IntakeAction::CreateSpace,
+                space_id: None,
+                space_name: derive_space_name(text, &folder),
+                folder,
+                confidence: 0.50,
+                reason: "create a new space for this request".to_owned(),
+            },
+        );
+    }
+    out.truncate(2);
+    out
+}
+
+fn score_space(
+    lower_text: &str,
+    tokens: &BTreeSet<String>,
+    sp: &OpenSpace,
+    default_folder: &str,
+) -> f64 {
     let mut score = 0.0_f64;
     let name_lower = sp.name.to_ascii_lowercase();
-    if name_lower.len() >= 2 && contains_word(lower_text, &name_lower) {
-        score += 0.65;
-    } else {
-        let name_tokens = tokenize(&sp.name);
-        let overlap = overlap_ratio(&name_tokens, tokens);
-        if overlap > 0.0 {
-            score += 0.45 * overlap;
-        }
-    }
-
-    let folder_base = Path::new(&sp.folder)
+    let default_base = Path::new(default_folder)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if folder_base.len() >= 3 && contains_word(lower_text, &folder_base) {
-        score = score.max(0.55) + 0.15;
+    let is_generic_container = sp.folder == default_folder && name_lower == default_base;
+
+    if !is_generic_container {
+        if name_lower.len() >= 2 && contains_word(lower_text, &name_lower) {
+            score += 0.65;
+        } else {
+            let name_tokens = tokenize(&sp.name);
+            let overlap = overlap_ratio(&name_tokens, tokens);
+            if name_tokens.len() >= 2 && (overlap - 1.0).abs() < f64::EPSILON {
+                score += 0.65;
+            } else if overlap > 0.0 {
+                score += 0.45 * overlap;
+            }
+        }
+    }
+
+    if sp.folder != default_folder {
+        let folder_base = Path::new(&sp.folder)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let folder_tokens = tokenize(&folder_base);
+        let folder_full_match = (folder_base.len() >= 3 && contains_word(lower_text, &folder_base))
+            || (folder_tokens.len() >= 2
+                && (overlap_ratio(&folder_tokens, tokens) - 1.0).abs() < f64::EPSILON);
+        if folder_full_match {
+            score = score.max(0.55) + 0.15;
+        }
     }
 
     if score > 0.0 && sp.lead_terminal.is_some() {
@@ -886,7 +1015,9 @@ fn score_repo(lower_text: &str, tokens: &BTreeSet<String>, repo: &RepoCatalogEnt
     } else {
         let repo_tokens = tokenize(&repo.name);
         let overlap = overlap_ratio(&repo_tokens, tokens);
-        if overlap > 0.0 {
+        if repo_tokens.len() >= 2 && (overlap - 1.0).abs() < f64::EPSILON {
+            score += 0.72;
+        } else if overlap > 0.0 {
             score += 0.50 * overlap;
         }
     }
@@ -960,6 +1091,92 @@ fn derive_space_name(text: &str, folder: &str) -> String {
     }
 }
 
+fn parse_bot_state_json(raw: &str) -> BotExclusions {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return BotExclusions::default();
+    };
+    let mut exclusions = BotExclusions::default();
+    if let Some(arr) = val.get("bot_space_ids").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                exclusions.space_ids.insert(id.to_owned());
+            }
+        }
+    }
+    if let Some(arr) = val.get("bot_names").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                exclusions.names.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(bots) = val.get("bots").and_then(Value::as_object) {
+        for (name, entry) in bots {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                exclusions.names.insert(trimmed.to_ascii_lowercase());
+            }
+            if let Some(id) = entry
+                .get("space_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                exclusions.space_ids.insert(id.to_owned());
+            }
+        }
+    }
+    exclusions
+}
+
+fn gather_bot_exclusions(home: &str) -> BotExclusions {
+    let mut exclusions = BotExclusions::default();
+
+    let state_path = std::env::var("HERDR_BOTS_STATE")
+        .or_else(|_| std::env::var("HM_BOTS_STATE"))
+        .map_or_else(
+            |_| PathBuf::from(home).join(".local/share/herdr-bots/state.json"),
+            PathBuf::from,
+        );
+    if let Ok(raw) = std::fs::read_to_string(&state_path) {
+        exclusions.merge(parse_bot_state_json(&raw));
+    }
+
+    let cfg_dir = std::env::var("HERDR_BOTS_CONFIG_DIR").map_or_else(
+        |_| PathBuf::from(home).join(".config/herdr-bots"),
+        PathBuf::from,
+    );
+    if let Ok(entries) = std::fs::read_dir(&cfg_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
+                && let Some(name) = parsed
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                exclusions.names.insert(name.to_ascii_lowercase());
+                continue;
+            }
+            if let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                exclusions.names.insert(stem.to_ascii_lowercase());
+            }
+        }
+    }
+
+    exclusions
+}
+
 fn gather_live_context() -> IntakeContext {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
     let work_dir = PathBuf::from(&home).join("Work");
@@ -969,18 +1186,27 @@ fn gather_live_context() -> IntakeContext {
         home.clone()
     };
 
-    let spaces = gather_open_spaces();
+    let bot_exclusions = gather_bot_exclusions(&home);
+    let spaces = gather_open_spaces(&bot_exclusions);
     let repos = gather_repo_catalog(&home);
 
     IntakeContext {
         spaces,
         repos,
+        bot_exclusions,
         default_folder,
         enforce_fs_exists: true,
     }
 }
 
-fn gather_open_spaces() -> Vec<OpenSpace> {
+fn gather_open_spaces(exclusions: &BotExclusions) -> Vec<OpenSpace> {
+    list_all_open_spaces()
+        .into_iter()
+        .filter(|sp| !exclusions.is_bot_space(&sp.id, &sp.name))
+        .collect()
+}
+
+fn list_all_open_spaces() -> Vec<OpenSpace> {
     let app_ls = Command::new("herdr-app").arg("ls").output().ok();
     let Some(app_out) = app_ls.filter(|o| o.status.success()) else {
         return Vec::new();
@@ -1124,14 +1350,17 @@ fn gather_repo_catalog(home: &str) -> Vec<RepoCatalogEntry> {
 }
 
 fn build_routing_prompt(text: &str, ctx: &IntakeContext) -> String {
-    let spaces_json = serde_json::to_string(&ctx.spaces).unwrap_or_else(|_| "[]".to_owned());
+    let eligible = ctx.eligible_spaces();
+    let spaces_json = serde_json::to_string(&eligible).unwrap_or_else(|_| "[]".to_owned());
     let repos_json = serde_json::to_string(&ctx.repos).unwrap_or_else(|_| "[]".to_owned());
     format!(
         "You are a fast System-1 router. Return ONLY valid JSON with keys: \
          action (\"append_existing\" or \"create_space\"), space_id (string or null), \
          space_name (string), folder (string from repos or spaces or default_folder), \
          confidence (0.0 to 1.0), reason (short string). \
-         Never invent a folder path or space_id not in the provided lists.\n\
+         Never invent a folder path or space_id not in the provided lists. \
+         Never route to bots; use \"append_existing\" only when an open space clearly matches \
+         the request's topic or project, otherwise choose \"create_space\" in the matching repo.\n\
          default_folder: {}\n\
          open_spaces: {}\n\
          repos: {}\n\
@@ -1371,6 +1600,7 @@ mod tests {
                     path: "/home/example/Work/design".to_owned(),
                 },
             ],
+            bot_exclusions: BotExclusions::default(),
             default_folder: "/home/example/Work".to_owned(),
             enforce_fs_exists: false,
         }
@@ -1527,5 +1757,216 @@ mod tests {
             &exec,
         );
         assert_eq!(err.status, IntakeStatus::Error);
+    }
+
+    fn bot_fixture_context() -> IntakeContext {
+        let bot_state = r#"{
+            "bots": {
+                "triage-bot": {"space_id": "sp-bot-triage"},
+                "ops-bot": {"space_id": "sp-bot-ops"}
+            },
+            "bot_space_ids": ["sp-bot-triage", "sp-bot-ops"],
+            "bot_names": ["triage-bot", "ops-bot", "librarian"]
+        }"#;
+        let exclusions = parse_bot_state_json(bot_state);
+        assert!(exclusions.is_bot_space("sp-bot-triage", "triage-bot"));
+        assert!(exclusions.is_bot_space("sp-unknown", "LIBRARIAN"));
+        assert!(!exclusions.is_bot_space("sp-user", "storefront-work"));
+
+        IntakeContext {
+            spaces: vec![
+                OpenSpace {
+                    id: "sp-bot-triage".to_owned(),
+                    name: "triage-bot".to_owned(),
+                    folder: "/home/example/Work/z/storefront".to_owned(),
+                    lead_terminal: Some("t6qp".to_owned()),
+                    terminal_count: 1,
+                },
+                OpenSpace {
+                    id: "sp-bot-ops".to_owned(),
+                    name: "ops-bot".to_owned(),
+                    folder: "/home/example/Work/z/storefront".to_owned(),
+                    lead_terminal: Some("t6s0".to_owned()),
+                    terminal_count: 1,
+                },
+                OpenSpace {
+                    id: "sp-work".to_owned(),
+                    name: "Work".to_owned(),
+                    folder: "/home/example/Work".to_owned(),
+                    lead_terminal: Some("t6s1".to_owned()),
+                    terminal_count: 1,
+                },
+            ],
+            repos: vec![
+                RepoCatalogEntry {
+                    name: "storefront".to_owned(),
+                    path: "/home/example/Work/z/storefront".to_owned(),
+                },
+                RepoCatalogEntry {
+                    name: "herdr-mobile".to_owned(),
+                    path: "/home/example/Work/herdr-mobile".to_owned(),
+                },
+            ],
+            bot_exclusions: exclusions,
+            default_folder: "/home/example/Work".to_owned(),
+            enforce_fs_exists: false,
+        }
+    }
+
+    #[test]
+    fn bot_spaces_are_never_routed_even_when_sharing_repo_folder() {
+        let ctx = bot_fixture_context();
+
+        // 1. Heuristic routing creates a new storefront space instead of appending to bot spaces.
+        let exec = RecordingExecutor::default();
+        let dec = run_intake(
+            &IntakeOpts {
+                text: "check storefront checkout issue".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &exec,
+        );
+        assert_eq!(dec.status, IntakeStatus::Created);
+        assert_eq!(dec.action, IntakeAction::CreateSpace);
+        assert_eq!(dec.folder, "/home/example/Work/z/storefront");
+        assert!(exec.sent.lock().is_ok_and(|g| g.is_empty()));
+        assert!(
+            dec.alternatives.iter().all(|a| {
+                !matches!(a.space_id.as_deref(), Some("sp-bot-triage" | "sp-bot-ops"))
+            })
+        );
+
+        // 2. Even if an LLM proposes a bot space_id, guardrails reject it and never send to a bot.
+        let llm_exec = RecordingExecutor::default();
+        let bot_router = StaticRouter {
+            response: Some((
+                RawRouterProposal {
+                    action: IntakeAction::AppendExisting,
+                    space_id: Some("sp-bot-ops".to_owned()),
+                    space_name: Some("ops-bot".to_owned()),
+                    folder: Some("/home/example/Work/z/storefront".to_owned()),
+                    confidence: Some(0.95),
+                    reason: Some("matched storefront".to_owned()),
+                },
+                RouterSource::ResidentLlm,
+            )),
+        };
+        let llm_dec = run_intake(
+            &IntakeOpts {
+                text: "check storefront alerts".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Enabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &bot_router,
+            &llm_exec,
+        );
+        assert_eq!(llm_dec.status, IntakeStatus::NeedsConfirm);
+        assert_eq!(llm_dec.action, IntakeAction::CreateSpace);
+        assert_eq!(llm_dec.space_id, None);
+        assert!(llm_exec.sent.lock().is_ok_and(|g| g.is_empty()));
+
+        // 3. Explicit --confirm-space against a bot space errors cleanly.
+        let err = run_intake(
+            &IntakeOpts {
+                text: "check storefront alerts".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: Some("sp-bot-ops".to_owned()),
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &llm_exec,
+        );
+        assert_eq!(err.status, IntakeStatus::Error);
+        assert!(err.reason.contains("bot"));
+
+        // 4. Routing prompt never leaks bot spaces to the LLM.
+        let prompt = build_routing_prompt("check storefront", &ctx);
+        assert!(!prompt.contains("sp-bot-triage"));
+        assert!(!prompt.contains("sp-bot-ops"));
+    }
+
+    #[test]
+    fn voice_dictated_hyphenated_repo_and_generic_work_space_route_cleanly() {
+        let ctx = bot_fixture_context();
+
+        let mobile_exec = RecordingExecutor::default();
+        let mobile = run_intake(
+            &IntakeOpts {
+                text: "fix reconnect in herdr mobile".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &mobile_exec,
+        );
+        assert_eq!(mobile.status, IntakeStatus::Created);
+        assert_eq!(mobile.action, IntakeAction::CreateSpace);
+        assert_eq!(mobile.folder, "/home/example/Work/herdr-mobile");
+
+        let work_exec = RecordingExecutor::default();
+        let work_dec = run_intake(
+            &IntakeOpts {
+                text: "work on storefront metrics".to_owned(),
+                execution: ExecutionMode::PlanOnly,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &work_exec,
+        );
+        assert_eq!(work_dec.action, IntakeAction::CreateSpace);
+        assert_eq!(work_dec.folder, "/home/example/Work/z/storefront");
+    }
+
+    #[test]
+    fn needs_confirm_always_provides_actionable_create_space_alternative() {
+        let ctx = fixture_context();
+        let exec = RecordingExecutor::default();
+        let dec = run_intake(
+            &IntakeOpts {
+                text: "brainstorm Q3 roadmap".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &exec,
+        );
+        assert_eq!(dec.status, IntakeStatus::NeedsConfirm);
+        assert_ne!(dec.alternatives, Vec::<IntakeAlternative>::new());
+        assert!(
+            dec.alternatives
+                .iter()
+                .any(|a| a.action == IntakeAction::CreateSpace)
+        );
     }
 }
