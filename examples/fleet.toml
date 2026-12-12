@@ -31,6 +31,8 @@ ci_workflow = "Checks"
 # model access, credentials, or quota. Paid api-key accounts are explicit-toggle only (`--account`).
 fallback_clients = ["claude", "agy", "codex"]
 
+# `enabled` is the one switch for an account: dispatch, `fleet clients`, Herdr menus and usage
+# panels follow it. List with `fleet accounts`; change with `fleet accounts enable|disable NAME`.
 [workers.accounts.primary]
 client = "codex"
 home = "~/.codex"

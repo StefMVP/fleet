@@ -1,5 +1,6 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod accounts;
 mod batch;
 mod commands;
 mod env_cmd;
@@ -24,6 +25,14 @@ use fleet_core::config::FleetConfig;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountsAction {
+    /// Turn an account on (`[workers.accounts.NAME]` in fleet.toml).
+    Enable { name: String },
+    /// Turn an account off: dispatch, Herdr menus and usage panels skip it.
+    Disable { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -301,6 +310,13 @@ enum Commands {
         /// Show which sessions would be closed without closing them.
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List worker accounts, or turn one on or off (`fleet accounts enable|disable NAME`).
+    Accounts {
+        #[command(subcommand)]
+        action: Option<AccountsAction>,
         #[arg(long)]
         json: bool,
     },
@@ -1132,6 +1148,11 @@ fn run() -> Result<()> {
             dry_run,
             json,
         })?,
+        Commands::Accounts { action, json } => match action {
+            None => accounts::cmd_list(json)?,
+            Some(AccountsAction::Enable { name }) => accounts::cmd_set(&name, true)?,
+            Some(AccountsAction::Disable { name }) => accounts::cmd_set(&name, false)?,
+        },
         Commands::Clients { json } => session::cmd_clients(json)?,
         Commands::Signal {
             session,
