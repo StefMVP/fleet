@@ -7,6 +7,26 @@
 
 Turn the spare machines on your desk into one cluster. fleet runs coding agents, sandboxed jobs, and heavy tests on whichever box has room.
 
+## Hardware video playback on Linux
+
+Run `fleet browser install` on each browser host. This installs a per-user
+Chromium launcher and Playwright CLI configuration. Host jobs put the launcher
+on PATH and expose its absolute path in `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`.
+Pass that value as Playwright's `executablePath`. A bare Playwright launch
+does not read this variable.
+
+Install system Chromium, the GPU's VA-API driver, and Weston with GL support
+or Gamescope at `~/.local/bin/gamescope`. The launcher runs a private Wayland
+display because Chromium's headless backend can advertise HEVC and then fail
+to import the decoded frames. Use Node 18+, FFmpeg with libx264 and libx265,
+and `npm install --prefix ~/.cache/fleet/browser --ignore-scripts playwright-core@1.58.2`
+for the check. No browser download is needed.
+
+Run `fleet job run --backend HOST -- fleet browser check`. Add `--plain` to
+measure the system binary alone. The check requires MSE support, advancing
+frames, nonzero width, error-free completion and a platform decoder for both
+synthetic samples. A failed check exits nonzero.
+
 ## Why
 
 - **Stop melting your laptop.** Ten agents and a test suite on one machine make everything slow. fleet reads the real load on each box (CPU, memory, IO, heat and free disk) and runs each job in a local, Docker or microsandbox environment where it fits.

@@ -3,6 +3,7 @@
 mod accounts;
 mod batch;
 mod bot;
+mod browser;
 mod commands;
 mod env_cmd;
 mod gate;
@@ -38,6 +39,11 @@ enum AccountsAction {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Install the host Chromium launcher or verify hardware playback.
+    Browser {
+        #[command(subcommand)]
+        action: browser::Action,
+    },
     /// Detect installed CLIs/backends and generate a portable `fleet.toml`.
     Init {
         #[arg(long)]
@@ -970,6 +976,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse_from(raw_args);
     match cli.command {
         Commands::Init { write } => commands::cmd_init(write)?,
+        Commands::Browser { action } => browser::run(action)?,
         Commands::Schema => println!("{}", FleetConfig::json_schema()?),
         Commands::Doctor { json } => commands::cmd_doctor(json)?,
         Commands::Snapshot { json } => {

@@ -207,7 +207,9 @@ impl SandboxProvider for LocalDirSandboxProvider {
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        let owned_argv = build_local_scoped_argv(cpus, argv, systemd_user_scope_available());
+        let browser_argv = ["sh", "-c", BROWSER_ENV, "fleet-job"];
+        let profiled: Vec<_> = browser_argv.iter().chain(argv).copied().collect();
+        let owned_argv = build_local_scoped_argv(cpus, &profiled, systemd_user_scope_available());
         let exec_argv: Vec<&str> = owned_argv.iter().map(String::as_str).collect();
         Transport::Local
             .run(&exec_argv, Some(&work), None, timeout)
@@ -293,9 +295,28 @@ fn build_ssh_create_script(dir: &str, workdir: Option<&str>, host: &str) -> Stri
     )
 }
 
+// Only hosts provisioned with fleet browser install opt in.
+const BROWSER_ENV: &str = r#"
+dir="$HOME/.local/share/fleet/browser"
+if [ -x "$dir/chromium" ]; then
+    case "${1##*/}" in
+      chromium|chromium-browser|google-chrome|google-chrome-stable|playwright|playwright-cli)
+        if [ "${FLEET_ALLOW_REAL_DISPLAY:-}" != 1 ] &&
+           { [ "$(hostname -s)" = lab ] || [ -n "$DISPLAY$WAYLAND_DISPLAY$WAYLAND_SOCKET" ]; }; then
+            echo "Run browser jobs on an off-screen worker" >&2
+            exit 2
+        fi ;;
+    esac
+    export PATH="$dir:$PATH"
+    export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-$dir/chromium}"
+fi
+exec "$@"
+"#;
+
 fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
-    let cmd_str = argv
+    let cmd_str = ["sh", "-c", BROWSER_ENV, "fleet-job"]
         .iter()
+        .chain(argv)
         .map(|tok| crate::transport::shell_quote(tok))
         .collect::<Vec<_>>()
         .join(" ");
@@ -913,6 +934,34 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(ok_sb.join(".sandbox-workdir"))?,
             "~"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_profile_preserves_job_arguments() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join(".local/share/fleet/browser");
+        std::fs::create_dir_all(&dir)?;
+        std::os::unix::fs::symlink("/bin/true", dir.join("chromium"))?;
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                BROWSER_ENV,
+                "job",
+                "sh",
+                "-c",
+                r#"printf '%s:%s' "$PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH" "$1""#,
+                "job",
+                "a b;$",
+            ])
+            .env("HOME", root.path())
+            .env_remove("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+            .output()?;
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout)?,
+            format!("{}/chromium:a b;$", dir.display())
         );
         Ok(())
     }
