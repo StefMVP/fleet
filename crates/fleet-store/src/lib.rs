@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use fleet_core::scheduler::{BackendTelemetry, PlacementDecision, ResourceSample};
+pub use fleet_core::signals::SignalDeliveryState;
 use fleet_core::state::{AttemptId, JobRecord, JobState, LeaseEpoch, StateError};
 use fleet_core::watch::{WatchError, WatchNotice, WatchRecord, WatchState};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -123,6 +124,17 @@ CREATE TABLE IF NOT EXISTS leases (
     expires_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_leases_backend_exp ON leases (backend, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS signal_deliveries (
+    session_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    error TEXT,
+    PRIMARY KEY (session_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_signal_deliveries_updated ON signal_deliveries (updated_at_ms);
 ";
 
 #[derive(Debug, Error)]
@@ -1078,6 +1090,233 @@ impl FleetStore {
         }
         Ok(out)
     }
+
+    /// Atomically claims `(session_id, event_id)` as `InFlight` before calling
+    /// `SessionHost::send_signal`, pruning entries older than `SIGNAL_RETENTION_MS`.
+    pub fn claim_signal_delivery(
+        &mut self,
+        session_id: &str,
+        event_id: &str,
+        now_ms: i64,
+    ) -> Result<SignalClaimOutcome, StoreError> {
+        self.claim_signal_delivery_with_windows(
+            session_id,
+            event_id,
+            now_ms,
+            SIGNAL_IN_FLIGHT_STALE_MS,
+            SIGNAL_RETENTION_MS,
+        )
+    }
+
+    /// Configurable-window variant of `claim_signal_delivery` for deterministic tests.
+    pub fn claim_signal_delivery_with_windows(
+        &mut self,
+        session_id: &str,
+        event_id: &str,
+        now_ms: i64,
+        stale_in_flight_ms: i64,
+        retention_ms: i64,
+    ) -> Result<SignalClaimOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prune_cutoff = now_ms.saturating_sub(retention_ms);
+        tx.execute(
+            "DELETE FROM signal_deliveries WHERE updated_at_ms < ?1",
+            params![prune_cutoff],
+        )?;
+
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT state, updated_at_ms
+                 FROM signal_deliveries
+                 WHERE session_id = ?1 AND event_id = ?2",
+                params![session_id, event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let outcome = match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO signal_deliveries
+                        (session_id, event_id, state, created_at_ms, updated_at_ms, error)
+                     VALUES (?1, ?2, ?3, ?4, ?4, NULL)",
+                    params![
+                        session_id,
+                        event_id,
+                        SignalDeliveryState::InFlight.as_str(),
+                        now_ms,
+                    ],
+                )?;
+                SignalClaimOutcome::Claimed
+            }
+            Some((state_raw, updated_at_ms)) => {
+                let existing_state = state_raw
+                    .parse::<SignalDeliveryState>()
+                    .map_err(StoreError::CorruptState)?;
+                match existing_state {
+                    SignalDeliveryState::Delivered => SignalClaimOutcome::DuplicateSuppressed {
+                        existing_state: SignalDeliveryState::Delivered,
+                        claimed_at_ms: updated_at_ms,
+                    },
+                    SignalDeliveryState::InFlight
+                        if now_ms.saturating_sub(updated_at_ms) < stale_in_flight_ms =>
+                    {
+                        SignalClaimOutcome::DuplicateSuppressed {
+                            existing_state: SignalDeliveryState::InFlight,
+                            claimed_at_ms: updated_at_ms,
+                        }
+                    }
+                    SignalDeliveryState::InFlight | SignalDeliveryState::Failed => {
+                        tx.execute(
+                            "UPDATE signal_deliveries
+                             SET state = ?1, updated_at_ms = ?2, error = NULL
+                             WHERE session_id = ?3 AND event_id = ?4",
+                            params![
+                                SignalDeliveryState::InFlight.as_str(),
+                                now_ms,
+                                session_id,
+                                event_id,
+                            ],
+                        )?;
+                        SignalClaimOutcome::Claimed
+                    }
+                }
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Marks a previously claimed `(session_id, event_id)` delivery as `Delivered`.
+    pub fn mark_signal_delivered(
+        &mut self,
+        session_id: &str,
+        event_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE signal_deliveries
+             SET state = ?1, updated_at_ms = ?2, error = NULL
+             WHERE session_id = ?3 AND event_id = ?4",
+            params![
+                SignalDeliveryState::Delivered.as_str(),
+                now_ms,
+                session_id,
+                event_id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("{session_id}:{event_id}")));
+        }
+        Ok(())
+    }
+
+    /// Marks an `InFlight` delivery as `Failed` after a deterministic pre-delivery error.
+    /// Never downgrades an already-`Delivered` row.
+    pub fn mark_signal_failed(
+        &mut self,
+        session_id: &str,
+        event_id: &str,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE signal_deliveries
+             SET state = ?1, updated_at_ms = ?2, error = ?3
+             WHERE session_id = ?4 AND event_id = ?5 AND state = ?6",
+            params![
+                SignalDeliveryState::Failed.as_str(),
+                now_ms,
+                error,
+                session_id,
+                event_id,
+                SignalDeliveryState::InFlight.as_str(),
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Looks up a signal delivery record by `(session_id, event_id)`.
+    pub fn get_signal_delivery(
+        &self,
+        session_id: &str,
+        event_id: &str,
+    ) -> Result<Option<SignalDeliveryRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT session_id, event_id, state, created_at_ms, updated_at_ms, error
+                 FROM signal_deliveries
+                 WHERE session_id = ?1 AND event_id = ?2",
+                params![session_id, event_id],
+                row_to_signal_delivery,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Deletes signal delivery entries whose `updated_at_ms` is older than `now_ms - retention_ms`.
+    pub fn prune_signal_deliveries(
+        &mut self,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let cutoff = now_ms.saturating_sub(retention_ms);
+        let deleted = self.conn.execute(
+            "DELETE FROM signal_deliveries WHERE updated_at_ms < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+}
+
+/// How long an `InFlight` signal delivery suppresses retries before being considered stale (10 min).
+pub const SIGNAL_IN_FLIGHT_STALE_MS: i64 = 10 * 60 * 1000;
+
+/// Retention window for signal delivery dedup entries before pruning (7 days).
+pub const SIGNAL_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalClaimOutcome {
+    Claimed,
+    DuplicateSuppressed {
+        existing_state: SignalDeliveryState,
+        claimed_at_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignalDeliveryRecord {
+    pub session_id: String,
+    pub event_id: String,
+    pub state: SignalDeliveryState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub error: Option<String>,
+}
+
+fn row_to_signal_delivery(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<SignalDeliveryRecord, StoreError>> {
+    let session_id: String = row.get(0)?;
+    let event_id: String = row.get(1)?;
+    let state_raw: String = row.get(2)?;
+    let created_at_ms: i64 = row.get(3)?;
+    let updated_at_ms: i64 = row.get(4)?;
+    let error: Option<String> = row.get(5)?;
+    let parsed = state_raw
+        .parse::<SignalDeliveryState>()
+        .map_err(StoreError::CorruptState)
+        .map(|state| SignalDeliveryRecord {
+            session_id,
+            event_id,
+            state,
+            created_at_ms,
+            updated_at_ms,
+            error,
+        });
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1884,6 +2123,203 @@ mod tests {
             store.consecutive_failed_sandbox_tasks("org/app", "clippy", Some("sha1"))?,
             Vec::<String>::new()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn signal_delivery_lifecycle_in_flight_delivered_failed_and_pruning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fleet.db");
+        let t0: i64 = 1_797_078_400_000;
+
+        {
+            let mut store = FleetStore::open(&path)?;
+            assert_eq!(
+                store.claim_signal_delivery("t73z", "land:58:done", t0)?,
+                SignalClaimOutcome::Claimed
+            );
+            let rec = store
+                .get_signal_delivery("t73z", "land:58:done")?
+                .ok_or("missing in-flight record")?;
+            assert_eq!(rec.state, SignalDeliveryState::InFlight);
+            assert_eq!(rec.created_at_ms, t0);
+
+            // Retry while InFlight (e.g. caller killed at 10s, retried at 12s) is suppressed.
+            assert_eq!(
+                store.claim_signal_delivery("t73z", "land:58:done", t0 + 12_000)?,
+                SignalClaimOutcome::DuplicateSuppressed {
+                    existing_state: SignalDeliveryState::InFlight,
+                    claimed_at_ms: t0,
+                }
+            );
+        }
+
+        // Reopen persisted SQLite DB (simulating a brand-new `fleet signal` process after kill).
+        let mut store = FleetStore::open(&path)?;
+        assert_eq!(
+            store.claim_signal_delivery("t73z", "land:58:done", t0 + 24_000)?,
+            SignalClaimOutcome::DuplicateSuppressed {
+                existing_state: SignalDeliveryState::InFlight,
+                claimed_at_ms: t0,
+            }
+        );
+
+        // Mark delivered: permanently suppresses duplicates even past the InFlight stale window.
+        store.mark_signal_delivered("t73z", "land:58:done", t0 + 25_000)?;
+        assert_eq!(
+            store.claim_signal_delivery(
+                "t73z",
+                "land:58:done",
+                t0 + SIGNAL_IN_FLIGHT_STALE_MS + 60_000
+            )?,
+            SignalClaimOutcome::DuplicateSuppressed {
+                existing_state: SignalDeliveryState::Delivered,
+                claimed_at_ms: t0 + 25_000,
+            }
+        );
+
+        // Late failure cannot downgrade an already-Delivered row.
+        assert!(!store.mark_signal_failed("t73z", "land:58:done", "late err", t0 + 30_000)?);
+        let delivered = store
+            .get_signal_delivery("t73z", "land:58:done")?
+            .ok_or("missing delivered record")?;
+        assert_eq!(delivered.state, SignalDeliveryState::Delivered);
+
+        // Different session_id with same event_id is independent.
+        assert_eq!(
+            store.claim_signal_delivery("t99a", "land:58:done", t0 + 30_000)?,
+            SignalClaimOutcome::Claimed
+        );
+        // Different event_id with same session_id is independent.
+        assert_eq!(
+            store.claim_signal_delivery("t73z", "land:59:done", t0 + 30_000)?,
+            SignalClaimOutcome::Claimed
+        );
+
+        // Deterministic pre-delivery error transitions InFlight -> Failed and allows retry.
+        assert!(store.mark_signal_failed(
+            "t73z",
+            "land:59:done",
+            "session not found",
+            t0 + 31_000
+        )?);
+        let failed = store
+            .get_signal_delivery("t73z", "land:59:done")?
+            .ok_or("missing failed record")?;
+        assert_eq!(failed.state, SignalDeliveryState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("session not found"));
+        assert_eq!(
+            store.claim_signal_delivery("t73z", "land:59:done", t0 + 32_000)?,
+            SignalClaimOutcome::Claimed
+        );
+
+        // Stale InFlight beyond SIGNAL_IN_FLIGHT_STALE_MS (10m) can be reclaimed.
+        assert_eq!(
+            store.claim_signal_delivery(
+                "t99a",
+                "land:58:done",
+                t0 + 30_000 + SIGNAL_IN_FLIGHT_STALE_MS
+            )?,
+            SignalClaimOutcome::Claimed
+        );
+
+        // Pruning deletes entries older than SIGNAL_RETENTION_MS (7d) and keeps recent ones.
+        let prune_time = t0 + SIGNAL_RETENTION_MS + 100_000;
+        let pruned = store.prune_signal_deliveries(prune_time, SIGNAL_RETENTION_MS)?;
+        assert_eq!(pruned, 2);
+        assert!(store.get_signal_delivery("t73z", "land:58:done")?.is_none());
+        assert!(store.get_signal_delivery("t73z", "land:59:done")?.is_none());
+        assert!(store.get_signal_delivery("t99a", "land:58:done")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_db_migrates_safely_to_add_signal_deliveries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, repo TEXT NOT NULL,
+                    branch TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL,
+                    lease_epoch INTEGER NOT NULL, session_id TEXT, backend TEXT,
+                    note TEXT, proof TEXT, created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER,
+                    delivered_at_ms INTEGER
+                );
+                INSERT INTO jobs VALUES (
+                    'j1', 'Existing job', 'org/app', 'main', 'running', 1, 1,
+                    't1', 'local', NULL, NULL, 100, 100, NULL, NULL
+                );",
+            )?;
+        }
+
+        let mut store = FleetStore::open(&path)?;
+        let existing = store
+            .get_job("j1")?
+            .ok_or("legacy job missing after migration")?;
+        assert_eq!(existing.title, "Existing job");
+        assert_eq!(
+            store.claim_signal_delivery("t1", "ev-migrated", 5_000)?,
+            SignalClaimOutcome::Claimed
+        );
+        store.mark_signal_delivered("t1", "ev-migrated", 5_100)?;
+        assert_eq!(
+            store.claim_signal_delivery("t1", "ev-migrated", 6_000)?,
+            SignalClaimOutcome::DuplicateSuppressed {
+                existing_state: SignalDeliveryState::Delivered,
+                claimed_at_ms: 5_100,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_signal_claims_allow_only_one_winner() -> Result<(), Box<dyn std::error::Error>> {
+        const WORKERS: usize = 8;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("concurrent-signal.db");
+        let _init = FleetStore::open(&path)?;
+        let barrier = std::sync::Barrier::new(WORKERS);
+
+        let outcomes: Vec<SignalClaimOutcome> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    scope.spawn(|| -> Result<SignalClaimOutcome, StoreError> {
+                        let mut store = FleetStore::open(&path)?;
+                        barrier.wait();
+                        store.claim_signal_delivery("t73z", "land:58:done", 100_000)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().and_then(Result::ok))
+                .collect()
+        });
+
+        assert_eq!(outcomes.len(), WORKERS);
+        let claimed = outcomes
+            .iter()
+            .filter(|o| matches!(o, SignalClaimOutcome::Claimed))
+            .count();
+        let suppressed = outcomes
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    SignalClaimOutcome::DuplicateSuppressed {
+                        existing_state: SignalDeliveryState::InFlight,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(claimed, 1, "exactly one concurrent caller may claim");
+        assert_eq!(suppressed, WORKERS - 1);
         Ok(())
     }
 }

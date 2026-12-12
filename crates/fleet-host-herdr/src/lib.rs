@@ -1333,6 +1333,7 @@ mod tests {
         rm_fail_remaining: u32,
         rm_calls: Vec<String>,
         kill_calls: Vec<String>,
+        send_calls: Vec<Vec<String>>,
         last_run_cmd: Vec<String>,
         app_mode: AppMode,
         next_spawn_screen: Option<String>,
@@ -1664,7 +1665,10 @@ mod tests {
                         .ok_or_else(|| SessionHostError::NotFound(id.to_owned()))?;
                     Ok("{}".to_owned())
                 }
-                Some("send") => Ok("{}".to_owned()),
+                Some("send") => {
+                    st.send_calls.push(args.to_vec());
+                    Ok("{}".to_owned())
+                }
                 _ => Err(SessionHostError::Protocol(format!(
                     "unexpected hc args: {args:?}"
                 ))),
@@ -2091,6 +2095,38 @@ mod tests {
         assert!(!st.terminals.contains_key("t71"));
         assert!(!st.kill_calls.iter().any(|id| id == "t71"));
         assert!(st.rm_calls.iter().any(|id| id == "t71"));
+        Ok(())
+    }
+
+    #[test]
+    fn send_signal_uses_plain_hc_send_without_force_or_if() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let runner = std::sync::Arc::new(SimHerdrRunner::new());
+        let host = HerdrSessionHost::with_runner(
+            std::sync::Arc::clone(&runner),
+            BTreeSet::from(["sp-bot".to_owned()]),
+        );
+        let sig = FleetSignal::EventWake {
+            event_id: "land:58:done".to_owned(),
+            summary: "land #58 merged".to_owned(),
+        };
+        host.send_signal("t73z", &sig)?;
+        let st = runner
+            .state
+            .lock()
+            .map_err(|_| "sim lock poisoned".to_owned())?;
+        assert_eq!(st.send_calls.len(), 1);
+        let args = &st.send_calls[0];
+        assert_eq!(
+            args.len(),
+            3,
+            "expected plain `hc send <session> <message>`"
+        );
+        assert_eq!(args[0], "send");
+        assert_eq!(args[1], "t73z");
+        assert!(args[2].starts_with("[fleet-signal] "));
+        assert!(args[2].contains("\"event_id\":\"land:58:done\""));
+        assert!(!args.iter().any(|a| a == "--force" || a == "--if"));
         Ok(())
     }
 }

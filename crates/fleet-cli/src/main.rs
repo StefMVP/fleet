@@ -333,6 +333,9 @@ enum Commands {
         kind: String,
         #[arg(long, default_value = "")]
         detail: String,
+        /// Optional deterministic event ID for idempotent wake signal deduplication.
+        #[arg(long)]
+        event_id: Option<String>,
     },
     /// Run the single-actor Fleet scheduler & sandbox recovery daemon loop.
     Serve {
@@ -1169,7 +1172,8 @@ fn run() -> Result<()> {
             session,
             kind,
             detail,
-        } => commands::cmd_signal(&session, &kind, &detail)?,
+            event_id,
+        } => commands::cmd_signal(&session, &kind, &detail, event_id.as_deref())?,
         Commands::Serve {
             interval_secs,
             max_ticks,
@@ -1323,6 +1327,53 @@ mod tests {
                 force: false,
                 ..
             } if terminals == &vec!["t652".to_owned(), "t653".to_owned()]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn signal_subcommand_parses_with_and_without_event_id() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let legacy = Cli::try_parse_from([
+            "fleet",
+            "signal",
+            "--session",
+            "t73z",
+            "--kind",
+            "wake",
+            "--detail",
+            "land #58 done",
+        ])?;
+        assert!(matches!(
+            legacy.command,
+            Commands::Signal {
+                ref session,
+                ref kind,
+                ref detail,
+                event_id: None,
+            } if session == "t73z" && kind == "wake" && detail == "land #58 done"
+        ));
+
+        let dedup = Cli::try_parse_from([
+            "fleet",
+            "signal",
+            "--session",
+            "t73z",
+            "--kind",
+            "wake",
+            "--detail",
+            "land #58 done",
+            "--event-id",
+            "land:58:done",
+        ])?;
+        assert!(matches!(
+            dedup.command,
+            Commands::Signal {
+                ref session,
+                ref kind,
+                ref detail,
+                event_id: Some(ref ev),
+            } if session == "t73z" && kind == "wake" && detail == "land #58 done" && ev == "land:58:done"
         ));
         Ok(())
     }

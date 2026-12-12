@@ -10,7 +10,9 @@ use fleet_adapters::alert::SystemAlertSink;
 use fleet_adapters::clock::{Clock, SystemClock};
 use fleet_adapters::entitlement::{EntitlementProbe, SystemEntitlementProbe};
 use fleet_adapters::sandbox::{LocalDirSandboxProvider, SandboxProvider, SshDirSandboxProvider};
-use fleet_adapters::session_host::{JsonSessionHost, SessionHost, TmuxSessionHost};
+use fleet_adapters::session_host::{
+    JsonSessionHost, SessionHost, SessionHostError, TmuxSessionHost,
+};
 use fleet_adapters::transport::Transport;
 use fleet_core::config::{BackendConfig, FleetConfig, SandboxProviderKind, SessionHostAdapter};
 use fleet_core::entitlement::{AccountEligibility, ApiOptIn, evaluate_entitlement};
@@ -33,7 +35,9 @@ use fleet_job::source::{
 use fleet_scheduler::rebalance::RunningWorkload;
 use fleet_scheduler::telemetry::{merge_warm_bases, probe_all_backends};
 use fleet_scheduler::{ProfileSizingReport, RouteOutput, SchedulerEngine, build_sizing_report};
-use fleet_store::{FleetStore, SandboxTaskRecord, SandboxTaskState};
+use fleet_store::{
+    FleetStore, SandboxTaskRecord, SandboxTaskState, SignalClaimOutcome, SignalDeliveryState,
+};
 
 pub(crate) fn probe_tool(bin: &str) -> bool {
     Command::new("sh")
@@ -728,36 +732,154 @@ pub(crate) fn cmd_route(
     Ok(())
 }
 
-pub(crate) fn cmd_signal(session_id: &str, kind: &str, detail: &str) -> Result<()> {
-    let cfg = load_config_or_default();
-    let signal = match kind {
-        "timebox" => FleetSignal::TimeboxWarning {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SignalDispatchOutcome {
+    Sent {
+        host_name: String,
+    },
+    DuplicateSuppressed {
+        event_id: String,
+        existing_state: SignalDeliveryState,
+    },
+}
+
+const fn is_deterministic_pre_delivery_error(err: &SessionHostError) -> bool {
+    matches!(
+        err,
+        SessionHostError::NotFound(_) | SessionHostError::Unavailable(_)
+    )
+}
+
+fn build_signal(
+    kind: &str,
+    detail: &str,
+    event_id: Option<&str>,
+    clock: &dyn Clock,
+) -> Result<FleetSignal> {
+    match kind {
+        "timebox" => Ok(FleetSignal::TimeboxWarning {
             pct_elapsed: 75,
             remaining_secs: 300,
-        },
-        "quota" => FleetSignal::QuotaHandoff {
+        }),
+        "quota" => Ok(FleetSignal::QuotaHandoff {
             account: "current".to_owned(),
             reason: detail.to_owned(),
-        },
-        "wake" => FleetSignal::EventWake {
-            event_id: format!("ev-{}", SystemClock.now_ms()),
+        }),
+        "wake" => Ok(FleetSignal::EventWake {
+            event_id: event_id.map_or_else(|| format!("ev-{}", clock.now_ms()), ToOwned::to_owned),
             summary: detail.to_owned(),
-        },
-        "stall" => FleetSignal::StallNudge {
+        }),
+        "stall" => Ok(FleetSignal::StallNudge {
             reason: detail.to_owned(),
             repeated_count: 3,
-        },
-        "drain" => FleetSignal::HostDraining {
+        }),
+        "drain" => Ok(FleetSignal::HostDraining {
             backend: detail.to_owned(),
             grace_secs: 60,
-        },
+        }),
         other => {
             anyhow::bail!("unknown signal kind '{other}'; choose timebox|quota|wake|stall|drain")
         }
+    }
+}
+
+pub(crate) fn dispatch_signal_with(
+    mut store: Option<&mut FleetStore>,
+    host: &dyn SessionHost,
+    clock: &dyn Clock,
+    session_id: &str,
+    kind: &str,
+    detail: &str,
+    event_id: Option<&str>,
+) -> Result<SignalDispatchOutcome> {
+    let normalized_event_id = match event_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("--event-id must not be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
     };
+
+    let signal = build_signal(kind, detail, normalized_event_id, clock)?;
+
+    if let (Some(id), Some(db)) = (normalized_event_id, store.as_deref_mut()) {
+        match db.claim_signal_delivery(session_id, id, clock.now_ms())? {
+            SignalClaimOutcome::DuplicateSuppressed { existing_state, .. } => {
+                return Ok(SignalDispatchOutcome::DuplicateSuppressed {
+                    event_id: id.to_owned(),
+                    existing_state,
+                });
+            }
+            SignalClaimOutcome::Claimed => {}
+        }
+    }
+
+    match host.send_signal(session_id, &signal) {
+        Ok(()) => {
+            if let (Some(id), Some(db)) = (normalized_event_id, store)
+                && let Err(err) = db.mark_signal_delivered(session_id, id, clock.now_ms())
+            {
+                eprintln!(
+                    "fleet: warning: signal delivered to {session_id} (event_id={id}) but failed to record delivery state: {err}"
+                );
+            }
+            Ok(SignalDispatchOutcome::Sent {
+                host_name: host.name().to_owned(),
+            })
+        }
+        Err(err) => {
+            if let (Some(id), Some(db)) = (normalized_event_id, store)
+                && is_deterministic_pre_delivery_error(&err)
+                && let Err(mark_err) =
+                    db.mark_signal_failed(session_id, id, &err.to_string(), clock.now_ms())
+            {
+                eprintln!(
+                    "fleet: warning: failed to record signal failure state for {session_id} (event_id={id}): {mark_err}"
+                );
+            }
+            Err(err.into())
+        }
+    }
+}
+
+pub(crate) fn cmd_signal(
+    session_id: &str,
+    kind: &str,
+    detail: &str,
+    event_id: Option<&str>,
+) -> Result<()> {
+    let cfg = load_config_or_default();
     let host: Box<dyn SessionHost> = build_session_host(&cfg)?;
-    host.send_signal(session_id, &signal)?;
-    println!("Sent signal {:?} to {session_id} via {}", kind, host.name());
+    let mut store = if event_id.is_some() {
+        Some(FleetStore::open(&default_db_path())?)
+    } else {
+        None
+    };
+    let outcome = dispatch_signal_with(
+        store.as_mut(),
+        host.as_ref(),
+        &SystemClock,
+        session_id,
+        kind,
+        detail,
+        event_id,
+    )?;
+    match outcome {
+        SignalDispatchOutcome::Sent { host_name } => {
+            println!("Sent signal {kind:?} to {session_id} via {host_name}");
+        }
+        SignalDispatchOutcome::DuplicateSuppressed {
+            event_id,
+            existing_state,
+        } => {
+            println!(
+                "Signal {kind:?} for {session_id} (event_id={event_id}, state={existing_state}) duplicate suppressed"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2831,5 +2953,350 @@ mod tests {
             derive_git_cache_key(None, &spec, &propagated_a),
             derive_git_cache_key(None, &spec, &propagated_b)
         );
+    }
+
+    #[derive(Debug)]
+    struct FailingSignalHost<'a> {
+        inner: &'a fleet_adapters::session_host::SimSessionHost,
+        next_error: std::sync::Mutex<Option<SessionHostError>>,
+        deliver_before_error: bool,
+    }
+
+    impl SessionHost for FailingSignalHost<'_> {
+        fn name(&self) -> &'static str {
+            "failing-sim"
+        }
+
+        fn list_sessions(
+            &self,
+        ) -> std::result::Result<Vec<fleet_adapters::session_host::SessionInfo>, SessionHostError>
+        {
+            self.inner.list_sessions()
+        }
+
+        fn create_session(
+            &self,
+            req: &fleet_adapters::session_host::CreateSessionRequest,
+        ) -> std::result::Result<fleet_adapters::session_host::SessionInfo, SessionHostError>
+        {
+            self.inner.create_session(req)
+        }
+
+        fn attach_session(
+            &self,
+            session_id: &str,
+            workspace_id: &str,
+            title: Option<&str>,
+        ) -> std::result::Result<fleet_adapters::session_host::SessionInfo, SessionHostError>
+        {
+            self.inner.attach_session(session_id, workspace_id, title)
+        }
+
+        fn send_prompt(
+            &self,
+            session_id: &str,
+            text: &str,
+        ) -> std::result::Result<(), SessionHostError> {
+            self.inner.send_prompt(session_id, text)
+        }
+
+        fn send_signal(
+            &self,
+            session_id: &str,
+            signal: &FleetSignal,
+        ) -> std::result::Result<(), SessionHostError> {
+            let err = self
+                .next_error
+                .lock()
+                .map_err(|_| SessionHostError::Unavailable("lock poisoned".to_owned()))?
+                .take();
+            if let Some(err) = err {
+                if self.deliver_before_error {
+                    let _ = self.inner.send_signal(session_id, signal);
+                }
+                return Err(err);
+            }
+            self.inner.send_signal(session_id, signal)
+        }
+
+        fn close_session(&self, session_id: &str) -> std::result::Result<(), SessionHostError> {
+            self.inner.close_session(session_id)
+        }
+
+        fn set_label(
+            &self,
+            session_id: &str,
+            key: &str,
+            value: Option<&str>,
+        ) -> std::result::Result<(), SessionHostError> {
+            self.inner.set_label(session_id, key, value)
+        }
+
+        fn get_label(
+            &self,
+            session_id: &str,
+            key: &str,
+        ) -> std::result::Result<Option<String>, SessionHostError> {
+            self.inner.get_label(session_id, key)
+        }
+
+        fn read_screen(
+            &self,
+            session_id: &str,
+            lines: usize,
+        ) -> std::result::Result<String, SessionHostError> {
+            self.inner.read_screen(session_id, lines)
+        }
+    }
+
+    #[test]
+    fn signal_without_event_id_reproduces_duplicate_ev_ms_prompts() -> Result<()> {
+        let host = fleet_adapters::session_host::SimSessionHost::default();
+        let sess = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
+            label: "lead".to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            command: vec!["claude".to_owned()],
+            env: BTreeMap::new(),
+            workspace_hint: Some("sp-1".to_owned()),
+            parent_session: None,
+            metadata: BTreeMap::new(),
+        })?;
+        let clock = fleet_adapters::clock::SimClock::new(1_797_078_407_959);
+
+        let first =
+            dispatch_signal_with(None, &host, &clock, &sess.id, "wake", "land #58 done", None)?;
+        assert!(matches!(first, SignalDispatchOutcome::Sent { .. }));
+
+        clock.advance_ms(12_000);
+        let second =
+            dispatch_signal_with(None, &host, &clock, &sess.id, "wake", "land #58 done", None)?;
+        assert!(matches!(second, SignalDispatchOutcome::Sent { .. }));
+
+        let sent = host.delivered_signals()?;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].1,
+            FleetSignal::EventWake {
+                event_id: "ev-1797078407959".to_owned(),
+                summary: "land #58 done".to_owned(),
+            }
+        );
+        assert_eq!(
+            sent[1].1,
+            FleetSignal::EventWake {
+                event_id: "ev-1797078419959".to_owned(),
+                summary: "land #58 done".to_owned(),
+            }
+        );
+        Ok(())
+    }
+
+    fn sim_session_req(label: &str) -> fleet_adapters::session_host::CreateSessionRequest {
+        fleet_adapters::session_host::CreateSessionRequest {
+            label: label.to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            command: vec!["claude".to_owned()],
+            env: BTreeMap::new(),
+            workspace_hint: Some("sp-1".to_owned()),
+            parent_session: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn signal_with_event_id_suppresses_18_retries_after_killed_in_flight_send() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("fleet.db");
+
+        let host = fleet_adapters::session_host::SimSessionHost::default();
+        let lead = host.create_session(&sim_session_req("lead"))?;
+        let clock = fleet_adapters::clock::SimClock::new(1_797_078_407_959);
+
+        // Attempt 1 claims InFlight, queues text into the terminal, and is killed mid-flight
+        // (ambiguous protocol error / SIGKILL before mark_signal_delivered).
+        let killed_host = FailingSignalHost {
+            inner: &host,
+            next_error: std::sync::Mutex::new(Some(SessionHostError::Protocol(
+                "killed at 10s while hc send waited on busy draft".to_owned(),
+            ))),
+            deliver_before_error: true,
+        };
+        {
+            let mut store = FleetStore::open(&db_path)?;
+            let err = dispatch_signal_with(
+                Some(&mut store),
+                &killed_host,
+                &clock,
+                &lead.id,
+                "wake",
+                "land #58 done",
+                Some("land:58:done"),
+            );
+            assert!(err.is_err());
+            let rec = store
+                .get_signal_delivery(&lead.id, "land:58:done")?
+                .ok_or_else(|| anyhow::anyhow!("missing in-flight row after killed send"))?;
+            assert_eq!(rec.state, SignalDeliveryState::InFlight);
+        }
+
+        // 17 subsequent retries every 12s (reopening SQLite each time) MUST all suppress.
+        for _ in 0..17 {
+            clock.advance_ms(12_000);
+            let mut store = FleetStore::open(&db_path)?;
+            let outcome = dispatch_signal_with(
+                Some(&mut store),
+                &host,
+                &clock,
+                &lead.id,
+                "wake",
+                "land #58 done",
+                Some("land:58:done"),
+            )?;
+            assert_eq!(
+                outcome,
+                SignalDispatchOutcome::DuplicateSuppressed {
+                    event_id: "land:58:done".to_owned(),
+                    existing_state: SignalDeliveryState::InFlight,
+                }
+            );
+        }
+        assert_eq!(host.delivered_signals()?.len(), 1);
+        assert_eq!(
+            host.delivered_signals()?[0].1,
+            FleetSignal::EventWake {
+                event_id: "land:58:done".to_owned(),
+                summary: "land #58 done".to_owned(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signal_with_event_id_handles_delivered_permanence_pre_delivery_failures_and_isolation()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("fleet.db");
+
+        let host = fleet_adapters::session_host::SimSessionHost::default();
+        let lead = host.create_session(&sim_session_req("lead"))?;
+        let other = host.create_session(&sim_session_req("other"))?;
+        let clock = fleet_adapters::clock::SimClock::new(1_797_078_407_959);
+
+        // 1. Normal Delivered flow: permanently suppresses retries even 20 minutes later.
+        {
+            let mut store = FleetStore::open(&db_path)?;
+            let sent = dispatch_signal_with(
+                Some(&mut store),
+                &host,
+                &clock,
+                &lead.id,
+                "wake",
+                "land #59 done",
+                Some("land:59:done"),
+            )?;
+            assert!(matches!(sent, SignalDispatchOutcome::Sent { .. }));
+        }
+        clock.advance_ms(20 * 60 * 1000);
+        {
+            let mut store = FleetStore::open(&db_path)?;
+            let dup = dispatch_signal_with(
+                Some(&mut store),
+                &host,
+                &clock,
+                &lead.id,
+                "wake",
+                "land #59 done",
+                Some("land:59:done"),
+            )?;
+            assert_eq!(
+                dup,
+                SignalDispatchOutcome::DuplicateSuppressed {
+                    event_id: "land:59:done".to_owned(),
+                    existing_state: SignalDeliveryState::Delivered,
+                }
+            );
+        }
+
+        // 2. Same event_id to a different session_id delivers independently.
+        {
+            let mut store = FleetStore::open(&db_path)?;
+            let sent = dispatch_signal_with(
+                Some(&mut store),
+                &host,
+                &clock,
+                &other.id,
+                "wake",
+                "land #59 done",
+                Some("land:59:done"),
+            )?;
+            assert!(matches!(sent, SignalDispatchOutcome::Sent { .. }));
+        }
+
+        // Delivered: land:59:done on lead, land:59:done on other = 2.
+        assert_eq!(host.delivered_signals()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn signal_with_event_id_retries_after_pre_delivery_failure_and_rejects_blank_id() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("fleet.db");
+        let host = fleet_adapters::session_host::SimSessionHost::default();
+        let lead = host.create_session(&sim_session_req("lead"))?;
+        let clock = fleet_adapters::clock::SimClock::new(1_797_078_407_959);
+
+        // Deterministic pre-delivery error (Unavailable) marks Failed so retry succeeds.
+        let unavail_host = FailingSignalHost {
+            inner: &host,
+            next_error: std::sync::Mutex::new(Some(SessionHostError::Unavailable(
+                "hc binary temporarily unavailable".to_owned(),
+            ))),
+            deliver_before_error: false,
+        };
+        let mut store = FleetStore::open(&db_path)?;
+        assert!(
+            dispatch_signal_with(
+                Some(&mut store),
+                &unavail_host,
+                &clock,
+                &lead.id,
+                "wake",
+                "land #60 done",
+                Some("land:60:done"),
+            )
+            .is_err()
+        );
+        let rec = store
+            .get_signal_delivery(&lead.id, "land:60:done")?
+            .ok_or_else(|| anyhow::anyhow!("missing failed row"))?;
+        assert_eq!(rec.state, SignalDeliveryState::Failed);
+
+        let retry = dispatch_signal_with(
+            Some(&mut store),
+            &unavail_host,
+            &clock,
+            &lead.id,
+            "wake",
+            "land #60 done",
+            Some("land:60:done"),
+        )?;
+        assert!(matches!(retry, SignalDispatchOutcome::Sent { .. }));
+
+        // Empty/whitespace --event-id is rejected before any send.
+        assert!(
+            dispatch_signal_with(
+                Some(&mut store),
+                &host,
+                &clock,
+                &lead.id,
+                "wake",
+                "ignored",
+                Some("   "),
+            )
+            .is_err()
+        );
+        assert_eq!(host.delivered_signals()?.len(), 1);
+        Ok(())
     }
 }
