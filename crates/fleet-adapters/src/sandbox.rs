@@ -80,6 +80,58 @@ impl LocalDirSandboxProvider {
     fn workdir_file(&self, name: &str) -> PathBuf {
         self.dir_for(name).join(".sandbox-workdir")
     }
+
+    fn cpus_file(&self, name: &str) -> PathBuf {
+        self.dir_for(name).join(".sandbox-cpus")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_user_scope_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if std::env::var_os("FLEET_DISABLE_LOCAL_CGROUP").is_some_and(|v| v == "1") {
+        return false;
+    }
+    *AVAILABLE.get_or_init(|| {
+        let probe = build_local_scoped_argv(1, &["true"], true);
+        let Some((program, args)) = probe.split_first() else {
+            return false;
+        };
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn systemd_user_scope_available() -> bool {
+    false
+}
+
+fn build_local_scoped_argv(cpus: u32, argv: &[&str], use_scope: bool) -> Vec<String> {
+    if use_scope && cpus > 0 {
+        let quota = format!("CPUQuota={}%", cpus.saturating_mul(100));
+        let mut wrapped = Vec::with_capacity(argv.len() + 9);
+        wrapped.extend([
+            "systemd-run".to_owned(),
+            "--user".to_owned(),
+            "--scope".to_owned(),
+            "--quiet".to_owned(),
+            "-p".to_owned(),
+            quota,
+            "-p".to_owned(),
+            "CPUWeight=20".to_owned(),
+            "--".to_owned(),
+        ]);
+        wrapped.extend(argv.iter().map(|s| (*s).to_owned()));
+        wrapped
+    } else {
+        argv.iter().map(|s| (*s).to_owned()).collect()
+    }
 }
 
 impl SandboxProvider for LocalDirSandboxProvider {
@@ -108,6 +160,10 @@ impl SandboxProvider for LocalDirSandboxProvider {
         if let Some(wd) = &spec.workdir {
             std::fs::write(self.workdir_file(&spec.name), wd)
                 .map_err(|e| SandboxError::Runtime(format!("write sandbox workdir: {e}")))?;
+        }
+        if spec.cpus > 0 {
+            std::fs::write(self.cpus_file(&spec.name), spec.cpus.to_string())
+                .map_err(|e| SandboxError::Runtime(format!("write sandbox cpus: {e}")))?;
         }
         std::fs::write(self.state_file(&spec.name), "running")
             .map_err(|e| SandboxError::Runtime(format!("write sandbox state: {e}")))?;
@@ -147,8 +203,14 @@ impl SandboxProvider for LocalDirSandboxProvider {
                 work.display()
             )));
         }
+        let cpus = std::fs::read_to_string(self.cpus_file(name))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let owned_argv = build_local_scoped_argv(cpus, argv, systemd_user_scope_available());
+        let exec_argv: Vec<&str> = owned_argv.iter().map(String::as_str).collect();
         Transport::Local
-            .run(argv, Some(&work), None, timeout)
+            .run(&exec_argv, Some(&work), None, timeout)
             .map_err(|e| SandboxError::Runtime(e.to_string()))
     }
 
@@ -231,6 +293,26 @@ fn build_ssh_create_script(dir: &str, workdir: Option<&str>, host: &str) -> Stri
     )
 }
 
+fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
+    let cmd_str = argv
+        .iter()
+        .map(|tok| crate::transport::shell_quote(tok))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let timeout_secs = timeout.as_secs().max(1);
+    format!(
+        "wd=\"{dir}/work\"; \
+         if [ -f \"{dir}/.sandbox-workdir\" ]; then wd=\"$(cat \"{dir}/.sandbox-workdir\")\"; fi; \
+         case \"$wd\" in '~/'*) wd=\"$HOME/${{wd#\\~/}}\";; '~') wd=\"$HOME\";; esac; \
+         cd \"$wd\" || exit 2; \
+         if [ -x \"$HOME/.local/bin/fleet\" ]; then \
+           FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+         else \
+           {cmd_str}; \
+         fi"
+    )
+}
+
 impl SandboxProvider for SshDirSandboxProvider {
     fn name(&self) -> &'static str {
         "ssh-dir"
@@ -270,22 +352,7 @@ impl SandboxProvider for SshDirSandboxProvider {
         timeout: Duration,
     ) -> Result<CommandOutput, SandboxError> {
         let dir = self.remote_dir(name);
-        let cmd_str = argv
-            .iter()
-            .map(|tok| crate::transport::shell_quote(tok))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "wd=\"{dir}/work\"; \
-             if [ -f \"{dir}/.sandbox-workdir\" ]; then wd=\"$(cat \"{dir}/.sandbox-workdir\")\"; fi; \
-             case \"$wd\" in '~/'*) wd=\"$HOME/${{wd#\\~/}}\";; '~') wd=\"$HOME\";; esac; \
-             cd \"$wd\" || exit 2; \
-             if [ -x \"$HOME/.local/bin/fleet\" ]; then \
-               \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
-             else \
-               {cmd_str}; \
-             fi"
-        );
+        let script = build_ssh_run_script(&dir, argv, timeout);
         let mut out = self
             .transport
             .run(&["sh", "-c", &script], None, None, timeout)
@@ -848,5 +915,34 @@ mod tests {
             "~"
         );
         Ok(())
+    }
+
+    #[test]
+    fn ssh_run_script_propagates_timeout_to_remote_measure_and_local_scope_caps_cpus() {
+        let script = build_ssh_run_script("/tmp/sb", &["echo", "hi"], Duration::from_secs(420));
+        assert!(
+            script.contains("FLEET_MEASURE_TIMEOUT_SECS=420"),
+            "missing timeout env propagation in: {script}"
+        );
+
+        let scoped = build_local_scoped_argv(2, &["echo", "hi"], true);
+        assert_eq!(
+            scoped,
+            vec![
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "-p",
+                "CPUQuota=200%",
+                "-p",
+                "CPUWeight=20",
+                "--",
+                "echo",
+                "hi"
+            ]
+        );
+        let unscoped = build_local_scoped_argv(2, &["echo", "hi"], false);
+        assert_eq!(unscoped, vec!["echo", "hi"]);
     }
 }

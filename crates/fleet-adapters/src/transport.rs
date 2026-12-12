@@ -102,6 +102,11 @@ impl Transport {
         };
 
         let mut cmd = self.build_command(program, tail, cwd);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         cmd.stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
@@ -166,9 +171,9 @@ impl Transport {
                 }
                 Ok(None) => {
                     if start.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = join_pipe_readers(stdout_handle, stderr_handle);
+                        terminate_process_group(&mut child);
+                        drop(stdout_handle);
+                        drop(stderr_handle);
                         return Err(TransportError::Timeout {
                             program: (*program).to_owned(),
                             timeout_secs: timeout.as_secs(),
@@ -177,9 +182,9 @@ impl Transport {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 Err(source) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = join_pipe_readers(stdout_handle, stderr_handle);
+                    terminate_process_group(&mut child);
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(TransportError::Spawn {
                         program: (*program).to_owned(),
                         source,
@@ -188,6 +193,21 @@ impl Transport {
             }
         }
     }
+}
+
+fn terminate_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
@@ -327,6 +347,44 @@ mod tests {
         assert_eq!(out.code, 0);
         assert_eq!(out.stdout.len(), 262_144);
         assert_eq!(out.stderr.len(), 262_144);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_descendant_process_group_without_pipe_deadlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "python3 -c 'import os,time; open({:?}, \"w\").write(str(os.getpid())); time.sleep(30)' & wait",
+            pid_file.to_string_lossy()
+        );
+        let started = Instant::now();
+        let res = Transport::Local.run(
+            &["sh", "-c", &script],
+            None,
+            None,
+            Duration::from_millis(350),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(res, Err(TransportError::Timeout { .. })),
+            "expected timeout, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout must not deadlock on grandchild stdout pipe, took {elapsed:?}"
+        );
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(gpid) = raw.trim().parse::<u32>()
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !std::path::Path::new(&format!("/proc/{gpid}")).exists(),
+                "grandchild pid {gpid} survived process-group timeout kill"
+            );
+        }
         Ok(())
     }
 }

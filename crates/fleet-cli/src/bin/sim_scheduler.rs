@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use fleet_core::config::ThroughputConfig;
 use fleet_core::scheduler::{
-    BackendTelemetry, PlacementRequest, Priority, THERMAL_REJECT_HEADROOM_C, select_backend,
-    thermal_headroom_c,
+    AdmissionVerdict, BackendRole, BackendTelemetry, PlacementRequest, Priority,
+    THERMAL_REJECT_HEADROOM_C, evaluate_backend, select_backend, thermal_headroom_c,
 };
 use fleet_core::state::{AttemptId, JobRecord, LeaseEpoch, StateError};
 use fleet_store::FleetStore;
@@ -43,6 +43,7 @@ fn emit(event: &serde_json::Value) {
 
 fn make_backend(
     name: &str,
+    role: BackendRole,
     warm: bool,
     rtt_ms: u32,
     temp_crit_c: f64,
@@ -51,6 +52,7 @@ fn make_backend(
     BackendTelemetry {
         name: name.to_owned(),
         availability: fleet_core::scheduler::BackendAvailability::Online,
+        role,
         budget_cpus: 8,
         used_cpus: 0,
         budget_memory_mb: 16_384,
@@ -173,6 +175,23 @@ fn check_selected_invariants(
             "backend": winner_name,
         }));
     }
+    if req.pinned_backend.is_none()
+        && winner.role == BackendRole::Overflow
+        && backends.iter().any(|b| {
+            b.role == BackendRole::Primary
+                && matches!(
+                    evaluate_backend(b, req, limits),
+                    AdmissionVerdict::Admitted { .. }
+                )
+        })
+    {
+        return Err(serde_json::json!({
+            "event": "invariant",
+            "name": "admitted_overflow_while_primary_eligible",
+            "tick": tick,
+            "backend": winner_name,
+        }));
+    }
     Ok(())
 }
 
@@ -195,8 +214,30 @@ fn main() -> ExitCode {
     };
 
     let mut backends = vec![
-        make_backend("node-a", true, 2, 115.0, &["docker", "kvm"]),
-        make_backend("node-b", false, 5, 105.0, &["docker"]),
+        make_backend(
+            "lab",
+            BackendRole::Overflow,
+            true,
+            0,
+            115.0,
+            &["docker", "kvm", "gpu"],
+        ),
+        make_backend(
+            "node-a",
+            BackendRole::Primary,
+            true,
+            20,
+            115.0,
+            &["docker", "kvm"],
+        ),
+        make_backend(
+            "node-b",
+            BackendRole::Primary,
+            false,
+            45,
+            105.0,
+            &["docker"],
+        ),
     ];
     let job = JobRecord::new("job-1", "Rebalance test", "org/app", "fix/rebalance", 1_000);
     if store.insert_job(&job).is_err() {
@@ -205,7 +246,7 @@ fn main() -> ExitCode {
     }
 
     for tick in 0..40_u32 {
-        let target = usize::try_from(rng.next_u32(2)).unwrap_or(0);
+        let target = usize::try_from(rng.next_u32(3)).unwrap_or(0);
         let is_draining = rng.next_u32(4) == 0;
         let is_online = rng.next_u32(5) != 0;
         backends[target].availability =

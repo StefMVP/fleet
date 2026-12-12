@@ -33,6 +33,7 @@ mutants = [
     "tests/sim_mutants/scheduler-admit-draining.patch",
     "tests/sim_mutants/scheduler-ignore-cap.patch",
     "tests/sim_mutants/scheduler-ignore-thermal.patch",
+    "tests/sim_mutants/scheduler-ignore-overflow-tier.patch",
     "tests/sim_mutants/state-no-attempt-fence.patch",
 ]
 

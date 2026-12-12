@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use fleet_core::config::ThroughputConfig;
 use fleet_core::scheduler::{
-    BackendTelemetry, NodeHealth, PlacementRequest, Priority, SizingVerdict, classify_node_health,
-    select_backend,
+    BackendRole, BackendTelemetry, NodeHealth, PlacementRequest, Priority, SizingVerdict,
+    classify_node_health, select_backend,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,7 @@ pub fn plan_rebalance(
     for (base_key, source_name) in all_warm {
         for peer in backends {
             if peer.name == source_name
+                || peer.role != BackendRole::Primary
                 || !peer.availability.is_admittable()
                 || peer.warm_bases.contains(&base_key)
                 || classify_node_health(peer, 0) != NodeHealth::Normal

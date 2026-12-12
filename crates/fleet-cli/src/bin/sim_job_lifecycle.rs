@@ -132,6 +132,7 @@ fn backend() -> BackendTelemetry {
     BackendTelemetry {
         name: "sim-node".to_owned(),
         availability: fleet_core::scheduler::BackendAvailability::Online,
+        role: fleet_core::scheduler::BackendRole::Primary,
         budget_cpus: 8,
         used_cpus: 0,
         budget_memory_mb: 16_384,

@@ -299,6 +299,7 @@ mod tests {
         let telemetry = BackendTelemetry {
             name: "worker-1".to_owned(),
             availability: BackendAvailability::Online,
+            role: fleet_core::scheduler::BackendRole::Primary,
             budget_cpus: 16,
             used_cpus: 0,
             budget_memory_mb: 32_768,

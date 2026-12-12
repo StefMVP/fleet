@@ -102,6 +102,7 @@ pub(crate) fn configured_backends_or_local(cfg: &FleetConfig) -> BTreeMap<String
         "local".to_owned(),
         BackendConfig {
             provider: SandboxProviderKind::Local,
+            role: None,
             cpus,
             memory_mb: 16_384,
             max_jobs: None,
@@ -199,16 +200,21 @@ fn probe_or_cached_telemetry(
             .all(|t| backends_cfg.contains_key(&t.name))
     {
         let mut list = cached.telemetry;
+        let has_remote_peers = backends_cfg.values().any(|b| b.enabled && b.ssh.is_some());
         let mut warm_changed = false;
         for t in &mut list {
-            let is_enabled = backends_cfg
-                .get(&t.name)
-                .map_or_else(|| t.is_enabled(), |b| b.enabled);
+            let cfg_opt = backends_cfg.get(&t.name);
+            let is_enabled = cfg_opt.map_or_else(|| t.is_enabled(), |b| b.enabled);
             t.availability = fleet_core::scheduler::BackendAvailability::from_flags(
                 is_enabled,
                 t.is_online(),
                 draining.contains(&t.name),
             );
+            if let Some(bcfg) = cfg_opt {
+                t.role = bcfg.effective_role(has_remote_peers);
+                t.temp_warn_c = bcfg.temp_warn_c;
+                t.temp_crit_override_c = bcfg.temp_crit_c;
+            }
             t.used_jobs = 0;
             t.used_cpus = 0;
             t.used_memory_mb = 0;
@@ -393,6 +399,7 @@ pub(crate) fn cmd_init(write: bool) -> Result<()> {
         "local".to_owned(),
         BackendConfig {
             provider,
+            role: None,
             cpus,
             memory_mb: 16_384,
             max_jobs: Some(4),
@@ -1903,7 +1910,12 @@ pub(crate) fn cmd_throughput(json: bool) -> Result<()> {
 
 pub(crate) fn cmd_measure(command: &[String]) -> Result<()> {
     let argv: Vec<&str> = command.iter().map(String::as_str).collect();
-    let out = Transport::Local.run(&argv, None, None, Duration::from_secs(3600))?;
+    let timeout_secs = std::env::var("FLEET_MEASURE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(3600);
+    let out = Transport::Local.run(&argv, None, None, Duration::from_secs(timeout_secs))?;
     if !out.stdout.is_empty() {
         print!("{}", out.stdout);
     }
@@ -2652,6 +2664,7 @@ mod tests {
             "local".to_owned(),
             BackendConfig {
                 provider: SandboxProviderKind::Local,
+                role: None,
                 cpus: 4,
                 memory_mb: 8192,
                 max_jobs: Some(4),
@@ -2781,6 +2794,7 @@ mod tests {
             "local".to_owned(),
             BackendConfig {
                 provider: SandboxProviderKind::Local,
+                role: None,
                 cpus: 12,
                 memory_mb: 32_768,
                 max_jobs: Some(3),
@@ -2796,6 +2810,7 @@ mod tests {
             "worker-b".to_owned(),
             BackendConfig {
                 provider: SandboxProviderKind::Local,
+                role: None,
                 cpus: 32,
                 memory_mb: 98_304,
                 max_jobs: Some(8),

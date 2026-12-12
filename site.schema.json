@@ -187,6 +187,17 @@
           "$ref": "#/$defs/SandboxProviderKind",
           "default": "microsandbox"
         },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackendRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "ssh": {
           "type": [
             "string",
@@ -215,6 +226,14 @@
       "required": [
         "cpus",
         "memory_mb"
+      ]
+    },
+    "BackendRole": {
+      "description": "Scheduling tier for a compute backend.\n\nUnpinned placements always prefer `Primary` backends and only admit `Overflow`\nbackends when no `Primary` backend can accept the workload.",
+      "type": "string",
+      "enum": [
+        "primary",
+        "overflow"
       ]
     },
     "BillingMode": {

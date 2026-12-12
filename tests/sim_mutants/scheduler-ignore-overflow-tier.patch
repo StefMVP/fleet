@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-core/src/scheduler.rs b/crates/fleet-core/src/scheduler.rs
+--- a/crates/fleet-core/src/scheduler.rs
++++ b/crates/fleet-core/src/scheduler.rs
+@@ -382,7 +382,7 @@
+ const fn role_precedence(role: BackendRole) -> u8 {
+     match role {
+         BackendRole::Primary => 0,
+-        BackendRole::Overflow => 1,
++        BackendRole::Overflow => 0,
+     }
+ }
+ 

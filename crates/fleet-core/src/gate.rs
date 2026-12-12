@@ -1222,6 +1222,7 @@ autofix = "python3 scripts/check.py --fix"
 
         let make_backend = |ssh: Option<&str>, enabled: bool| BackendConfig {
             provider: SandboxProviderKind::Microsandbox,
+            role: None,
             cpus: 8,
             memory_mb: 16_384,
             max_jobs: None,

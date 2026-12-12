@@ -395,12 +395,13 @@ def format_snapshot(
                 },
             }
         )
+        role = str(tel.get("role") or ("overflow" if is_local else "primary"))
         flow_hosts.append(
             {
                 "name": name,
                 "label": name[:4],
-                "priority": 10 if is_local else idx,
-                "tier": "overflow" if is_local else "primary",
+                "priority": 10 if role == "overflow" else idx,
+                "tier": role,
                 "online": online,
                 "cpuPercent": cpu_pct,
                 "load1": round(float(tel.get("load1", 0.0)), 2),

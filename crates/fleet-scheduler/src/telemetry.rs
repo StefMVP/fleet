@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fleet_adapters::transport::Transport;
-use fleet_core::config::BackendConfig;
+use fleet_core::config::{BackendConfig, BackendRole};
 use fleet_core::scheduler::{BackendAvailability, BackendTelemetry, DEFAULT_TEMP_CRIT_C};
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +84,7 @@ pub fn collect_local_host_metrics(state_dir: &Path) -> Result<HostMetrics, Strin
 pub fn probe_backend(
     name: &str,
     cfg: &BackendConfig,
+    role: BackendRole,
     state_dir: &Path,
     control_dir: &Path,
     draining: bool,
@@ -106,6 +107,7 @@ pub fn probe_backend(
         Ok(m) => BackendTelemetry {
             name: name.to_owned(),
             availability: BackendAvailability::from_flags(cfg.enabled, true, draining),
+            role,
             budget_cpus: cfg.cpus,
             used_cpus: 0,
             budget_memory_mb: cfg.memory_mb,
@@ -137,6 +139,7 @@ pub fn probe_backend(
         Err(_) => BackendTelemetry {
             name: name.to_owned(),
             availability: BackendAvailability::from_flags(cfg.enabled, false, draining),
+            role,
             budget_cpus: cfg.cpus,
             used_cpus: 0,
             budget_memory_mb: cfg.memory_mb,
@@ -189,12 +192,16 @@ pub fn probe_all_backends(
     control_dir: &Path,
     draining: &BTreeSet<String>,
 ) -> Vec<BackendTelemetry> {
+    let has_remote_peers = backends.values().any(|b| b.enabled && b.ssh.is_some());
     std::thread::scope(|scope| {
         let handles: Vec<_> = backends
             .iter()
             .map(|(name, cfg)| {
                 let is_draining = draining.contains(name);
-                scope.spawn(move || probe_backend(name, cfg, state_dir, control_dir, is_draining))
+                let role = cfg.effective_role(has_remote_peers);
+                scope.spawn(move || {
+                    probe_backend(name, cfg, role, state_dir, control_dir, is_draining)
+                })
             })
             .collect();
         let mut out = Vec::with_capacity(handles.len());
@@ -575,6 +582,7 @@ mod tests {
         assert!((0.0..=100.0).contains(&m.memory_pressure));
         let cfg = BackendConfig {
             provider: fleet_core::config::SandboxProviderKind::Local,
+            role: None,
             cpus: 4,
             memory_mb: 8192,
             max_jobs: Some(4),
@@ -585,7 +593,14 @@ mod tests {
             temp_warn_c: None,
             temp_crit_c: None,
         };
-        let tel = probe_backend("local", &cfg, Path::new("/tmp"), Path::new("/tmp"), false);
+        let tel = probe_backend(
+            "local",
+            &cfg,
+            BackendRole::Primary,
+            Path::new("/tmp"),
+            Path::new("/tmp"),
+            false,
+        );
         assert!(tel.is_online());
         let _ = classify_node_health(&tel, 0);
         let _ = ThroughputConfig::default();

@@ -468,6 +468,50 @@ temp_crit_c = 110.0
         assert!(FleetConfig::from_toml(bad_order).is_err());
         Ok(())
     }
+
+    #[test]
+    fn backend_role_defaults_local_to_overflow_with_remote_peers_and_honors_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = r#"
+[backends.lab]
+cpus = 4
+memory_mb = 16384
+
+[backends.mini1]
+cpus = 16
+memory_mb = 57344
+ssh = "mini1"
+
+[backends.local-primary]
+role = "primary"
+cpus = 4
+memory_mb = 8192
+
+[backends.remote-overflow]
+role = "overflow"
+cpus = 8
+memory_mb = 16384
+ssh = "backup"
+"#;
+        let cfg = FleetConfig::from_toml(raw)?;
+        let lab = cfg.backends.get("lab").ok_or("missing lab")?;
+        let mini1 = cfg.backends.get("mini1").ok_or("missing mini1")?;
+        let local_primary = cfg
+            .backends
+            .get("local-primary")
+            .ok_or("missing local-primary")?;
+        let remote_overflow = cfg
+            .backends
+            .get("remote-overflow")
+            .ok_or("missing remote-overflow")?;
+
+        assert_eq!(lab.effective_role(true), BackendRole::Overflow);
+        assert_eq!(lab.effective_role(false), BackendRole::Primary);
+        assert_eq!(mini1.effective_role(true), BackendRole::Primary);
+        assert_eq!(local_primary.effective_role(true), BackendRole::Primary);
+        assert_eq!(remote_overflow.effective_role(true), BackendRole::Overflow);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -680,11 +724,27 @@ pub enum SandboxProviderKind {
     Fake,
 }
 
+/// Scheduling tier for a compute backend.
+///
+/// Unpinned placements always prefer `Primary` backends and only admit `Overflow`
+/// backends when no `Primary` backend can accept the workload.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendRole {
+    #[default]
+    Primary,
+    Overflow,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BackendConfig {
     #[serde(default)]
     pub provider: SandboxProviderKind,
+    #[serde(default)]
+    pub role: Option<BackendRole>,
     pub cpus: u32,
     pub memory_mb: u64,
     #[serde(default)]
@@ -701,6 +761,21 @@ pub struct BackendConfig {
     pub temp_warn_c: Option<f64>,
     #[serde(default)]
     pub temp_crit_c: Option<f64>,
+}
+
+impl BackendConfig {
+    /// Resolves the effective scheduling role for this backend.
+    ///
+    /// Explicit `role` in `fleet.toml` always wins. When omitted, a local backend
+    /// (`ssh = None`) defaults to `Overflow` whenever at least one enabled remote peer
+    /// exists, and `Primary` on single-host setups.
+    pub const fn effective_role(&self, has_remote_peers: bool) -> BackendRole {
+        match self.role {
+            Some(role) => role,
+            None if self.ssh.is_none() && has_remote_peers => BackendRole::Overflow,
+            None => BackendRole::Primary,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

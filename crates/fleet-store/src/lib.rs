@@ -1809,6 +1809,7 @@ mod tests {
         let mk = |name: &str, cpus: u32, max_jobs: u32| BackendTelemetry {
             name: name.to_owned(),
             availability: fleet_core::scheduler::BackendAvailability::Online,
+            role: fleet_core::scheduler::BackendRole::Primary,
             budget_cpus: cpus,
             used_cpus: 0,
             budget_memory_mb: 57_344,
@@ -1951,6 +1952,7 @@ mod tests {
         let mk = |name: &str, cpus: u32| BackendTelemetry {
             name: name.to_owned(),
             availability: fleet_core::scheduler::BackendAvailability::Online,
+            role: fleet_core::scheduler::BackendRole::Primary,
             budget_cpus: cpus,
             used_cpus: 0,
             budget_memory_mb: 98_304,

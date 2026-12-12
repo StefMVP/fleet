@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use crate::config::BackendRole;
 use crate::config::ThroughputConfig;
 
 #[derive(
@@ -80,6 +81,8 @@ impl BackendAvailability {
 pub struct BackendTelemetry {
     pub name: String,
     pub availability: BackendAvailability,
+    #[serde(default)]
+    pub role: BackendRole,
     pub budget_cpus: u32,
     pub used_cpus: u32,
     pub budget_memory_mb: u64,
@@ -376,13 +379,24 @@ pub fn evaluate_backend(
     }
 }
 
-/// Deterministically selects the best backend for `req`. Ties break lexicographically by name.
+const fn role_precedence(role: BackendRole) -> u8 {
+    match role {
+        BackendRole::Primary => 0,
+        BackendRole::Overflow => 1,
+    }
+}
+
+/// Deterministically selects the best backend for `req`.
+///
+/// Unpinned requests strictly prefer `BackendRole::Primary` over `BackendRole::Overflow`
+/// and only fall back to `Overflow` when no `Primary` backend can admit the request.
+/// Within the winning tier, higher score wins and ties break lexicographically by name.
 pub fn select_backend(
     backends: &[BackendTelemetry],
     req: &PlacementRequest,
     limits: &ThroughputConfig,
 ) -> PlacementDecision {
-    let mut best: Option<(&str, f64, bool)> = None;
+    let mut best: Option<(&str, BackendRole, f64, bool)> = None;
     let mut rejections = Vec::new();
 
     for backend in backends {
@@ -393,14 +407,18 @@ pub fn select_backend(
             } => {
                 let replace = match best {
                     None => true,
-                    Some((best_name, best_score, _)) => {
-                        score > best_score
-                            || ((score - best_score).abs() < f64::EPSILON
-                                && backend.name.as_str() < best_name)
+                    Some((best_name, best_role, best_score, _)) => {
+                        let cur_rank = role_precedence(backend.role);
+                        let best_rank = role_precedence(best_role);
+                        cur_rank < best_rank
+                            || (cur_rank == best_rank
+                                && (score > best_score
+                                    || ((score - best_score).abs() < f64::EPSILON
+                                        && backend.name.as_str() < best_name)))
                     }
                 };
                 if replace {
-                    best = Some((backend.name.as_str(), score, warm_base_hit));
+                    best = Some((backend.name.as_str(), backend.role, score, warm_base_hit));
                 }
             }
             AdmissionVerdict::Rejected { reason } => {
@@ -410,7 +428,7 @@ pub fn select_backend(
     }
 
     match best {
-        Some((name, score, warm_base_hit)) => PlacementDecision {
+        Some((name, _, score, warm_base_hit)) => PlacementDecision {
             selected: Some(name.to_owned()),
             score: Some(score),
             warm_base_hit,
@@ -428,12 +446,15 @@ pub fn select_backend(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RankedBackend {
     pub name: String,
+    #[serde(default)]
+    pub role: BackendRole,
     pub score: f64,
     pub warm_base_hit: bool,
 }
 
-/// Returns all eligible online, non-critical backends not in `exclude`, ranked by descending
-/// placement score (ties break lexicographically by name).
+/// Returns all eligible online, non-critical backends not in `exclude`, ranked with
+/// `BackendRole::Primary` ahead of `BackendRole::Overflow`, then by descending placement
+/// score (ties break lexicographically by name).
 pub fn rank_eligible_backends(
     backends: &[BackendTelemetry],
     req: &PlacementRequest,
@@ -461,17 +482,22 @@ pub fn rank_eligible_backends(
         {
             ranked.push(RankedBackend {
                 name: backend.name.clone(),
+                role: backend.role,
                 score,
                 warm_base_hit,
             });
         }
     }
     ranked.sort_by(|a, b| {
-        if (a.score - b.score).abs() < f64::EPSILON {
-            a.name.cmp(&b.name)
-        } else {
-            b.score.total_cmp(&a.score)
-        }
+        role_precedence(a.role)
+            .cmp(&role_precedence(b.role))
+            .then_with(|| {
+                if (a.score - b.score).abs() < f64::EPSILON {
+                    a.name.cmp(&b.name)
+                } else {
+                    b.score.total_cmp(&a.score)
+                }
+            })
     });
     ranked
 }
@@ -803,6 +829,7 @@ mod tests {
         BackendTelemetry {
             name: "local".to_owned(),
             availability: BackendAvailability::Online,
+            role: BackendRole::Primary,
             budget_cpus: 8,
             used_cpus: 0,
             budget_memory_mb: 24_576,
@@ -867,6 +894,7 @@ mod tests {
         BackendTelemetry {
             name: name.to_owned(),
             availability: BackendAvailability::Online,
+            role: BackendRole::Primary,
             budget_cpus: cpus,
             used_cpus: 0,
             budget_memory_mb: 98_304,
@@ -1120,6 +1148,82 @@ mod tests {
         assert_eq!(
             classify_node_health_with_thermal(&node, 0, true),
             NodeHealth::Busy
+        );
+    }
+
+    #[test]
+    fn unpinned_request_prefers_primary_over_higher_scoring_overflow() {
+        let mut lab = mini_node("lab", 4, 2.0, 0);
+        lab.role = BackendRole::Overflow;
+        lab.warm_bases.insert("app-v1".to_owned());
+        lab.capabilities.insert("gpu".to_owned());
+
+        let mut mini1 = mini_node("mini1", 16, 75.0, 100);
+        mini1.used_cpus = 12;
+        mini1.used_jobs = 3;
+
+        let req = PlacementRequest {
+            cpus: 2,
+            memory_mb: 2_048,
+            base_key: Some("app-v1".to_owned()),
+            required_capabilities: BTreeSet::new(),
+            priority: Priority::Interactive,
+            queued_secs: 0,
+            pinned_backend: None,
+        };
+        let limits = ThroughputConfig {
+            thermal_guard: true,
+            ..ThroughputConfig::default()
+        };
+
+        // Even with warm base (+35) and 0ms RTT on overflow lab, primary mini1 must win.
+        let decision = select_backend(&[lab.clone(), mini1.clone()], &req, &limits);
+        assert_eq!(decision.selected.as_deref(), Some("mini1"));
+
+        // rank_eligible_backends must list primary before overflow regardless of score.
+        let ranked = rank_eligible_backends(
+            &[lab.clone(), mini1.clone()],
+            &req,
+            &limits,
+            &BTreeSet::new(),
+            0,
+        );
+        let names: Vec<&str> = ranked.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["mini1", "lab"]);
+        assert_eq!(ranked[0].role, BackendRole::Primary);
+        assert_eq!(ranked[1].role, BackendRole::Overflow);
+
+        // Capability only present on overflow routes to overflow.
+        let gpu_req = PlacementRequest {
+            required_capabilities: BTreeSet::from(["gpu".to_owned()]),
+            ..req.clone()
+        };
+        assert_eq!(
+            select_backend(&[lab.clone(), mini1.clone()], &gpu_req, &limits)
+                .selected
+                .as_deref(),
+            Some("lab")
+        );
+
+        // Explicit pin to overflow routes to overflow.
+        let pinned_req = PlacementRequest {
+            pinned_backend: Some("lab".to_owned()),
+            ..req.clone()
+        };
+        assert_eq!(
+            select_backend(&[lab.clone(), mini1.clone()], &pinned_req, &limits)
+                .selected
+                .as_deref(),
+            Some("lab")
+        );
+
+        // When primary cannot admit (full CPUs), request overflows to lab.
+        mini1.used_cpus = 15;
+        assert_eq!(
+            select_backend(&[lab, mini1], &req, &limits)
+                .selected
+                .as_deref(),
+            Some("lab")
         );
     }
 }

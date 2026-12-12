@@ -15,7 +15,7 @@ unsafe = [
   "scheduler-rebalance/unsafe-double-place.cfg",
 ]
 sources = [
-  { path = "crates/fleet-core/src/scheduler.rs", sha256 = "b389ce2dd6b3b698e6cc0d46458d6960745c5042522a8513bf53d660ea0fb7ef" },
+  { path = "crates/fleet-core/src/scheduler.rs", sha256 = "ba3e09bb9bda8ba6d366c0819e3eada349d8ffc5d7bab3b3d193ade8e9c1af21" },
 ]
 
 [[model]]
@@ -61,9 +61,10 @@ safe = "scheduler-admission/safe.cfg"
 unsafe = [
   "scheduler-admission/unsafe-skip-cap.cfg",
   "scheduler-admission/unsafe-skip-thermal.cfg",
+  "scheduler-admission/unsafe-ignore-overflow.cfg",
 ]
 sources = [
-  { path = "crates/fleet-core/src/scheduler.rs", sha256 = "b389ce2dd6b3b698e6cc0d46458d6960745c5042522a8513bf53d660ea0fb7ef" },
+  { path = "crates/fleet-core/src/scheduler.rs", sha256 = "ba3e09bb9bda8ba6d366c0819e3eada349d8ffc5d7bab3b3d193ade8e9c1af21" },
 ]
 
 [[model]]

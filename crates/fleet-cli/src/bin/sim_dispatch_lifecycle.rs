@@ -41,6 +41,7 @@ fn node(name: &str, draining: bool) -> BackendTelemetry {
     BackendTelemetry {
         name: name.to_owned(),
         availability: BackendAvailability::from_flags(true, true, draining),
+        role: fleet_core::scheduler::BackendRole::Primary,
         budget_cpus: 16,
         used_cpus: 2,
         budget_memory_mb: 32_768,

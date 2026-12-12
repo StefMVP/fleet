@@ -60,6 +60,7 @@ run_tlc "$ROOT/proofs/watch-lifecycle/WatchLifecycle.tla" "$ROOT/proofs/watch-li
 run_tlc "$ROOT/proofs/scheduler-admission/SchedulerAdmission.tla" "$ROOT/proofs/scheduler-admission/safe.cfg" pass
 run_tlc "$ROOT/proofs/scheduler-admission/SchedulerAdmission.tla" "$ROOT/proofs/scheduler-admission/unsafe-skip-cap.cfg" fail
 run_tlc "$ROOT/proofs/scheduler-admission/SchedulerAdmission.tla" "$ROOT/proofs/scheduler-admission/unsafe-skip-thermal.cfg" fail
+run_tlc "$ROOT/proofs/scheduler-admission/SchedulerAdmission.tla" "$ROOT/proofs/scheduler-admission/unsafe-ignore-overflow.cfg" fail
 
 run_tlc "$ROOT/proofs/lease-lifecycle/LeaseLifecycle.tla" "$ROOT/proofs/lease-lifecycle/safe.cfg" pass
 run_tlc "$ROOT/proofs/lease-lifecycle/LeaseLifecycle.tla" "$ROOT/proofs/lease-lifecycle/unsafe-double-lease.cfg" fail
