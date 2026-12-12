@@ -1,4 +1,5 @@
 pub mod child_wake;
+pub mod job_reaper;
 pub mod launch;
 pub mod session_health;
 pub mod watch;

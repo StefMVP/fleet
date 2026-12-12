@@ -1,6 +1,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -90,6 +91,40 @@ const fn status_str(status: AgentStatus) -> &'static str {
         AgentStatus::Done => "done",
         AgentStatus::Unknown => "unknown",
     }
+}
+
+fn sanitize_osc_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != ';' && c != '\x1b' && c != '\x07')
+        .collect()
+}
+
+/// Formats an OSC 7577 resume-metadata escape sequence for clients that advertise resume support
+/// via `ClientProfile::resume_subcommand` or `ClientProfile::resume_flag`.
+pub(crate) fn format_osc_7577_resume_metadata(
+    profile: &ClientProfile,
+    session_id: &str,
+    cwd: &Path,
+) -> Option<String> {
+    let flag = profile.resume_flag.trim();
+    if !profile.resume_subcommand && flag.is_empty() {
+        return None;
+    }
+    let exe = sanitize_osc_field(&profile.executable);
+    let client = sanitize_osc_field(&profile.id);
+    let sid = sanitize_osc_field(session_id);
+    let dir = sanitize_osc_field(&cwd.to_string_lossy());
+    if exe.is_empty() || sid.is_empty() {
+        return None;
+    }
+    let resume_cmd = if profile.resume_subcommand {
+        format!("{exe} resume")
+    } else {
+        format!("{exe} {}", sanitize_osc_field(flag))
+    };
+    Some(format!(
+        "\x1b]7577;client={client};session={sid};cwd={dir};resume={resume_cmd}\x07"
+    ))
 }
 
 fn display_name(session: &SessionInfo) -> &str {
@@ -684,6 +719,12 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
             FallbackResolution::Primary { .. }
             | FallbackResolution::ExplicitApiSelected { .. }
             | FallbackResolution::Blocked { .. } => {}
+        }
+        if std::io::stdout().is_terminal()
+            && let Ok(eff_profile) = registry.resolve(&selected.client_id)
+            && let Some(osc) = format_osc_7577_resume_metadata(&eff_profile, &created.id, &cwd)
+        {
+            print!("{osc}");
         }
         println!(
             "Spawned {} ({}) -> terminal={} space={} tab={} attachment={} status={}",

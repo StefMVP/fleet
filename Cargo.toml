@@ -35,6 +35,7 @@ toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.22", features = ["v4", "serde"] }
+zstd = "0.13"
 
 fleet-core = { path = "crates/fleet-core", version = "0.2.0" }
 fleet-store = { path = "crates/fleet-store", version = "0.2.0" }

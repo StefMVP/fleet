@@ -23,11 +23,15 @@ pub enum JobState {
     Finished,
     Delivered,
     Dropped,
+    Orphaned,
 }
 
 impl JobState {
     pub const fn is_open(self) -> bool {
-        matches!(self, Self::Running | Self::Blocked | Self::Finished)
+        match self {
+            Self::Running | Self::Blocked | Self::Finished => true,
+            Self::Delivered | Self::Dropped | Self::Orphaned => false,
+        }
     }
 
     pub const fn is_closed(self) -> bool {
@@ -164,35 +168,63 @@ impl JobRecord {
         if self.state == target {
             return Ok(());
         }
-        let allowed = matches!(
-            (self.state, target),
+        let allowed = match (self.state, target) {
             (
                 JobState::Running,
-                JobState::Blocked | JobState::Finished | JobState::Delivered | JobState::Dropped
-            ) | (
-                JobState::Blocked,
-                JobState::Running | JobState::Finished | JobState::Dropped
-            ) | (
-                JobState::Finished,
-                JobState::Running | JobState::Blocked | JobState::Delivered | JobState::Dropped
+                JobState::Blocked
+                | JobState::Finished
+                | JobState::Delivered
+                | JobState::Dropped
+                | JobState::Orphaned,
             )
-        );
+            | (
+                JobState::Blocked,
+                JobState::Running | JobState::Finished | JobState::Dropped | JobState::Orphaned,
+            )
+            | (
+                JobState::Finished,
+                JobState::Running | JobState::Blocked | JobState::Delivered | JobState::Dropped,
+            ) => true,
+            (
+                JobState::Running
+                | JobState::Blocked
+                | JobState::Finished
+                | JobState::Delivered
+                | JobState::Dropped
+                | JobState::Orphaned,
+                JobState::Running
+                | JobState::Blocked
+                | JobState::Finished
+                | JobState::Delivered
+                | JobState::Dropped
+                | JobState::Orphaned,
+            ) => false,
+        };
         if !allowed {
             return Err(StateError::InvalidTransition {
                 from: self.state,
                 to: target,
             });
         }
-        if target == JobState::Delivered {
-            let trimmed = proof.map(str::trim).unwrap_or_default();
-            if trimmed.is_empty() {
-                return Err(StateError::MissingProof);
+        match target {
+            JobState::Delivered => {
+                let trimmed = proof.map(str::trim).unwrap_or_default();
+                if trimmed.is_empty() {
+                    return Err(StateError::MissingProof);
+                }
+                self.proof = Some(trimmed.to_owned());
+                self.delivered_at_ms = Some(now_ms);
             }
-            self.proof = Some(trimmed.to_owned());
-            self.delivered_at_ms = Some(now_ms);
-        }
-        if target == JobState::Finished {
-            self.finished_at_ms = Some(now_ms);
+            JobState::Finished => {
+                self.finished_at_ms = Some(now_ms);
+            }
+            JobState::Orphaned => {
+                self.finished_at_ms = Some(now_ms);
+                if let Some(reason) = proof.map(str::trim).filter(|s| !s.is_empty()) {
+                    self.note = Some(reason.to_owned());
+                }
+            }
+            JobState::Running | JobState::Blocked | JobState::Dropped => {}
         }
         self.state = target;
         self.updated_at_ms = now_ms;

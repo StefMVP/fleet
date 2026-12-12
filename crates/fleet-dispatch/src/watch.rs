@@ -90,7 +90,7 @@ fn probe_job(watch: &WatchRecord, store: &FleetStore) -> WatchProbeResult {
             JobState::Finished | JobState::Delivered => WatchProbeResult::Completed {
                 detail: job.proof.or(job.note),
             },
-            JobState::Dropped => WatchProbeResult::Failed { detail: job.note },
+            JobState::Dropped | JobState::Orphaned => WatchProbeResult::Failed { detail: job.note },
             JobState::Running | JobState::Blocked => WatchProbeResult::Pending {
                 mark: format!("job:{:?}@{}", job.state, job.updated_at_ms),
                 detail: job.note,

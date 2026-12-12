@@ -139,6 +139,17 @@ enum Commands {
     Status {
         #[arg(long)]
         json: bool,
+        /// Show full historical sandbox task list instead of active + 20 most recent.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Externalize inline SQLite logs to zstd blobs, prune expired cache/blobs, and VACUUM fleet.db.
+    Compact {
+        /// Re-run inline blob externalization and VACUUM even if already migrated.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Record attempt-fenced progress on an open job.
     Progress {
@@ -964,7 +975,7 @@ fn run() -> Result<()> {
             let cfg = commands::load_config_or_default();
             let snap = commands::build_live_snapshot(&cfg);
             commands::print_snapshot(&snap, false)?;
-            commands::cmd_status(false)?;
+            commands::cmd_status(false, false)?;
         }
         Commands::Sizing { repo, json } => commands::cmd_sizing(repo.as_deref(), json)?,
         Commands::Throughput { json } => commands::cmd_throughput(json)?,
@@ -1028,7 +1039,8 @@ fn run() -> Result<()> {
         })?,
         Commands::Drain { backend } => commands::cmd_drain(&backend, true)?,
         Commands::Undrain { backend } => commands::cmd_drain(&backend, false)?,
-        Commands::Status { json } => commands::cmd_status(json)?,
+        Commands::Status { json, all } => commands::cmd_status(json, all)?,
+        Commands::Compact { force, json } => commands::cmd_compact(force, json)?,
         Commands::Progress {
             id,
             attempt,

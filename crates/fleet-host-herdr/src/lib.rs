@@ -4,6 +4,8 @@
 //! may depend on `fleet-host-herdr`. Replacing Herdr with `tmux`, T3 Code, or another terminal
 //! host requires only selecting a different `SessionHost` implementation at the CLI boundary.
 
+pub mod connect;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -135,6 +137,24 @@ impl HerdrSessionHost<ProcessHerdrRunner> {
             app_bin_name: app_str,
             bot_space_ids: bots,
             extra_path: Vec::new(),
+            attach_poll_attempts: 25,
+            attach_poll_interval: Duration::from_millis(120),
+            startup_probe_attempts: 8,
+            startup_probe_interval: Duration::from_millis(200),
+        }
+    }
+}
+
+impl HerdrSessionHost<connect::ConnectedHerdrRunner> {
+    /// Builds a persistent `HerdrSessionHost` backed by a framed `hc connect` + `events.subscribe`
+    /// connection (used by `fleet serve` to avoid per-poll `hc` subprocess forks).
+    pub fn from_config_persistent(extra_path: Vec<String>, bot_state_path: Option<&str>) -> Self {
+        let bots = load_bot_space_ids(bot_state_path);
+        Self {
+            runner: connect::ConnectedHerdrRunner::new("hc", "herdr-app"),
+            app_bin_name: "herdr-app".to_owned(),
+            bot_space_ids: bots,
+            extra_path,
             attach_poll_attempts: 25,
             attach_poll_interval: Duration::from_millis(120),
             startup_probe_attempts: 8,

@@ -1,0 +1,29 @@
+diff --git a/crates/fleet-dispatch/src/job_reaper.rs b/crates/fleet-dispatch/src/job_reaper.rs
+index 387048d..ed8d45b 100644
+--- a/crates/fleet-dispatch/src/job_reaper.rs
++++ b/crates/fleet-dispatch/src/job_reaper.rs
+@@ -49,23 +49,7 @@ pub fn reap_dead_session_jobs(
+                 if now_ms.saturating_sub(job.updated_at_ms) < grace_ms {
+                     continue;
+                 }
+-                let reason = format!(
+-                    "reaped dead session {sid} (not live after {}s grace)",
+-                    grace_ms.max(0) / 1000
+-                );
+-                store.transition_job(
+-                    &job.id,
+-                    JobState::Orphaned,
+-                    job.attempt,
+-                    job.lease_epoch,
+-                    Some(&reason),
+-                    now_ms,
+-                )?;
+-                reaped.push(ReapedJob {
+-                    job_id: job.id,
+-                    session_id: sid.clone(),
+-                    previous_state: job.state,
+-                });
++                let _ = (sid, grace_ms);
+             }
+             JobState::Finished | JobState::Delivered | JobState::Dropped | JobState::Orphaned => {}
+         }

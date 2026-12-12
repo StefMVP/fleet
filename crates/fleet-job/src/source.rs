@@ -63,6 +63,32 @@ fn infer_repo_slug(mirror_path: &Path, repo_hint: Option<&str>) -> String {
     {
         return sanitize_repo_slug(name);
     }
+    // Resolve linked worktrees (e.g. `<repo>/.worktrees/<branch>`) back to their canonical
+    // common git repository name so worktrees share `check_cache` entries on identical trees.
+    let mirror_s = mirror_path.to_string_lossy();
+    if let Ok(out) = Transport::Local.run(
+        &[
+            "git",
+            "-C",
+            &mirror_s,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
+        None,
+        None,
+        Duration::from_secs(5),
+    ) && out.code == 0
+    {
+        let common_dir = PathBuf::from(out.stdout.trim());
+        if common_dir.file_name().and_then(|s| s.to_str()) == Some(".git")
+            && let Some(repo_root) = common_dir.parent()
+            && let Some(name) = repo_root.file_name().and_then(|s| s.to_str())
+            && !name.is_empty()
+        {
+            return sanitize_repo_slug(name);
+        }
+    }
     sanitize_repo_slug(file_name)
 }
 

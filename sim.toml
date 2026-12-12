@@ -8,6 +8,7 @@ state_paths = [
     "crates/fleet-core/src/watch.rs",
     "crates/fleet-store/src/lib.rs",
     "crates/fleet-job/src/lib.rs",
+    "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/lib.rs",
     "crates/fleet-dispatch/src/session_health.rs",
@@ -60,6 +61,7 @@ id = "dispatch-lifecycle"
 cmd = ["cargo", "run", "--quiet", "--bin", "sim_dispatch_lifecycle", "--", "--seed", "{seed}"]
 sources = [
     "crates/fleet-dispatch/src/lib.rs",
+    "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-scheduler/src/rebalance.rs",
     "crates/fleet-cli/src/bin/sim_dispatch_lifecycle.rs",
 ]
@@ -68,6 +70,8 @@ timeout = 90
 mutants = [
     "tests/sim_mutants/dispatch-no-owner-guard.patch",
     "tests/sim_mutants/rebalance-migrate-nonportable.patch",
+    "tests/sim_mutants/reaper-skip-grace-period.patch",
+    "tests/sim_mutants/reaper-skip-dead-reap.patch",
 ]
 
 [[target]]
@@ -118,6 +122,7 @@ sources = [
     "crates/fleet-adapters/src/agent_client.rs",
     "crates/fleet-adapters/src/alert.rs",
     "crates/fleet-adapters/src/session_host.rs",
+    "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/session_health.rs",
     "crates/fleet-dispatch/src/watch.rs",

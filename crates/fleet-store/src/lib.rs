@@ -1,5 +1,10 @@
-use std::collections::BTreeMap;
+pub mod blobs;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use blobs::BlobStore;
+pub use blobs::{BlobSweepStats, DEFAULT_BLOB_TTL_MS, MAX_INLINE_PREVIEW_BYTES};
 
 use fleet_core::scheduler::{BackendTelemetry, PlacementDecision, ResourceSample};
 pub use fleet_core::signals::SignalDeliveryState;
@@ -66,6 +71,8 @@ CREATE TABLE IF NOT EXISTS sandbox_tasks (
     exit_code INTEGER,
     stdout TEXT,
     stderr TEXT,
+    stdout_blob TEXT,
+    stderr_blob TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     trace_id TEXT,
@@ -74,6 +81,8 @@ CREATE TABLE IF NOT EXISTS sandbox_tasks (
 CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_state ON sandbox_tasks (state, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_repo_check
     ON sandbox_tasks (repo, check_name, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_created
+    ON sandbox_tasks (created_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS backend_state (
     name TEXT PRIMARY KEY,
@@ -93,11 +102,17 @@ CREATE TABLE IF NOT EXISTS check_cache (
     check_name TEXT NOT NULL,
     input_digest TEXT NOT NULL,
     stdout TEXT NOT NULL,
+    stdout_blob TEXT,
     duration_ms INTEGER NOT NULL,
     backend TEXT NOT NULL,
     cached_at_ms INTEGER NOT NULL,
     hits INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repo, check_name, input_digest)
+);
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS watches (
@@ -153,29 +168,31 @@ pub enum StoreError {
     CorruptState(String),
     #[error("concurrent update conflict: {0}")]
     Conflict(String),
+    #[error("blob store I/O error: {0}")]
+    BlobIo(String),
 }
 
-const MAX_STORED_LOG_BYTES: usize = 64 * 1024;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlobMigrationReport {
+    pub already_migrated: bool,
+    pub pruned_adhoc_cache_rows: usize,
+    pub pruned_expired_cache_rows: usize,
+    pub externalized_cache_rows: usize,
+    pub externalized_task_rows: usize,
+    pub swept_blobs: BlobSweepStats,
+}
 
-fn truncate_stored_log(raw: Option<&str>) -> Option<String> {
-    let text = raw?;
-    if text.len() <= MAX_STORED_LOG_BYTES {
-        return Some(text.to_owned());
-    }
-    let mut start = text.len().saturating_sub(MAX_STORED_LOG_BYTES);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    let omitted = start;
-    Some(format!(
-        "[... truncated {omitted} bytes ...]\n{}",
-        &text[start..]
-    ))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PruneReport {
+    pub pruned_cache_rows: usize,
+    pub cleared_task_blobs: usize,
+    pub swept_blobs: BlobSweepStats,
 }
 
 #[derive(Debug)]
 pub struct FleetStore {
     conn: Connection,
+    blobs: BlobStore,
 }
 
 impl FleetStore {
@@ -187,13 +204,45 @@ impl FleetStore {
         }
         let conn = Connection::open(path)?;
         init_schema(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            blobs: BlobStore::for_db_path(path),
+        })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         init_schema(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            blobs: BlobStore::in_memory(),
+        })
+    }
+
+    fn store_optional_log(
+        &self,
+        raw: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), StoreError> {
+        match raw {
+            None => Ok((None, None)),
+            Some(text) => {
+                let (preview, blob_ref) = self.blobs.put_text(text)?;
+                Ok((Some(preview), blob_ref))
+            }
+        }
+    }
+
+    fn hydrate_optional_log(
+        &self,
+        inline: Option<String>,
+        blob_ref: Option<String>,
+    ) -> Result<Option<String>, StoreError> {
+        if let Some(rel) = blob_ref
+            && let Some(full) = self.blobs.get_text(&rel)?
+        {
+            return Ok(Some(full));
+        }
+        Ok(inline)
     }
 
     pub fn insert_job(&mut self, job: &JobRecord) -> Result<(), StoreError> {
@@ -449,14 +498,15 @@ impl FleetStore {
     pub fn submit_sandbox_task(&mut self, task: &SandboxTaskRecord) -> Result<(), StoreError> {
         let cmd_json = serde_json::to_string(&task.command)
             .map_err(|e| StoreError::CorruptState(format!("encode command: {e}")))?;
-        let stored_stdout = truncate_stored_log(task.stdout.as_deref());
-        let stored_stderr = truncate_stored_log(task.stderr.as_deref());
+        let (stored_stdout, stdout_blob) = self.store_optional_log(task.stdout.as_deref())?;
+        let (stored_stderr, stderr_blob) = self.store_optional_log(task.stderr.as_deref())?;
         self.conn.execute(
             "INSERT INTO sandbox_tasks (
                 id, repo, check_name, command_json, cpus, memory_mb,
-                state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
+                state, backend, sandbox_name, attempt, exit_code,
+                stdout, stderr, stdout_blob, stderr_blob,
                 created_at_ms, updated_at_ms, trace_id, rev
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 task.id,
                 task.repo,
@@ -471,6 +521,8 @@ impl FleetStore {
                 task.exit_code,
                 stored_stdout,
                 stored_stderr,
+                stdout_blob,
+                stderr_blob,
                 task.created_at_ms,
                 task.updated_at_ms,
                 task.trace_id,
@@ -484,6 +536,7 @@ impl FleetStore {
     /// `BEGIN IMMEDIATE` transaction, selects a backend via `select_fn`, and reserves the slot
     /// by persisting the task in `Starting` state before releasing the write lock.
     /// Prevents concurrent CLI callers from racing on stale telemetry and oversubscribing `max_jobs`.
+    #[allow(clippy::too_many_lines)]
     pub fn reserve_sandbox_task<F>(
         &mut self,
         task: &mut SandboxTaskRecord,
@@ -565,12 +618,27 @@ impl FleetStore {
             task.sandbox_name = Some(sbx_name);
             let cmd_json = serde_json::to_string(&task.command)
                 .map_err(|e| StoreError::CorruptState(format!("encode command: {e}")))?;
+            let (stored_stdout, stdout_blob) = match task.stdout.as_deref() {
+                None => (None, None),
+                Some(text) => {
+                    let (p, b) = self.blobs.put_text(text)?;
+                    (Some(p), b)
+                }
+            };
+            let (stored_stderr, stderr_blob) = match task.stderr.as_deref() {
+                None => (None, None),
+                Some(text) => {
+                    let (p, b) = self.blobs.put_text(text)?;
+                    (Some(p), b)
+                }
+            };
             tx.execute(
                 "INSERT INTO sandbox_tasks (
                     id, repo, check_name, command_json, cpus, memory_mb,
-                    state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
+                    state, backend, sandbox_name, attempt, exit_code,
+                    stdout, stderr, stdout_blob, stderr_blob,
                     created_at_ms, updated_at_ms, trace_id, rev
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     task.id,
                     task.repo,
@@ -583,8 +651,10 @@ impl FleetStore {
                     task.sandbox_name,
                     i64::from(task.attempt),
                     task.exit_code,
-                    task.stdout,
-                    task.stderr,
+                    stored_stdout,
+                    stored_stderr,
+                    stdout_blob,
+                    stderr_blob,
                     task.created_at_ms,
                     task.updated_at_ms,
                     task.trace_id,
@@ -597,32 +667,93 @@ impl FleetStore {
     }
 
     pub fn get_sandbox_task(&self, id: &str) -> Result<Option<SandboxTaskRecord>, StoreError> {
-        self.conn
+        let row = self
+            .conn
             .query_row(
                 "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                         state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                        created_at_ms, updated_at_ms, trace_id, rev
+                        created_at_ms, updated_at_ms, trace_id, rev, stdout_blob, stderr_blob
                  FROM sandbox_tasks WHERE id = ?1",
                 params![id],
-                row_to_sandbox_task,
+                |row| {
+                    let parsed = row_to_sandbox_task(row)?;
+                    let stdout_blob: Option<String> = row.get(17)?;
+                    let stderr_blob: Option<String> = row.get(18)?;
+                    Ok((parsed, stdout_blob, stderr_blob))
+                },
             )
-            .optional()?
-            .transpose()
+            .optional()?;
+        let Some((parsed, stdout_blob, stderr_blob)) = row else {
+            return Ok(None);
+        };
+        let mut task = parsed?;
+        task.stdout = self.hydrate_optional_log(task.stdout, stdout_blob)?;
+        task.stderr = self.hydrate_optional_log(task.stderr, stderr_blob)?;
+        Ok(Some(task))
     }
 
     pub fn list_sandbox_tasks(&self) -> Result<Vec<SandboxTaskRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                    created_at_ms, updated_at_ms, trace_id, rev
+                    created_at_ms, updated_at_ms, trace_id, rev, stdout_blob, stderr_blob
              FROM sandbox_tasks ORDER BY created_at_ms ASC",
         )?;
-        let rows = stmt.query_map([], row_to_sandbox_task)?;
+        let rows = stmt.query_map([], |row| {
+            let parsed = row_to_sandbox_task(row)?;
+            let stdout_blob: Option<String> = row.get(17)?;
+            let stderr_blob: Option<String> = row.get(18)?;
+            Ok((parsed, stdout_blob, stderr_blob))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row??);
+            let (parsed, stdout_blob, stderr_blob) = row?;
+            let mut task = parsed?;
+            task.stdout = self.hydrate_optional_log(task.stdout, stdout_blob)?;
+            task.stderr = self.hydrate_optional_log(task.stderr, stderr_blob)?;
+            out.push(task);
         }
         Ok(out)
+    }
+
+    /// Lists all active (`queued`, `starting`, `running`, `stopping`) sandbox tasks plus up to
+    /// `recent_limit` most recent terminal tasks without loading log blobs, along with the total
+    /// row count in `sandbox_tasks`.
+    pub fn list_recent_sandbox_tasks_metadata(
+        &self,
+        recent_limit: usize,
+    ) -> Result<(Vec<SandboxTaskRecord>, usize), StoreError> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sandbox_tasks", [], |r| r.get(0))?;
+        let total_usize = usize::try_from(total.max(0)).unwrap_or(0);
+        let mut tasks = self.list_active_sandbox_tasks()?;
+        let active_ids: BTreeSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+        if recent_limit > 0 {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, repo, check_name, command_json, cpus, memory_mb,
+                        state, backend, sandbox_name, attempt, exit_code, NULL, NULL,
+                        created_at_ms, updated_at_ms, trace_id, rev
+                 FROM sandbox_tasks
+                 WHERE state NOT IN ('queued', 'starting', 'running', 'stopping')
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(
+                params![i64::try_from(recent_limit).unwrap_or(20)],
+                row_to_sandbox_task,
+            )?;
+            let mut recent = Vec::new();
+            for row in rows {
+                let rec = row??;
+                if !active_ids.contains(&rec.id) {
+                    recent.push(rec);
+                }
+            }
+            recent.reverse();
+            tasks.extend(recent);
+        }
+        Ok((tasks, total_usize))
     }
 
     /// Lists only live (`queued`, `starting`, `running`, `stopping`) sandbox tasks using
@@ -702,13 +833,14 @@ impl FleetStore {
     }
 
     pub fn update_sandbox_task(&mut self, task: &SandboxTaskRecord) -> Result<(), StoreError> {
-        let stored_stdout = truncate_stored_log(task.stdout.as_deref());
-        let stored_stderr = truncate_stored_log(task.stderr.as_deref());
+        let (stored_stdout, stdout_blob) = self.store_optional_log(task.stdout.as_deref())?;
+        let (stored_stderr, stderr_blob) = self.store_optional_log(task.stderr.as_deref())?;
         self.conn.execute(
             "UPDATE sandbox_tasks
              SET state = ?1, backend = ?2, sandbox_name = ?3, attempt = ?4,
-                 exit_code = ?5, stdout = ?6, stderr = ?7, updated_at_ms = ?8
-             WHERE id = ?9",
+                 exit_code = ?5, stdout = ?6, stderr = ?7,
+                 stdout_blob = ?8, stderr_blob = ?9, updated_at_ms = ?10
+             WHERE id = ?11",
             params![
                 sandbox_task_state_to_str(task.state),
                 task.backend,
@@ -717,6 +849,8 @@ impl FleetStore {
                 task.exit_code,
                 stored_stdout,
                 stored_stderr,
+                stdout_blob,
+                stderr_blob,
                 task.updated_at_ms,
                 task.id,
             ],
@@ -749,11 +883,12 @@ impl FleetStore {
         job.transition(target, attempt, epoch, proof, now_ms)?;
         tx.execute(
             "UPDATE jobs
-             SET state = ?1, proof = ?2, updated_at_ms = ?3, finished_at_ms = ?4, delivered_at_ms = ?5
-             WHERE id = ?6 AND attempt = ?7 AND lease_epoch = ?8",
+             SET state = ?1, proof = ?2, note = ?3, updated_at_ms = ?4, finished_at_ms = ?5, delivered_at_ms = ?6
+             WHERE id = ?7 AND attempt = ?8 AND lease_epoch = ?9",
             params![
                 state_to_str(job.state),
                 job.proof,
+                job.note,
                 job.updated_at_ms,
                 job.finished_at_ms,
                 job.delivered_at_ms,
@@ -840,12 +975,14 @@ impl FleetStore {
         if exit_code != 0 || entry.input_digest.trim().is_empty() {
             return Ok(false);
         }
+        let (stored_stdout, stdout_blob) = self.blobs.put_text(&entry.stdout)?;
         self.conn.execute(
             "INSERT INTO check_cache (
-                repo, check_name, input_digest, stdout, duration_ms, backend, cached_at_ms, hits
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+                repo, check_name, input_digest, stdout, stdout_blob, duration_ms, backend, cached_at_ms, hits
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
              ON CONFLICT(repo, check_name, input_digest) DO UPDATE SET
                 stdout = excluded.stdout,
+                stdout_blob = excluded.stdout_blob,
                 duration_ms = excluded.duration_ms,
                 backend = excluded.backend,
                 cached_at_ms = excluded.cached_at_ms",
@@ -853,7 +990,8 @@ impl FleetStore {
                 entry.repo,
                 entry.check_name,
                 entry.input_digest,
-                entry.stdout,
+                stored_stdout,
+                stdout_blob,
                 i64::try_from(entry.duration_ms).unwrap_or(i64::MAX),
                 entry.backend,
                 entry.cached_at_ms,
@@ -874,32 +1012,255 @@ impl FleetStore {
         let found = self
             .conn
             .query_row(
-                "SELECT repo, check_name, input_digest, stdout, duration_ms, backend, cached_at_ms, hits
+                "SELECT repo, check_name, input_digest, stdout, stdout_blob, duration_ms, backend, cached_at_ms, hits
                  FROM check_cache
                  WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
                 params![repo, check_name, input_digest],
                 |row| {
-                    Ok(CheckCacheEntry {
-                        repo: row.get(0)?,
-                        check_name: row.get(1)?,
-                        input_digest: row.get(2)?,
-                        stdout: row.get(3)?,
-                        duration_ms: u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
-                        backend: row.get(5)?,
-                        cached_at_ms: row.get(6)?,
-                        hits: u64::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(0),
-                    })
+                    let stdout_blob: Option<String> = row.get(4)?;
+                    Ok((
+                        CheckCacheEntry {
+                            repo: row.get(0)?,
+                            check_name: row.get(1)?,
+                            input_digest: row.get(2)?,
+                            stdout: row.get(3)?,
+                            duration_ms: u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                            backend: row.get(6)?,
+                            cached_at_ms: row.get(7)?,
+                            hits: u64::try_from(row.get::<_, i64>(8)?.max(0)).unwrap_or(0),
+                        },
+                        stdout_blob,
+                    ))
                 },
             )
             .optional()?;
-        if found.is_some() {
-            let _ = self.conn.execute(
-                "UPDATE check_cache SET hits = hits + 1
-                 WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
-                params![repo, check_name, input_digest],
-            );
+        let Some((mut entry, stdout_blob)) = found else {
+            return Ok(None);
+        };
+        if let Some(rel) = stdout_blob {
+            if let Some(full) = self.blobs.get_text(&rel)? {
+                entry.stdout = full;
+            } else {
+                // Externalized blob was garbage-collected; treat as cache miss and evict stale row.
+                let _ = self.conn.execute(
+                    "DELETE FROM check_cache
+                     WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
+                    params![repo, check_name, input_digest],
+                );
+                return Ok(None);
+            }
         }
-        Ok(found)
+        let _ = self.conn.execute(
+            "UPDATE check_cache SET hits = hits + 1
+             WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
+            params![repo, check_name, input_digest],
+        );
+        Ok(Some(entry))
+    }
+
+    pub fn needs_blob_migration(&self) -> Result<bool, StoreError> {
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'blobs_migrated_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(done.is_none())
+    }
+
+    fn collect_referenced_blobs(&self) -> Result<BTreeSet<String>, StoreError> {
+        let mut referenced = BTreeSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT stdout_blob, stderr_blob FROM sandbox_tasks
+                 WHERE stdout_blob IS NOT NULL OR stderr_blob IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })?;
+            for row in rows {
+                let (out_b, err_b) = row?;
+                if let Some(b) = out_b {
+                    referenced.insert(b);
+                }
+                if let Some(b) = err_b {
+                    referenced.insert(b);
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT stdout_blob FROM check_cache WHERE stdout_blob IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                referenced.insert(row?);
+            }
+        }
+        Ok(referenced)
+    }
+
+    /// One-time (or forced) migration of inline SQLite logs into zstd-compressed blob files,
+    /// pruning legacy zero-hit `adhoc` `check_cache` bloat and expired entries, followed by
+    /// WAL checkpoint and `VACUUM` so `fleet.db` reclaims disk space immediately.
+    #[allow(clippy::too_many_lines)]
+    pub fn migrate_inline_blobs(
+        &mut self,
+        now_ms: i64,
+        ttl_ms: i64,
+        force: bool,
+    ) -> Result<BlobMigrationReport, StoreError> {
+        if !force && !self.needs_blob_migration()? {
+            return Ok(BlobMigrationReport {
+                already_migrated: true,
+                ..BlobMigrationReport::default()
+            });
+        }
+        let cutoff = now_ms.saturating_sub(ttl_ms);
+
+        // 1. Prune legacy zero-hit adhoc check_cache rows and expired check_cache rows.
+        let pruned_adhoc_cache_rows = self.conn.execute(
+            "DELETE FROM check_cache WHERE check_name = 'adhoc' AND hits = 0",
+            [],
+        )?;
+        let pruned_expired_cache_rows = self.conn.execute(
+            "DELETE FROM check_cache WHERE cached_at_ms < ?1",
+            params![cutoff],
+        )?;
+        let mut report = BlobMigrationReport {
+            pruned_adhoc_cache_rows,
+            pruned_expired_cache_rows,
+            ..BlobMigrationReport::default()
+        };
+
+        // 2. Externalize remaining large check_cache.stdout rows.
+        let cache_rows: Vec<(String, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT repo, check_name, input_digest, stdout
+                 FROM check_cache
+                 WHERE stdout_blob IS NULL AND length(CAST(stdout AS BLOB)) > ?1",
+            )?;
+            let rows = stmt.query_map(
+                params![i64::try_from(MAX_INLINE_PREVIEW_BYTES).unwrap_or(1024)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        if !cache_rows.is_empty() {
+            let tx = self.conn.transaction()?;
+            for (repo, check_name, digest, stdout) in cache_rows {
+                let (preview, blob_ref) = self.blobs.put_text(&stdout)?;
+                tx.execute(
+                    "UPDATE check_cache SET stdout = ?1, stdout_blob = ?2
+                     WHERE repo = ?3 AND check_name = ?4 AND input_digest = ?5",
+                    params![preview, blob_ref, repo, check_name, digest],
+                )?;
+                report.externalized_cache_rows = report.externalized_cache_rows.saturating_add(1);
+            }
+            tx.commit()?;
+        }
+
+        // 3. Externalize large sandbox_tasks.stdout/stderr rows (recent ones keep blobs, expired ones keep preview only).
+        let task_rows: Vec<(String, Option<String>, Option<String>, i64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, stdout, stderr, updated_at_ms
+                 FROM sandbox_tasks
+                 WHERE (stdout_blob IS NULL AND stdout IS NOT NULL AND length(CAST(stdout AS BLOB)) > ?1)
+                    OR (stderr_blob IS NULL AND stderr IS NOT NULL AND length(CAST(stderr AS BLOB)) > ?1)",
+            )?;
+            let rows = stmt.query_map(
+                params![i64::try_from(MAX_INLINE_PREVIEW_BYTES).unwrap_or(1024)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        if !task_rows.is_empty() {
+            let tx = self.conn.transaction()?;
+            for (id, stdout, stderr, updated_at_ms) in task_rows {
+                let keep_blob = updated_at_ms >= cutoff;
+                let (new_out, out_blob) = match stdout.as_deref() {
+                    None => (None, None),
+                    Some(s) if keep_blob => {
+                        let (p, b) = self.blobs.put_text(s)?;
+                        (Some(p), b)
+                    }
+                    Some(s) => (Some(blobs::truncate_preview(s)), None),
+                };
+                let (new_err, err_blob) = match stderr.as_deref() {
+                    None => (None, None),
+                    Some(s) if keep_blob => {
+                        let (p, b) = self.blobs.put_text(s)?;
+                        (Some(p), b)
+                    }
+                    Some(s) => (Some(blobs::truncate_preview(s)), None),
+                };
+                tx.execute(
+                    "UPDATE sandbox_tasks
+                     SET stdout = ?1, stderr = ?2,
+                         stdout_blob = COALESCE(?3, stdout_blob),
+                         stderr_blob = COALESCE(?4, stderr_blob)
+                     WHERE id = ?5",
+                    params![new_out, new_err, out_blob, err_blob, id],
+                )?;
+                report.externalized_task_rows = report.externalized_task_rows.saturating_add(1);
+            }
+            tx.commit()?;
+        }
+
+        // 4. Mark migration complete, sweep unreferenced blobs, checkpoint WAL, and VACUUM.
+        self.conn.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('blobs_migrated_v1', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_ms.to_string()],
+        )?;
+        let referenced = self.collect_referenced_blobs()?;
+        report.swept_blobs = self.blobs.sweep_unreferenced(&referenced)?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn.execute_batch("VACUUM;")?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(report)
+    }
+
+    /// Garbage-collects expired `check_cache` rows, expired terminal `sandbox_tasks` blob refs,
+    /// and unreferenced `.zst` blob files on disk.
+    pub fn prune_expired_storage(
+        &mut self,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<PruneReport, StoreError> {
+        let cutoff = now_ms.saturating_sub(ttl_ms);
+        let pruned_cache_rows = self.conn.execute(
+            "DELETE FROM check_cache WHERE cached_at_ms < ?1",
+            params![cutoff],
+        )?;
+        let cleared_task_blobs = self.conn.execute(
+            "UPDATE sandbox_tasks
+             SET stdout_blob = NULL, stderr_blob = NULL
+             WHERE updated_at_ms < ?1
+               AND state NOT IN ('queued', 'starting', 'running', 'stopping')
+               AND (stdout_blob IS NOT NULL OR stderr_blob IS NOT NULL)",
+            params![cutoff],
+        )?;
+        let referenced = self.collect_referenced_blobs()?;
+        let swept_blobs = self.blobs.sweep_unreferenced(&referenced)?;
+        Ok(PruneReport {
+            pruned_cache_rows,
+            cleared_task_blobs,
+            swept_blobs,
+        })
     }
 
     pub fn check_cache_stats(&self) -> Result<(u64, u64, u64), StoreError> {
@@ -1522,6 +1883,7 @@ const fn state_to_str(state: JobState) -> &'static str {
         JobState::Finished => "finished",
         JobState::Delivered => "delivered",
         JobState::Dropped => "dropped",
+        JobState::Orphaned => "orphaned",
     }
 }
 
@@ -1532,6 +1894,7 @@ fn str_to_state(s: &str) -> Result<JobState, StoreError> {
         "finished" => Ok(JobState::Finished),
         "delivered" => Ok(JobState::Delivered),
         "dropped" => Ok(JobState::Dropped),
+        "orphaned" => Ok(JobState::Orphaned),
         other => Err(StoreError::CorruptState(other.to_owned())),
     }
 }
@@ -1585,6 +1948,19 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     if !has_column(conn, "sandbox_tasks", "rev")? {
         conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN rev TEXT", [])?;
     }
+    if !has_column(conn, "sandbox_tasks", "stdout_blob")? {
+        conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN stdout_blob TEXT", [])?;
+    }
+    if !has_column(conn, "sandbox_tasks", "stderr_blob")? {
+        conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN stderr_blob TEXT", [])?;
+    }
+    if !has_column(conn, "check_cache", "stdout_blob")? {
+        conn.execute("ALTER TABLE check_cache ADD COLUMN stdout_blob TEXT", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_created ON sandbox_tasks (created_at_ms DESC)",
+        [],
+    )?;
     if !has_column(conn, "watches", "notice")? {
         migrate_watch_notice(conn)?;
     }
@@ -2395,6 +2771,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn active_sandbox_queries_use_indexes_omit_blobs_and_truncate_large_logs()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut store = FleetStore::open_in_memory()?;
@@ -2440,14 +2817,50 @@ mod tests {
         store.submit_sandbox_task(&running)?;
         store.submit_sandbox_task(&queued)?;
 
-        // Persisted stdout must be bounded (64 KiB + prefix) and preserve UTF-8 tail.
+        // Raw SQLite row keeps only a bounded 1 KiB preview + blob ref, while get_sandbox_task
+        // transparently decompresses the full UTF-8 log from the zstd blob store.
+        let (raw_preview, raw_blob): (Option<String>, Option<String>) = store.conn.query_row(
+            "SELECT stdout, stdout_blob FROM sandbox_tasks WHERE id = 'done-big'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let preview_str = raw_preview.as_deref().unwrap_or("");
+        assert!(preview_str.starts_with("[... externalized "));
+        assert!(preview_str.ends_with("tail-marker"));
+        assert!(preview_str.len() <= MAX_INLINE_PREVIEW_BYTES + 64);
+        assert!(raw_blob.is_some());
+
         let persisted = store
             .get_sandbox_task("done-big")?
             .ok_or("missing done-big")?;
         let out = persisted.stdout.as_deref().unwrap_or("");
-        assert!(out.starts_with("[... truncated "));
+        assert!(out.len() > 80_000);
         assert!(out.ends_with("tail-marker"));
-        assert!(out.len() <= MAX_STORED_LOG_BYTES + 64);
+
+        // Recent metadata query returns active + bounded terminal rows without blobs.
+        let (recent, total) = store.list_recent_sandbox_tasks_metadata(1)?;
+        assert_eq!(total, 3);
+        assert_eq!(recent.len(), 3);
+        assert!(
+            recent
+                .iter()
+                .all(|t| t.stdout.is_none() && t.stderr.is_none())
+        );
+
+        // TTL GC clears expired terminal blob refs and sweeps unreferenced blobs; preview remains.
+        let prune =
+            store.prune_expired_storage(2_000 + DEFAULT_BLOB_TTL_MS + 1, DEFAULT_BLOB_TTL_MS)?;
+        assert_eq!(prune.cleared_task_blobs, 1);
+        assert_eq!(prune.swept_blobs.removed_files, 1);
+        let after_gc = store
+            .get_sandbox_task("done-big")?
+            .ok_or("missing done-big after gc")?;
+        assert!(
+            after_gc
+                .stdout
+                .as_deref()
+                .is_some_and(|s| s.starts_with("[... externalized "))
+        );
 
         // Active query returns only queued/starting/running/stopping and omits log blobs.
         let active = store.list_active_sandbox_tasks()?;

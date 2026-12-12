@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-dispatch/src/job_reaper.rs b/crates/fleet-dispatch/src/job_reaper.rs
+index 387048d..c11fbc8 100644
+--- a/crates/fleet-dispatch/src/job_reaper.rs
++++ b/crates/fleet-dispatch/src/job_reaper.rs
+@@ -46,9 +46,6 @@ pub fn reap_dead_session_jobs(
+                 if live_ids.contains(sid) {
+                     continue;
+                 }
+-                if now_ms.saturating_sub(job.updated_at_ms) < grace_ms {
+-                    continue;
+-                }
+                 let reason = format!(
+                     "reaped dead session {sid} (not live after {}s grace)",
+                     grace_ms.max(0) / 1000

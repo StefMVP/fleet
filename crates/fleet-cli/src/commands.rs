@@ -452,11 +452,20 @@ pub(crate) fn cmd_init(write: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_status(json: bool) -> Result<()> {
+const DEFAULT_STATUS_RECENT_TASKS: usize = 20;
+
+pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
     let store = FleetStore::open(&default_db_path())?;
     let jobs = store.list_open_jobs()?;
-    let tasks = store.list_sandbox_tasks_metadata()?;
+    let (tasks, total_tasks) = if all {
+        let all_tasks = store.list_sandbox_tasks_metadata()?;
+        let len = all_tasks.len();
+        (all_tasks, len)
+    } else {
+        store.list_recent_sandbox_tasks_metadata(DEFAULT_STATUS_RECENT_TASKS)?
+    };
     let draining = store.draining_backends()?;
+    let truncated = !all && total_tasks > tasks.len();
     if json {
         println!(
             "{}",
@@ -464,6 +473,8 @@ pub(crate) fn cmd_status(json: bool) -> Result<()> {
                 "trace_id": fleet_core::state::resolve_trace_id(),
                 "jobs": jobs,
                 "sandbox_tasks": tasks,
+                "sandbox_tasks_total": total_tasks,
+                "truncated": truncated,
                 "draining_backends": draining,
             }))?
         );
@@ -480,7 +491,15 @@ pub(crate) fn cmd_status(json: bool) -> Result<()> {
                 j.note.as_deref().unwrap_or("-"),
             );
         }
-        println!("Sandbox tasks: {}", tasks.len());
+        if truncated {
+            println!(
+                "Sandbox tasks: showing {} of {} (pass --all for full history)",
+                tasks.len(),
+                total_tasks
+            );
+        } else {
+            println!("Sandbox tasks: {}", tasks.len());
+        }
         for t in &tasks {
             println!(
                 "  {} [{:?}] attempt={} check={} backend={} exit={}",
@@ -499,6 +518,35 @@ pub(crate) fn cmd_status(json: bool) -> Result<()> {
                 draining.into_iter().collect::<Vec<_>>().join(", ")
             );
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_compact(force: bool, json: bool) -> Result<()> {
+    let mut store = FleetStore::open(&default_db_path())?;
+    let now_ms = SystemClock.now_ms();
+    let migration = store.migrate_inline_blobs(now_ms, fleet_store::DEFAULT_BLOB_TTL_MS, force)?;
+    let prune = store.prune_expired_storage(now_ms, fleet_store::DEFAULT_BLOB_TTL_MS)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "migration": migration,
+                "prune": prune,
+            }))?
+        );
+    } else {
+        println!(
+            "Compact complete: already_migrated={} pruned_adhoc_cache={} pruned_expired_cache={} externalized_cache={} externalized_tasks={} cleared_task_blobs={} swept_files={} reclaimed_bytes={}",
+            migration.already_migrated,
+            migration.pruned_adhoc_cache_rows,
+            migration.pruned_expired_cache_rows + prune.pruned_cache_rows,
+            migration.externalized_cache_rows,
+            migration.externalized_task_rows,
+            prune.cleared_task_blobs,
+            migration.swept_blobs.removed_files + prune.swept_blobs.removed_files,
+            migration.swept_blobs.reclaimed_bytes + prune.swept_blobs.reclaimed_bytes,
+        );
     }
     Ok(())
 }
@@ -941,6 +989,31 @@ pub(crate) fn build_session_host(cfg: &FleetConfig) -> Result<Box<dyn SessionHos
                     "fleet.toml configures session_host.adapter = 'herdr-core', but this fleet binary was built without `--features herdr`; rebuild with `cargo build --release --features herdr` or `scripts/install.sh`"
                 );
             }
+        }
+    }
+}
+
+/// Builds a persistent session host for long-lived daemons (`fleet serve`).
+/// Uses `ConnectedHerdrRunner` (`hc connect` + `events.subscribe`) when `herdr` is enabled.
+pub(crate) fn build_persistent_session_host(cfg: &FleetConfig) -> Result<Box<dyn SessionHost>> {
+    match cfg.session_host.adapter {
+        SessionHostAdapter::Herdr => {
+            #[cfg(feature = "herdr")]
+            {
+                Ok(Box::new(
+                    fleet_host_herdr::HerdrSessionHost::from_config_persistent(
+                        cfg.session_host.extra_path.clone(),
+                        cfg.session_host.bot_state_path.as_deref(),
+                    ),
+                ))
+            }
+            #[cfg(not(feature = "herdr"))]
+            {
+                build_session_host(cfg)
+            }
+        }
+        SessionHostAdapter::Tmux | SessionHostAdapter::Headless | SessionHostAdapter::Json => {
+            build_session_host(cfg)
         }
     }
 }
@@ -1510,16 +1583,15 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
             .map_or_else(|| resolve_repo_name(&opts), |g| g.repo_slug.clone())
     });
     let check_name = opts.check.clone().unwrap_or_else(|| "adhoc".to_owned());
-    let effective_cache_key = git_spec.as_ref().map_or_else(
-        || opts.cache_key.clone(),
-        |spec| {
-            Some(derive_git_cache_key(
-                opts.cache_key.as_deref(),
-                spec,
-                &opts.command,
-            ))
-        },
-    );
+    let effective_cache_key = match (&git_spec, opts.check.is_some() || opts.cache_key.is_some()) {
+        (Some(spec), true) => Some(derive_git_cache_key(
+            opts.cache_key.as_deref(),
+            spec,
+            &opts.command,
+        )),
+        (Some(_), false) => None,
+        (None, _) => opts.cache_key.clone(),
+    };
 
     let (eff_cpus, eff_mem_mb, auto_sized) =
         if opts.auto_size && (!opts.dry_run || default_db_path().exists()) {
@@ -2135,19 +2207,77 @@ pub(crate) fn reap_dead_running_tasks(
     Ok(reaped)
 }
 
+const STORAGE_GC_INTERVAL_MS: i64 = 60 * 60 * 1000;
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()> {
     let cfg = load_config_or_default();
     let state_dir = default_state_dir();
     let control_dir = ssh_control_dir();
-    let host = build_session_host(&cfg)?;
+    let host = build_persistent_session_host(&cfg)?;
     let mut watch_engine = WatchEngine::new(&SystemWatchProbe, host.as_ref(), &SystemClock);
     let mut child_wake = ChildWakeWatcher::default();
     let mut session_health = SessionHealthWatcher::new();
     let alert_sink = SystemAlertSink;
     let mut store = FleetStore::open(&default_db_path())?;
+    let mut last_gc_ms = 0_i64;
+    if store.needs_blob_migration().unwrap_or(false) {
+        let now_ms = SystemClock.now_ms();
+        match store.migrate_inline_blobs(now_ms, fleet_store::DEFAULT_BLOB_TTL_MS, false) {
+            Ok(rep) => {
+                println!(
+                    "Migrated fleet.db blobs: pruned_adhoc_cache={} externalized_cache={} externalized_tasks={}",
+                    rep.pruned_adhoc_cache_rows,
+                    rep.externalized_cache_rows,
+                    rep.externalized_task_rows
+                );
+                last_gc_ms = now_ms;
+            }
+            Err(err) => {
+                eprintln!("fleet serve: blob migration warning: {err}");
+            }
+        }
+    }
     let mut ticks = 0_u64;
     loop {
+        let now_ms = SystemClock.now_ms();
         let _ = reconcile_orphan_sessions(host.as_ref());
+        match fleet_dispatch::job_reaper::reap_dead_session_jobs(
+            &mut store,
+            host.as_ref(),
+            now_ms,
+            fleet_dispatch::job_reaper::DEFAULT_JOB_REAP_GRACE_MS,
+        ) {
+            Ok(reaped) if !reaped.is_empty() => {
+                let ids: Vec<&str> = reaped.iter().map(|r| r.job_id.as_str()).collect();
+                println!("Reaped dead-session jobs: {}", ids.join(", "));
+            }
+            Err(err) => {
+                eprintln!("fleet serve: job reaper warning: {err}");
+            }
+            Ok(_) => {}
+        }
+        if now_ms.saturating_sub(last_gc_ms) >= STORAGE_GC_INTERVAL_MS {
+            match store.prune_expired_storage(now_ms, fleet_store::DEFAULT_BLOB_TTL_MS) {
+                Ok(rep)
+                    if rep.pruned_cache_rows > 0
+                        || rep.cleared_task_blobs > 0
+                        || rep.swept_blobs.removed_files > 0 =>
+                {
+                    println!(
+                        "Pruned expired storage: cache_rows={} task_blobs={} swept_files={}",
+                        rep.pruned_cache_rows,
+                        rep.cleared_task_blobs,
+                        rep.swept_blobs.removed_files
+                    );
+                }
+                Err(err) => {
+                    eprintln!("fleet serve: storage gc warning: {err}");
+                }
+                Ok(_) => {}
+            }
+            last_gc_ms = now_ms;
+        }
         match session_health.poll_once(host.as_ref(), &alert_sink) {
             Ok(events) => {
                 for ev in events {
