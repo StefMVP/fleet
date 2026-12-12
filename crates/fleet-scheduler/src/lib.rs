@@ -108,6 +108,8 @@ pub struct FleetSnapshot {
     pub rebalance_actions: Vec<RebalanceAction>,
     #[serde(default)]
     pub sizing: Vec<ProfileSizingReport>,
+    #[serde(default)]
+    pub bots: Vec<fleet_core::bot::BotSnapshotEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +194,7 @@ impl SchedulerEngine {
             nodes,
             rebalance_actions,
             sizing,
+            bots: Vec::new(),
         }
     }
 }

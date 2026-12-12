@@ -2,6 +2,7 @@
 
 mod accounts;
 mod batch;
+mod bot;
 mod commands;
 mod env_cmd;
 mod gate;
@@ -384,6 +385,11 @@ enum Commands {
     Env {
         #[command(subcommand)]
         command: EnvCommands,
+    },
+    /// Manage Herdr Bot spaces, scheduled routines, unread state, and idle context rotation.
+    Bot {
+        #[command(subcommand)]
+        command: bot::BotCommands,
     },
     /// Internal process-tree resource measurement wrapper used by remote sandboxes.
     #[command(name = "_measure", hide = true)]
@@ -1196,6 +1202,7 @@ fn run() -> Result<()> {
         Commands::Gate { command } => dispatch_gate(command)?,
         Commands::Lease { command } => dispatch_lease(command)?,
         Commands::Env { command } => dispatch_env(command)?,
+        Commands::Bot { command } => bot::cmd_bot(command)?,
         Commands::Measure { command } => commands::cmd_measure(&command)?,
     }
     Ok(())

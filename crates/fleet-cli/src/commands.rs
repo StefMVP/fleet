@@ -390,14 +390,16 @@ pub(crate) fn build_live_snapshot_with_max_age_and_scope(
     }
 
     let engine = SchedulerEngine::new(cfg.throughput.clone());
-    engine.snapshot_with_sizing(
+    let mut snap = engine.snapshot_with_sizing(
         now_ms,
         &telemetry,
         &workloads,
         &job_classes,
         queued_jobs,
         sizing,
-    )
+    );
+    snap.bots = fleet_adapters::bot::FsBotStore::from_env().load_snapshot_bots();
+    snap
 }
 
 pub(crate) fn cmd_init(write: bool) -> Result<()> {

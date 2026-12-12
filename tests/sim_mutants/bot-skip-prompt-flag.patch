@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-core/src/bot.rs b/crates/fleet-core/src/bot.rs
+--- a/crates/fleet-core/src/bot.rs
++++ b/crates/fleet-core/src/bot.rs
+@@ -842,7 +842,6 @@ pub fn build_bot_launch_argv(
+         let cleaned = strip_redundant_agy_effort(rest_slice);
+         prefix.extend(cleaned);
+         if let Some(p) = prompt.filter(|s| !s.is_empty()) {
+-            prefix.push("--prompt-interactive".to_owned());
+             prefix.push(p.to_owned());
+         }
+         return prefix;

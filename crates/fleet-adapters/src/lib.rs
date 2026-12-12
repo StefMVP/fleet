@@ -1,5 +1,6 @@
 pub mod agent_client;
 pub mod alert;
+pub mod bot;
 pub mod clock;
 pub mod entitlement;
 pub mod sandbox;

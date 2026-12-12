@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-core/src/bot.rs b/crates/fleet-core/src/bot.rs
+--- a/crates/fleet-core/src/bot.rs
++++ b/crates/fleet-core/src/bot.rs
+@@ -622,9 +622,6 @@ pub fn evaluate_trigger_precheck(
+     force: bool,
+     dry_run: bool,
+ ) -> TriggerPrecheck {
+-    if entry.paused && !force {
+-        return TriggerPrecheck::SkippedPaused;
+-    }
+     if !force && !dry_run {
+         if cooldown_active(entry, trigger, now_epoch_secs) {
+             return TriggerPrecheck::SkippedCooldown;

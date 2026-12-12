@@ -35,6 +35,10 @@ path = "src/bin/sim_watch_lifecycle.rs"
 name = "sim_entitlement_fallback"
 path = "src/bin/sim_entitlement_fallback.rs"
 
+[[bin]]
+name = "sim_bot_lifecycle"
+path = "src/bin/sim_bot_lifecycle.rs"
+
 [features]
 default = []
 herdr = ["dep:fleet-host-herdr"]

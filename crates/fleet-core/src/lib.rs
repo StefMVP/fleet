@@ -1,3 +1,4 @@
+pub mod bot;
 pub mod brief_lint;
 pub mod cli_guard;
 pub mod config;

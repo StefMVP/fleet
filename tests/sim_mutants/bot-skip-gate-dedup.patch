@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-core/src/bot.rs b/crates/fleet-core/src/bot.rs
+--- a/crates/fleet-core/src/bot.rs
++++ b/crates/fleet-core/src/bot.rs
+@@ -689,10 +689,6 @@ pub fn decide_post_gate(
+         GateVerdict::Proceed { fingerprint, .. } => fingerprint.clone(),
+     };
+ 
+-    if !force && !dry_run && gate_unchanged(entry, trigger, &fingerprint, now_epoch_secs) {
+-        return TriggerDecision::GateUnchanged { fingerprint };
+-    }
+-
+     if dry_run {
+         return TriggerDecision::DryRun {
+             prompt: full_prompt,

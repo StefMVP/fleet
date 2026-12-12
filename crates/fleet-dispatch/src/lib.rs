@@ -1,3 +1,4 @@
+pub mod bot;
 pub mod child_wake;
 pub mod job_reaper;
 pub mod launch;

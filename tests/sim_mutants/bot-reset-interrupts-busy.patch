@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-core/src/bot.rs b/crates/fleet-core/src/bot.rs
+--- a/crates/fleet-core/src/bot.rs
++++ b/crates/fleet-core/src/bot.rs
+@@ -527,7 +527,7 @@ pub const fn decide_reset_action(
+         return ResetAction::RotateLeadTab;
+     }
+     match observed {
+-        BotSessionState::Working | BotSessionState::Blocked => ResetAction::NoopBusy,
++        BotSessionState::Working | BotSessionState::Blocked => ResetAction::RotateLeadTab,
+         BotSessionState::Absent | BotSessionState::Empty => ResetAction::NoopAbsent,
+         BotSessionState::LeadDead | BotSessionState::LeadIdle => {
+             if warm {

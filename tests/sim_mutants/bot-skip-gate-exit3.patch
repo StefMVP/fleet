@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-core/src/bot.rs b/crates/fleet-core/src/bot.rs
+--- a/crates/fleet-core/src/bot.rs
++++ b/crates/fleet-core/src/bot.rs
+@@ -638,9 +638,6 @@ pub fn evaluate_trigger_precheck(
+ 
+ /// Classify a gate subprocess exit status and output into a closed `GateVerdict`.
+ pub fn evaluate_gate_outcome(exit_code: i32, stdout: &str, stderr: &str) -> GateVerdict {
+-    if exit_code == 3 {
+-        return GateVerdict::SilentExit3;
+-    }
+     if exit_code != 0 {
+         let raw = if stderr.trim().is_empty() {
+             stdout.trim()

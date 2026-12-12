@@ -1,6 +1,7 @@
 version = 1
 
 state_paths = [
+    "crates/fleet-core/src/bot.rs",
     "crates/fleet-core/src/entitlement.rs",
     "crates/fleet-core/src/quota.rs",
     "crates/fleet-core/src/scheduler.rs",
@@ -8,6 +9,7 @@ state_paths = [
     "crates/fleet-core/src/watch.rs",
     "crates/fleet-store/src/lib.rs",
     "crates/fleet-job/src/lib.rs",
+    "crates/fleet-dispatch/src/bot.rs",
     "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/lib.rs",
@@ -61,6 +63,7 @@ id = "dispatch-lifecycle"
 cmd = ["cargo", "run", "--quiet", "--bin", "sim_dispatch_lifecycle", "--", "--seed", "{seed}"]
 sources = [
     "crates/fleet-dispatch/src/lib.rs",
+    "crates/fleet-dispatch/src/bot.rs",
     "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-scheduler/src/rebalance.rs",
     "crates/fleet-cli/src/bin/sim_dispatch_lifecycle.rs",
@@ -122,6 +125,7 @@ sources = [
     "crates/fleet-adapters/src/agent_client.rs",
     "crates/fleet-adapters/src/alert.rs",
     "crates/fleet-adapters/src/session_host.rs",
+    "crates/fleet-dispatch/src/bot.rs",
     "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/session_health.rs",
@@ -137,4 +141,24 @@ mutants = [
     "tests/sim_mutants/launch-skip-startup-fallback-cleanup.patch",
     "tests/sim_mutants/watch-wake-unhealthy-session.patch",
     "tests/sim_mutants/session-health-duplicate-alerts.patch",
+]
+
+[[target]]
+id = "bot-lifecycle"
+cmd = ["cargo", "run", "--quiet", "--bin", "sim_bot_lifecycle", "--", "--seed", "{seed}"]
+sources = [
+    "crates/fleet-core/src/bot.rs",
+    "crates/fleet-adapters/src/bot.rs",
+    "crates/fleet-dispatch/src/bot.rs",
+    "crates/fleet-cli/src/bin/sim_bot_lifecycle.rs",
+]
+seeds = 8
+timeout = 90
+mutants = [
+    "tests/sim_mutants/bot-skip-paused-guard.patch",
+    "tests/sim_mutants/bot-skip-dead-lead-heal.patch",
+    "tests/sim_mutants/bot-skip-gate-exit3.patch",
+    "tests/sim_mutants/bot-skip-gate-dedup.patch",
+    "tests/sim_mutants/bot-skip-prompt-flag.patch",
+    "tests/sim_mutants/bot-reset-interrupts-busy.patch",
 ]

@@ -4,6 +4,7 @@
 //! may depend on `fleet-host-herdr`. Replacing Herdr with `tmux`, T3 Code, or another terminal
 //! host requires only selecting a different `SessionHost` implementation at the CLI boundary.
 
+pub mod bot;
 pub mod connect;
 
 use std::collections::{BTreeMap, BTreeSet};

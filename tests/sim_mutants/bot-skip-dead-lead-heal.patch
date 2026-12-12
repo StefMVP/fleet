@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-core/src/bot.rs b/crates/fleet-core/src/bot.rs
+--- a/crates/fleet-core/src/bot.rs
++++ b/crates/fleet-core/src/bot.rs
+@@ -510,7 +510,7 @@ pub const fn decide_open_action(observed: BotSessionState, start_lead: bool) ->
+     match observed {
+         BotSessionState::Absent => OpenAction::CreateSpaceWithLead,
+         BotSessionState::Empty => OpenAction::StartLeadTab,
+-        BotSessionState::LeadDead => OpenAction::ReplaceDeadLeadTab,
++        BotSessionState::LeadDead => OpenAction::FocusSpace,
+         BotSessionState::LeadIdle | BotSessionState::Working | BotSessionState::Blocked => {
+             OpenAction::FocusSpace
+         }
