@@ -24,8 +24,10 @@ for the check. No browser download is needed.
 
 Run `fleet job run --backend HOST -- fleet browser check`. Add `--plain` to
 measure the system binary alone. The check requires MSE support, advancing
-frames, nonzero width, error-free completion and a platform decoder for both
-synthetic samples. A failed check exits nonzero. The launcher rejects lab and
+frames, nonzero width, error-free completion, VA-API and 60 of 60 frames
+with zero drops for each synthetic sample. A WebGL2 canvas must sustain at
+least 59.5 FPS during playback at 1440 × 900. A failed check exits nonzero.
+The launcher rejects lab and
 desktop display variables. Use a worker without a desktop session.
 
 For GB10, build the ARM64 image on a Spark with
@@ -37,6 +39,32 @@ job with the same check and off-screen launcher. Use `--gpu --image fleet-browse
 for browser jobs. The image includes Node, Python Playwright and Playwright CLI.
 For Node or Python API launches pass `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` as
 the executable path. The image does not download bundled browsers.
+
+Use the minis for playback checks. Route 3D performance proofs to Sparks.
+Lab requires separate authorization for an isolated off-screen probe.
+Use Weston with headless `--refresh-rate` support. Both compositors run at
+120 Hz. On managed desktops, run the dotfiles installer with
+`./install.sh chromium --apply`. The launcher reports differences between
+the installed GPU flags and the image profile before starting Chromium.
+
+Run `fleet browser spark-check spark1 --twin-dir /mnt/data/fixture` for
+a 60-second replay. The worker form is `fleet browser check --twin-dir DIR`.
+Stage the private packed page as `private.html`, each recording as
+`<start>.mp4` (Unix seconds), and a `manifest.json` like this on the worker.
+Include clips covering the warmup and the full minute. The page must expose
+its canvas frame counter and recording timestamps. The check intercepts
+the page's loopback requests and requires a visible 60% blend, advancing
+video and at least 59.5 rendered FPS.
+
+```json
+{
+  "reportUrl": "http://127.0.0.1:7795/api/reports/example/raw",
+  "store": "123",
+  "camera": "ch01",
+  "start": "2026-01-01T00:00:00Z",
+  "clips": [{"start": 1767225600, "duration": 75}]
+}
+```
 
 ## Why
 

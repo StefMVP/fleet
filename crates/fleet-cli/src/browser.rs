@@ -14,12 +14,18 @@ pub(crate) enum Action {
         /// Measure system Chromium without the fleet launcher.
         #[arg(long)]
         plain: bool,
+        /// Also measure a packed twin and its recorded clips for one minute.
+        #[arg(long)]
+        twin_dir: Option<PathBuf>,
     },
     /// Submit a playback check to a GPU container on the named Spark.
     SparkCheck {
         host: String,
         #[arg(long)]
         plain: bool,
+        /// Directory inside the GPU job containing the packed twin and clips.
+        #[arg(long)]
+        twin_dir: Option<PathBuf>,
     },
 }
 
@@ -46,7 +52,11 @@ pub(crate) fn run(action: Action) -> Result<()> {
             }
             println!("{}", executable.display());
         }
-        Action::SparkCheck { host, plain } => {
+        Action::SparkCheck {
+            host,
+            plain,
+            twin_dir,
+        } => {
             let mut job = Command::new("spark");
             job.args([
                 "job",
@@ -66,18 +76,88 @@ pub(crate) fn run(action: Action) -> Result<()> {
             if plain {
                 job.arg("--plain");
             }
+            if let Some(dir) = twin_dir {
+                job.arg("--twin-dir").arg(dir);
+            }
             let status = job.status().context("submit Spark playback check")?;
             ensure!(status.success(), "Spark hardware playback check failed");
         }
-        Action::Check { plain } => {
+        Action::Check { plain, twin_dir } => {
             let mut command = Command::new("node");
             command.args(["-e", include_str!("browser.cjs"), "--"]);
             if plain {
                 command.arg("--plain");
+            }
+            if let Some(dir) = twin_dir {
+                command.arg("--twin-dir").arg(dir);
             }
             let status = command.status().context("start playback check")?;
             ensure!(status.success(), "browser hardware playback check failed");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{Cli, Commands};
+
+    #[test]
+    fn browser_twin_dir_on_worker_and_router() -> Result<()> {
+        let worker = Cli::try_parse_from(["fleet", "browser", "check", "--twin-dir", "/fixture"])?;
+        let router = Cli::try_parse_from([
+            "fleet",
+            "browser",
+            "spark-check",
+            "spark1",
+            "--twin-dir",
+            "/fixture",
+        ])?;
+        assert!(matches!(worker.command, Commands::Browser {
+            action: Action::Check { twin_dir: Some(path), plain: false }
+        } if path == std::path::Path::new("/fixture")));
+        assert!(matches!(router.command, Commands::Browser {
+            action: Action::SparkCheck { host, twin_dir: Some(path), plain: false }
+        } if host == "spark1" && path == std::path::Path::new("/fixture")));
+        Ok(())
+    }
+
+    #[test]
+    fn browser_flags_ignore_order_and_report_missing_switch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("chromium-flags.conf");
+        let flags = "--enable-gpu
+--disable-gpu-memory-buffer-video-frames
+--use-angle=gl
+--disable-software-rasterizer
+--ignore-gpu-blocklist
+--enable-features=TouchpadOverscrollHistoryNavigation,OverlayScrollbar,VaapiIgnoreDriverChecks,AcceleratedVideoDecodeLinuxGL,VaapiOnNvidiaGPUs
+--use-gl=angle
+--ozone-platform=wayland
+";
+        let check = || {
+            Command::new("bash")
+                .args([
+                    "-c",
+                    include_str!("chromium.sh"),
+                    "chromium",
+                    "--fleet-check-flags",
+                ])
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .output()
+        };
+        fs::write(&file, flags)?;
+        let valid = check()?;
+        assert!(valid.status.success(), "{valid:?}");
+        fs::write(file, flags.replace("--use-angle=gl\n", ""))?;
+        let missing = check()?;
+        assert_eq!(missing.status.code(), Some(2));
+        assert!(String::from_utf8(missing.stderr)?.contains("---use-angle=gl"));
+        Ok(())
+    }
 }

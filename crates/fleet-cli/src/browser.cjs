@@ -2,6 +2,9 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const { execFileSync } = require("node:child_process");
+const { join } = require("node:path");
+const viewport = { width: 1440, height: 900 };
+const minFps = 59.5;
 
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   os.homedir() + "/.local/share/fleet/browser/chromium";
@@ -17,7 +20,15 @@ function sample(hevc) {
 }
 
 async function play(data) {
+  const canvas = document.createElement("canvas");
+  canvas.width = innerWidth;
+  canvas.height = innerHeight;
+  document.body.style.margin = "0";
+  document.body.append(canvas);
+  const gl = canvas.getContext("webgl2");
+  const renderer = gl.getParameter(gl.getExtension("WEBGL_debug_renderer_info").UNMASKED_RENDERER_WEBGL);
   const video = document.createElement("video");
+  video.style.cssText = "position:absolute;inset:0;opacity:0.6";
   document.body.append(video);
   video.muted = true;
   let frames = 0;
@@ -26,6 +37,18 @@ async function play(data) {
     video.requestVideoFrameCallback(count);
   }
   video.requestVideoFrameCallback(count);
+  let first, last, draws = 0;
+  function draw(now) {
+    gl.clearColor((now % 1000) / 1000, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (video.currentTime >= 0.5 && !gl.isContextLost()) {
+      first ??= now;
+      last = now;
+      draws++;
+    }
+    if (!video.ended) requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
   const result = await new Promise(resolve => {
     setTimeout(() => resolve("timeout"), 12000);
     video.onerror = () => resolve(video.error.message);
@@ -34,8 +57,81 @@ async function play(data) {
     video.play().catch(error => resolve(error.message));
   });
   const { totalVideoFrames, droppedVideoFrames } = video.getVideoPlaybackQuality();
-  return { result, frames, totalVideoFrames, droppedVideoFrames, seconds: video.currentTime,
+  const fps = last - first >= 4000 ? 1000 * (draws - 1) / (last - first) : 0;
+  return { result, frames, totalVideoFrames, droppedVideoFrames, seconds: video.currentTime, renderer, fps,
     width: video.videoWidth, error: video.error?.code ?? 0 };
+}
+
+// Serve the private fixture only to this page. No listening socket or archive credentials.
+async function twin(browser, dir) {
+  const page = await browser.newPage({ viewport, serviceWorkers: "block" });
+  const session = await page.context().newCDPSession(page);
+  const decoders = [];
+  session.on("Media.playerPropertiesChanged", ({ properties }) => {
+    for (const p of properties) if (p.name === "kVideoDecoderName") decoders.push(p.value);
+  });
+  await session.send("Media.enable");
+  const { reportUrl, store, camera, start, clips } = JSON.parse(fs.readFileSync(join(dir, "manifest.json"), "utf8"));
+  const url = new URL(reportUrl);
+  const epoch = Date.parse(start) / 1000;
+  if (url.origin !== "http://127.0.0.1:7795" || url.search || url.hash ||
+      !Number.isInteger(epoch) || !start.endsWith("Z") || !/^\d+$/.test(store) || !/^ch\d+$/.test(camera))
+    throw new Error("Invalid twin manifest. Expected a loopback report URL, store, camera and UTC start.");
+  const day = start.slice(0, 10);
+  const archive = `http://127.0.0.1:7796/${store}/${camera}/`;
+  const html = fs.readFileSync(join(dir, "private.html"), "utf8")
+    .replace("__ARCHIVE_TOKEN__", require("node:crypto").randomBytes(32).toString("hex"));
+  for (const clip of clips) {
+    if (!Number.isInteger(clip.start) || !Number.isFinite(clip.duration) || clip.duration <= 0)
+      throw new Error("Invalid clip start or duration");
+    clip.body = fs.readFileSync(join(dir, clip.start + ".mp4"));
+  }
+  await page.route("**/*", route => {
+    const request = route.request();
+    const target = request.url().split("?")[0];
+    if (target === reportUrl) return route.fulfill({ body: html, contentType: "text/html; charset=utf-8",
+      headers: { "Content-Security-Policy": "sandbox allow-scripts allow-downloads allow-popups" } });
+    if (!target.startsWith(archive)) return route.abort();
+    const key = target.slice(archive.length);
+    const headers = { "Access-Control-Allow-Origin": "null", "Access-Control-Allow-Headers": "X-Twin",
+      "Access-Control-Expose-Headers": "X-Start,X-Duration" };
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+    if (key === "days") return route.fulfill({ json: [day], headers });
+    const clip = clips.find(c => c.start <= Number(key) && Number(key) < c.start + c.duration);
+    if (!clip) return route.fulfill({ status: 204, headers });
+    return route.fulfill({ body: clip.body, contentType: "video/mp4",
+      headers: { ...headers, "X-Start": String(clip.start), "X-Duration": String(clip.duration) } });
+  });
+  url.search = new URLSearchParams({ store, day, t: start, camera, mix: "60" });
+  await page.goto(url.href);
+  await page.waitForSelector(`canvas[data-ready=true][aria-label="Store ${store}"]`);
+  await page.waitForSelector("video.recording[data-utc]");
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  await page.waitForFunction(t => Number(document.querySelector("video.recording")?.dataset.utc) > t + 1, epoch);
+  const stats = await page.evaluate(async () => {
+    const canvas = document.querySelector("canvas");
+    const gl = canvas.getContext("webgl2");
+    const renderer = gl.getParameter(gl.getExtension("WEBGL_debug_renderer_info").UNMASKED_RENDERER_WEBGL);
+    const start = performance.now(), first = Number(canvas.dataset.frames);
+    let changes = 0, missing = 0, last, maxGap = 0, previous = start;
+    do {
+      await new Promise(requestAnimationFrame);
+      const now = performance.now();
+      maxGap = Math.max(maxGap, now - previous);
+      previous = now;
+      const video = document.querySelector("video.recording");
+      const utc = Number(video?.dataset.utc);
+      if (!utc || video.error || getComputedStyle(video).opacity !== "0.6" || !video.checkVisibility()) missing++;
+      if (utc > last) changes++;
+      last = utc;
+    } while (previous - start < 60000);
+    const ms = previous - start, frames = Number(canvas.dataset.frames) - first;
+    return { renderer, ms, frames, fps: 1000 * frames / ms, changes, missing, maxGap, last };
+  });
+  console.log(JSON.stringify({ twin: stats, decoders }));
+  if (!(stats.fps >= minFps && stats.last >= epoch + 60 && stats.changes >= 60)
+      || stats.missing || /swiftshader|llvmpipe/i.test(stats.renderer)
+      || !decoders.length || decoders.some(name => name !== "VaapiVideoDecoder")) process.exitCode = 1;
 }
 
 async function check(plain) {
@@ -49,7 +145,7 @@ async function check(plain) {
   try {
     console.log(os.hostname(), browser.version(), plain ? "plain" : binary);
     for (const codec of ["HEVC", "H264"]) {
-      const page = await browser.newPage();
+      const page = await browser.newPage({ viewport });
       const session = await page.context().newCDPSession(page);
       const properties = {};
       session.on("Media.playerPropertiesChanged", event => {
@@ -64,10 +160,14 @@ async function check(plain) {
       const hardware = properties.kIsPlatformVideoDecoder === "true";
       console.log(JSON.stringify({ codec, support, ...playback, decoder, hardware }));
       if (!(codec === "HEVC" ? support.hvc1 && support.hev1 : support.avc1)
-          || playback.result !== "ended" || playback.error || playback.frames < 2 || playback.seconds < 4.9
-          || !playback.width || !hardware) process.exitCode = 1;
+          || playback.result !== "ended" || playback.error || playback.frames !== 60 || playback.seconds < 4.9
+          || playback.totalVideoFrames !== 60 || playback.droppedVideoFrames !== 0
+          || !(playback.fps >= minFps) || /swiftshader|llvmpipe/i.test(playback.renderer)
+          || !playback.width || !hardware || decoder !== "VaapiVideoDecoder") process.exitCode = 1;
       await page.close();
     }
+    const index = process.argv.indexOf("--twin-dir");
+    if (index !== -1) await twin(browser, process.argv[index + 1]);
   } finally {
     await browser.close();
   }
