@@ -11,7 +11,7 @@ function sample(hevc) {
     "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=12:duration=5",
     "-c:v", hevc ? "libx265" : "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
     "-threads", "2", "-preset", "fast",
-    ...(hevc ? ["-x265-params", "pools=2:log-level=error", "-tag:v", "hvc1"] : []),
+    ...(hevc ? ["-x265-params", "pools=none:frame-threads=2:log-level=error", "-tag:v", "hvc1"] : []),
     "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
   ]).toString("base64");
 }

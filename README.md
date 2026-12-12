@@ -9,7 +9,7 @@ Turn the spare machines on your desk into one cluster. fleet runs coding agents,
 
 ## Hardware video playback on Linux
 
-Run `fleet browser install` on each browser host. This installs a per-user
+Run `fleet browser install` on each Linux browser worker. This installs a per-user
 Chromium launcher and Playwright CLI configuration. Host jobs put the launcher
 on PATH and expose its absolute path in `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`.
 Pass that value as Playwright's `executablePath`. A bare Playwright launch
@@ -25,7 +25,18 @@ for the check. No browser download is needed.
 Run `fleet job run --backend HOST -- fleet browser check`. Add `--plain` to
 measure the system binary alone. The check requires MSE support, advancing
 frames, nonzero width, error-free completion and a platform decoder for both
-synthetic samples. A failed check exits nonzero.
+synthetic samples. A failed check exits nonzero. The launcher rejects lab and
+desktop display variables. Use a worker without a desktop session.
+
+For GB10, build the ARM64 image on a Spark with
+`docker build -t fleet-browser:1 -f crates/fleet-cli/src/browser.Dockerfile crates/fleet-cli/src`.
+The NVIDIA driver must have DRM modesetting enabled. A GPU job must expose
+the render node and NVIDIA video and graphics libraries. Run
+`fleet browser spark-check HOST` from the Spark router. This submits a GPU
+job with the same check and off-screen launcher. Use `--gpu --image fleet-browser:1`
+for browser jobs. The image includes Node, Python Playwright and Playwright CLI.
+For Node or Python API launches pass `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` as
+the executable path. The image does not download bundled browsers.
 
 ## Why
 

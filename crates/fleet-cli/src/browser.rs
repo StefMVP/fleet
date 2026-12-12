@@ -5,13 +5,19 @@ use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 
-#[derive(Clone, Copy, Debug, clap::Subcommand)]
+#[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
     /// Install the shared Chromium executable and Playwright CLI configuration.
     Install,
     /// Require both synthetic samples to finish on a hardware decoder.
     Check {
         /// Measure system Chromium without the fleet launcher.
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Submit a playback check to a GPU container on the named Spark.
+    SparkCheck {
+        host: String,
         #[arg(long)]
         plain: bool,
     },
@@ -40,13 +46,36 @@ pub(crate) fn run(action: Action) -> Result<()> {
             }
             println!("{}", executable.display());
         }
+        Action::SparkCheck { host, plain } => {
+            let mut job = Command::new("spark");
+            job.args([
+                "job",
+                "submit",
+                "--gpu",
+                "--image",
+                "fleet-browser:1",
+                "--name",
+                "fleet-browser-check",
+                "--only",
+                &host,
+                "--wait",
+                "--",
+                "node",
+                "/opt/fleet/browser.cjs",
+            ]);
+            if plain {
+                job.arg("--plain");
+            }
+            let status = job.status().context("submit Spark playback check")?;
+            ensure!(status.success(), "Spark hardware playback check failed");
+        }
         Action::Check { plain } => {
             let mut command = Command::new("node");
             command.args(["-e", include_str!("browser.cjs"), "--"]);
             if plain {
                 command.arg("--plain");
             }
-            let status = command.status().context("start Node for browser check")?;
+            let status = command.status().context("start playback check")?;
             ensure!(status.success(), "browser hardware playback check failed");
         }
     }
