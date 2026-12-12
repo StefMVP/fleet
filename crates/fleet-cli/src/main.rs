@@ -957,7 +957,7 @@ fn run() -> Result<()> {
         Commands::Doctor { json } => commands::cmd_doctor(json)?,
         Commands::Snapshot { json } => {
             let cfg = commands::load_config_or_default();
-            let snap = commands::build_live_snapshot(&cfg);
+            let snap = commands::build_live_snapshot_with_max_age(&cfg, 3_000);
             commands::print_snapshot(&snap, json)?;
         }
         Commands::Top => {

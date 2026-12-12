@@ -241,14 +241,34 @@ fn probe_or_cached_telemetry(
     fresh
 }
 
-pub(crate) fn build_live_snapshot(cfg: &FleetConfig) -> fleet_scheduler::FleetSnapshot {
-    build_live_snapshot_with_max_age(cfg, 0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotScope {
+    /// Live host telemetry, active/queued task budgets, and rebalance plan (skips historical sizing scan).
+    Live,
+    /// Full snapshot including historical p95 profile sizing reports.
+    WithSizing,
 }
 
-#[allow(clippy::too_many_lines)]
+pub(crate) fn build_live_snapshot(cfg: &FleetConfig) -> fleet_scheduler::FleetSnapshot {
+    build_live_snapshot_with_max_age_and_scope(cfg, 0, SnapshotScope::Live)
+}
+
 pub(crate) fn build_live_snapshot_with_max_age(
     cfg: &FleetConfig,
     max_age_ms: i64,
+) -> fleet_scheduler::FleetSnapshot {
+    build_live_snapshot_with_max_age_and_scope(cfg, max_age_ms, SnapshotScope::Live)
+}
+
+pub(crate) fn build_live_snapshot_with_sizing(cfg: &FleetConfig) -> fleet_scheduler::FleetSnapshot {
+    build_live_snapshot_with_max_age_and_scope(cfg, 0, SnapshotScope::WithSizing)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_live_snapshot_with_max_age_and_scope(
+    cfg: &FleetConfig,
+    max_age_ms: i64,
+    scope: SnapshotScope,
 ) -> fleet_scheduler::FleetSnapshot {
     let state_dir = default_state_dir();
     let control_dir = ssh_control_dir();
@@ -270,11 +290,14 @@ pub(crate) fn build_live_snapshot_with_max_age(
         .unwrap_or_default();
     let tasks: Vec<SandboxTaskRecord> = store
         .as_ref()
-        .and_then(|s| s.list_sandbox_tasks().ok())
+        .and_then(|s| s.list_active_sandbox_tasks().ok())
         .unwrap_or_default();
-    let sizing = store
-        .as_ref()
-        .map_or_else(Vec::new, |s| collect_sizing_reports(s, None));
+    let sizing = match scope {
+        SnapshotScope::Live => Vec::new(),
+        SnapshotScope::WithSizing => store
+            .as_ref()
+            .map_or_else(Vec::new, |s| collect_sizing_reports(s, None)),
+    };
 
     let mut telemetry = probe_or_cached_telemetry(
         &backends_cfg,
@@ -432,7 +455,7 @@ pub(crate) fn cmd_init(write: bool) -> Result<()> {
 pub(crate) fn cmd_status(json: bool) -> Result<()> {
     let store = FleetStore::open(&default_db_path())?;
     let jobs = store.list_open_jobs()?;
-    let tasks = store.list_sandbox_tasks()?;
+    let tasks = store.list_sandbox_tasks_metadata()?;
     let draining = store.draining_backends()?;
     if json {
         println!(
@@ -1807,9 +1830,9 @@ fn summarize_task_history(tasks: &[SandboxTaskRecord]) -> TaskHistorySummary {
 
 pub(crate) fn cmd_throughput(json: bool) -> Result<()> {
     let cfg = load_config_or_default();
-    let snap = build_live_snapshot(&cfg);
+    let snap = build_live_snapshot_with_sizing(&cfg);
     let store = FleetStore::open(&default_db_path())?;
-    let tasks = store.list_sandbox_tasks()?;
+    let tasks = store.list_sandbox_tasks_metadata()?;
     let hist = summarize_task_history(&tasks);
     let reclaimable_mb: u64 = snap
         .sizing
@@ -1938,7 +1961,7 @@ pub(crate) fn cmd_measure(command: &[String]) -> Result<()> {
 
 pub(crate) fn cmd_job_ls(json: bool) -> Result<()> {
     let store = FleetStore::open(&default_db_path())?;
-    let tasks = store.list_sandbox_tasks()?;
+    let tasks = store.list_sandbox_tasks_metadata()?;
     if json {
         println!("{}", serde_json::to_string_pretty(&tasks)?);
     } else {
@@ -2076,7 +2099,7 @@ pub(crate) fn reap_dead_running_tasks(
 ) -> Result<Vec<String>> {
     let now_ms = SystemClock.now_ms();
     let backends_cfg = configured_backends_or_local(cfg);
-    let tasks = store.list_sandbox_tasks()?;
+    let tasks = store.list_active_sandbox_tasks()?;
     let mut reaped = Vec::new();
     for mut task in tasks {
         if !matches!(
@@ -2354,11 +2377,7 @@ pub(crate) fn probe_daemon_topology() -> serde_json::Value {
         match FleetStore::open(&db_path) {
             Ok(store) => {
                 let watches = store.list_watches(true).map_or(0, |v| v.len());
-                let queued = store.list_sandbox_tasks().map_or(0, |v| {
-                    v.iter()
-                        .filter(|t| t.state == SandboxTaskState::Queued)
-                        .count()
-                });
+                let queued = store.count_queued_sandbox_tasks().unwrap_or(0);
                 (watches, queued)
             }
             Err(_) => (0, 0),

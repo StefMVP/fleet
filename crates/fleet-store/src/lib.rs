@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS sandbox_tasks (
     rev TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_state ON sandbox_tasks (state, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_repo_check
+    ON sandbox_tasks (repo, check_name, created_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS backend_state (
     name TEXT PRIMARY KEY,
@@ -151,6 +153,24 @@ pub enum StoreError {
     CorruptState(String),
     #[error("concurrent update conflict: {0}")]
     Conflict(String),
+}
+
+const MAX_STORED_LOG_BYTES: usize = 64 * 1024;
+
+fn truncate_stored_log(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    if text.len() <= MAX_STORED_LOG_BYTES {
+        return Some(text.to_owned());
+    }
+    let mut start = text.len().saturating_sub(MAX_STORED_LOG_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let omitted = start;
+    Some(format!(
+        "[... truncated {omitted} bytes ...]\n{}",
+        &text[start..]
+    ))
 }
 
 #[derive(Debug)]
@@ -429,6 +449,8 @@ impl FleetStore {
     pub fn submit_sandbox_task(&mut self, task: &SandboxTaskRecord) -> Result<(), StoreError> {
         let cmd_json = serde_json::to_string(&task.command)
             .map_err(|e| StoreError::CorruptState(format!("encode command: {e}")))?;
+        let stored_stdout = truncate_stored_log(task.stdout.as_deref());
+        let stored_stderr = truncate_stored_log(task.stderr.as_deref());
         self.conn.execute(
             "INSERT INTO sandbox_tasks (
                 id, repo, check_name, command_json, cpus, memory_mb,
@@ -447,8 +469,8 @@ impl FleetStore {
                 task.sandbox_name,
                 i64::from(task.attempt),
                 task.exit_code,
-                task.stdout,
-                task.stderr,
+                stored_stdout,
+                stored_stderr,
                 task.created_at_ms,
                 task.updated_at_ms,
                 task.trace_id,
@@ -603,6 +625,51 @@ impl FleetStore {
         Ok(out)
     }
 
+    /// Lists only live (`queued`, `starting`, `running`, `stopping`) sandbox tasks using
+    /// `idx_sandbox_tasks_state` and omitting historical `stdout`/`stderr` log blobs.
+    pub fn list_active_sandbox_tasks(&self) -> Result<Vec<SandboxTaskRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo, check_name, command_json, cpus, memory_mb,
+                    state, backend, sandbox_name, attempt, exit_code, NULL, NULL,
+                    created_at_ms, updated_at_ms, trace_id, rev
+             FROM sandbox_tasks
+             WHERE state IN ('queued', 'starting', 'running', 'stopping')
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_sandbox_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Lists all sandbox tasks without loading historical `stdout`/`stderr` log blobs.
+    pub fn list_sandbox_tasks_metadata(&self) -> Result<Vec<SandboxTaskRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo, check_name, command_json, cpus, memory_mb,
+                    state, backend, sandbox_name, attempt, exit_code, NULL, NULL,
+                    created_at_ms, updated_at_ms, trace_id, rev
+             FROM sandbox_tasks ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_sandbox_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Counts queued sandbox tasks via `idx_sandbox_tasks_state` without scanning log blobs.
+    pub fn count_queued_sandbox_tasks(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sandbox_tasks WHERE state = 'queued'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
     /// Returns the most recent consecutive failed sandbox task IDs for an identical
     /// `(repo, check_name, rev)` tuple, stopping as soon as a `succeeded` task is reached.
     pub fn consecutive_failed_sandbox_tasks(
@@ -635,6 +702,8 @@ impl FleetStore {
     }
 
     pub fn update_sandbox_task(&mut self, task: &SandboxTaskRecord) -> Result<(), StoreError> {
+        let stored_stdout = truncate_stored_log(task.stdout.as_deref());
+        let stored_stderr = truncate_stored_log(task.stderr.as_deref());
         self.conn.execute(
             "UPDATE sandbox_tasks
              SET state = ?1, backend = ?2, sandbox_name = ?3, attempt = ?4,
@@ -646,8 +715,8 @@ impl FleetStore {
                 task.sandbox_name,
                 i64::from(task.attempt),
                 task.exit_code,
-                task.stdout,
-                task.stderr,
+                stored_stdout,
+                stored_stderr,
                 task.updated_at_ms,
                 task.id,
             ],
@@ -2322,6 +2391,102 @@ mod tests {
             .count();
         assert_eq!(claimed, 1, "exactly one concurrent caller may claim");
         assert_eq!(suppressed, WORKERS - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn active_sandbox_queries_use_indexes_omit_blobs_and_truncate_large_logs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+        let big_log = format!("{}{}", "é".repeat(40_000), "tail-marker");
+        let done = SandboxTaskRecord {
+            id: "done-big".to_owned(),
+            repo: "demo".to_owned(),
+            check_name: "bench".to_owned(),
+            command: vec!["true".to_owned()],
+            cpus: 4,
+            memory_mb: 4096,
+            state: SandboxTaskState::Succeeded,
+            backend: Some("mini2".to_owned()),
+            sandbox_name: Some("job-done-big-a1".to_owned()),
+            attempt: 1,
+            exit_code: Some(0),
+            stdout: Some(big_log),
+            stderr: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            trace_id: None,
+            rev: None,
+        };
+        let running = SandboxTaskRecord {
+            id: "live-1".to_owned(),
+            state: SandboxTaskState::Running,
+            stdout: Some("live-out".to_owned()),
+            created_at_ms: 2_000,
+            updated_at_ms: 2_000,
+            ..done.clone()
+        };
+        let queued = SandboxTaskRecord {
+            id: "queued-1".to_owned(),
+            state: SandboxTaskState::Queued,
+            backend: None,
+            sandbox_name: None,
+            stdout: None,
+            created_at_ms: 3_000,
+            updated_at_ms: 3_000,
+            ..done.clone()
+        };
+        store.submit_sandbox_task(&done)?;
+        store.submit_sandbox_task(&running)?;
+        store.submit_sandbox_task(&queued)?;
+
+        // Persisted stdout must be bounded (64 KiB + prefix) and preserve UTF-8 tail.
+        let persisted = store
+            .get_sandbox_task("done-big")?
+            .ok_or("missing done-big")?;
+        let out = persisted.stdout.as_deref().unwrap_or("");
+        assert!(out.starts_with("[... truncated "));
+        assert!(out.ends_with("tail-marker"));
+        assert!(out.len() <= MAX_STORED_LOG_BYTES + 64);
+
+        // Active query returns only queued/starting/running/stopping and omits log blobs.
+        let active = store.list_active_sandbox_tasks()?;
+        let active_ids: Vec<&str> = active.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(active_ids, vec!["live-1", "queued-1"]);
+        assert!(
+            active
+                .iter()
+                .all(|t| t.stdout.is_none() && t.stderr.is_none())
+        );
+        assert_eq!(store.count_queued_sandbox_tasks()?, 1);
+
+        // Metadata query returns all rows without loading stdout/stderr blobs.
+        let meta = store.list_sandbox_tasks_metadata()?;
+        assert_eq!(meta.len(), 3);
+        assert!(
+            meta.iter()
+                .all(|t| t.stdout.is_none() && t.stderr.is_none())
+        );
+
+        // Verify SQLite uses our composite indexes for both hot paths.
+        let plan_state: String = store.conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT id FROM sandbox_tasks WHERE state IN ('queued','starting','running','stopping')",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan_state.contains("idx_sandbox_tasks_state"),
+            "expected idx_sandbox_tasks_state in plan: {plan_state}"
+        );
+        let plan_cfg: String = store.conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT cpus, memory_mb FROM sandbox_tasks WHERE repo = 'demo' AND check_name = 'bench' ORDER BY created_at_ms DESC LIMIT 1",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan_cfg.contains("idx_sandbox_tasks_repo_check"),
+            "expected idx_sandbox_tasks_repo_check in plan: {plan_cfg}"
+        );
         Ok(())
     }
 }

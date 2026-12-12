@@ -183,7 +183,7 @@ impl<'a> JobEngine<'a> {
         &self,
         store: &mut FleetStore,
     ) -> Result<Vec<String>, JobEngineError> {
-        let tasks = store.list_sandbox_tasks()?;
+        let tasks = store.list_active_sandbox_tasks()?;
         let mut recovered = Vec::new();
         for mut task in tasks {
             if !matches!(
@@ -228,7 +228,7 @@ impl<'a> JobEngine<'a> {
         timeout: Duration,
     ) -> Result<Option<SandboxTaskRecord>, JobEngineError> {
         let queued: Vec<SandboxTaskRecord> = store
-            .list_sandbox_tasks()?
+            .list_active_sandbox_tasks()?
             .into_iter()
             .filter(|t| t.state == SandboxTaskState::Queued)
             .collect();
