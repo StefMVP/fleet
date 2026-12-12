@@ -1813,3 +1813,174 @@ picks.claude = { model = "claude-opus-5-5", effort = "medium" }
     assert_eq!(sub2_doc["eligibility"]["status"], "blocked");
     Ok(())
 }
+
+fn write_workstation_guard_fleet_config(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(
+        path,
+        r#"
+[backends.lab]
+provider = "local"
+cpus = 4
+memory_mb = 24576
+enabled = true
+
+[backends.mini1]
+provider = "microsandbox"
+cpus = 16
+memory_mb = 57344
+ssh = "nonexistent-fleet-test-host.invalid"
+enabled = true
+"#,
+    )
+}
+
+#[test]
+fn cli_gate_run_workstation_refuses_dirty_and_allows_local_or_sandbox()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    init_gate_fixture_repo(&repo)?;
+    let cfg_path = dir.path().join("fleet.toml");
+    write_workstation_guard_fleet_config(&cfg_path)?;
+
+    // `--local` is documented in `fleet gate run --help`.
+    let help = Command::new(bin).args(["gate", "run", "--help"]).output()?;
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("--local"),
+        "expected --local in `fleet gate run --help`: {help_text}"
+    );
+
+    // 1. RefuseDirtyOnWorkstation: dirty tree on lab without --local fails loud with 0 checks run.
+    std::fs::write(repo.join("src/dirty.txt"), "uncommitted change\n")?;
+    let base_args = [
+        "gate",
+        "run",
+        "--repo",
+        &repo.to_string_lossy(),
+        "--tier",
+        "pre-submit",
+        "--all",
+    ];
+    let refuse = Command::new(bin)
+        .env("FLEET_HOSTNAME", "lab")
+        .env("FLEET_CONFIG", &cfg_path)
+        .env_remove("JOB_TASK")
+        .env_remove("FLEET_GATE_LOCAL")
+        .args(base_args)
+        .output()?;
+    assert!(!refuse.status.success());
+    let refuse_err = String::from_utf8_lossy(&refuse.stderr);
+    assert!(
+        refuse_err.contains("dirty file")
+            && refuse_err.contains("mini1")
+            && refuse_err.contains("--local"),
+        "refusal message must include dirty count, remote host, and --local hint: {refuse_err}"
+    );
+    assert!(
+        !repo.join(".run-counter").exists(),
+        "refused gate run must not execute checks locally"
+    );
+
+    // 2. LocalWorkstationCapped (`--local` and `FLEET_GATE_LOCAL=1`) runs locally with clean JSON.
+    for (extra_flag, local_env) in [(Some("--local"), None), (None, Some("1"))] {
+        let mut cmd = Command::new(bin);
+        cmd.env("FLEET_HOSTNAME", "lab")
+            .env("FLEET_CONFIG", &cfg_path)
+            .env_remove("JOB_TASK")
+            .env_remove("FLEET_GATE_LOCAL")
+            .args(base_args)
+            .arg("--json");
+        if let Some(flag) = extra_flag {
+            cmd.arg(flag);
+        }
+        if let Some(val) = local_env {
+            cmd.env("FLEET_GATE_LOCAL", val);
+        }
+        let out = cmd.output()?;
+        assert!(
+            out.status.success(),
+            "local run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["checks_run"], 1);
+    }
+
+    // 3. InsideFleetSandbox (`JOB_TASK` on lab, or non-lab host `mini1`) runs locally on dirty tree.
+    for (host, job_task) in [("lab", Some("sandbox-test-1")), ("mini1", None)] {
+        let mut cmd = Command::new(bin);
+        cmd.env("FLEET_HOSTNAME", host)
+            .env("FLEET_CONFIG", &cfg_path)
+            .env_remove("JOB_TASK")
+            .env_remove("FLEET_GATE_LOCAL")
+            .args(base_args)
+            .arg("--json");
+        if let Some(task) = job_task {
+            cmd.env("JOB_TASK", task);
+        }
+        let out = cmd.output()?;
+        assert!(
+            out.status.success(),
+            "sandbox run ({host}/{job_task:?}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(parsed["ok"], true);
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_gate_run_workstation_offloads_clean_head_without_corrupting_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_fleet");
+    let dir = tempfile::tempdir()?;
+    let clean_repo = dir.path().join("clean-repo");
+    std::fs::create_dir_all(&clean_repo)?;
+    init_gate_fixture_repo(&clean_repo)?;
+
+    let cfg_path = dir.path().join("fleet.toml");
+    let state_dir = dir.path().join("state");
+    let db_path = state_dir.join("fleet.db");
+    write_workstation_guard_fleet_config(&cfg_path)?;
+
+    let offload = Command::new(bin)
+        .env("FLEET_HOSTNAME", "lab")
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .env("FLEET_DB", &db_path)
+        .env_remove("JOB_TASK")
+        .env_remove("FLEET_GATE_LOCAL")
+        .args([
+            "gate",
+            "run",
+            "--repo",
+            &clean_repo.to_string_lossy(),
+            "--tier",
+            "pre-submit",
+            "--all",
+            "--json",
+        ])
+        .output()?;
+    let offload_stderr = String::from_utf8_lossy(&offload.stderr);
+    let offload_stdout = String::from_utf8_lossy(&offload.stdout);
+    assert!(
+        offload_stderr
+            .contains("fleet gate: offloading clean HEAD on lab to remote backend (mini1)"),
+        "expected offload notice on stderr, got: {offload_stderr}"
+    );
+    assert!(
+        !offload_stdout.contains("fleet gate: offloading"),
+        "offload notice must never leak to stdout (would corrupt --json): {offload_stdout}"
+    );
+    assert!(
+        !clean_repo.join(".run-counter").exists(),
+        "remote offload must not run checks locally on lab"
+    );
+    Ok(())
+}

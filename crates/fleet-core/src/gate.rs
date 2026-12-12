@@ -621,6 +621,199 @@ pub fn scaffold_gate_files(
     (checks_toml, test_guard_toml)
 }
 
+/// Default upper bound on local parallel gate workers inside a fleet sandbox or non-workstation host.
+pub const SANDBOX_DEFAULT_MAX_WORKERS: usize = 12;
+
+/// Default upper bound on local parallel gate workers when `--local` is explicitly used on `lab`.
+pub const WORKSTATION_DEFAULT_MAX_WORKERS: usize = 2;
+
+/// Default vCPU allocation when auto-offloading `fleet gate run` to a remote backend.
+pub const REMOTE_OFFLOAD_CPUS: u32 = 8;
+
+/// Default RAM allocation (MiB) when auto-offloading `fleet gate run` to a remote backend.
+pub const REMOTE_OFFLOAD_MEMORY_MB: u64 = 8192;
+
+/// Explicit closed state machine describing where and how `fleet gate run` should execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateExecutionTarget {
+    /// Already inside a fleet sandbox (`JOB_TASK` set) or running on a non-`lab` host:
+    /// run locally at full parallelism.
+    InsideFleetSandbox,
+    /// Running on workstation `lab` with a clean git tree and enabled remote backends:
+    /// transparently offload to remote backends via `fleet job run --git-mirror`.
+    RemoteOffload { backends: Vec<String> },
+    /// Running on workstation `lab` with uncommitted/untracked changes and without `--local`:
+    /// refuse to saturate `lab` and print explicit offload vs `--local` instructions.
+    RefuseDirtyOnWorkstation {
+        dirty_count: usize,
+        backends: Vec<String>,
+    },
+    /// Running locally on workstation `lab` (`--local`, `FLEET_GATE_LOCAL=1`, or no remote
+    /// backends configured): cap default worker threads to prevent thermal saturation.
+    LocalWorkstationCapped { default_max_workers: usize },
+}
+
+/// Pure inputs required to resolve [`GateExecutionTarget`] without hidden I/O.
+#[derive(Debug, Clone)]
+pub struct GateExecutionContext<'a> {
+    pub hostname: &'a str,
+    pub job_task_env: Option<&'a str>,
+    pub local_flag: bool,
+    pub local_env: Option<&'a str>,
+    pub remote_backends: &'a [String],
+    pub dirty_files: &'a [String],
+}
+
+/// Output mode forwarded when offloading `fleet gate run` to a remote backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOutputMode {
+    Human { quiet_pass: bool },
+    Json,
+}
+
+/// Pure specification of the `fleet job run` argv constructed for [`GateExecutionTarget::RemoteOffload`].
+#[derive(Debug, Clone)]
+pub struct GateOffloadCommandSpec<'a> {
+    pub repo: &'a str,
+    pub config_rel: &'a str,
+    pub tier_raw: &'a str,
+    pub base: &'a str,
+    pub git_base_sha: Option<&'a str>,
+    pub run_all: bool,
+    pub output: GateOutputMode,
+    pub workers_opt: Option<usize>,
+    pub cache_dir_opt: Option<&'a str>,
+}
+
+/// Returns true when `hostname` identifies the `lab` workstation host (case-insensitive,
+/// ignoring any FQDN domain suffix).
+pub fn is_workstation_host(hostname: &str) -> bool {
+    let short = hostname.trim().split('.').next().unwrap_or("");
+    short.eq_ignore_ascii_case("lab")
+}
+
+fn is_truthy_env(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Returns sorted names of enabled remote (`ssh = Some(...)`) backends from `fleet.toml`.
+pub fn enabled_remote_backends(
+    backends: &BTreeMap<String, crate::config::BackendConfig>,
+) -> Vec<String> {
+    backends
+        .iter()
+        .filter(|(_, cfg)| cfg.enabled && cfg.ssh.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Resolves the closed [`GateExecutionTarget`] for `fleet gate run`.
+pub fn resolve_gate_execution_target(ctx: &GateExecutionContext<'_>) -> GateExecutionTarget {
+    let inside_sandbox = ctx.job_task_env.is_some_and(|v| !v.trim().is_empty());
+    if inside_sandbox || !is_workstation_host(ctx.hostname) {
+        return GateExecutionTarget::InsideFleetSandbox;
+    }
+
+    let local_requested = ctx.local_flag || is_truthy_env(ctx.local_env);
+    if local_requested || ctx.remote_backends.is_empty() {
+        return GateExecutionTarget::LocalWorkstationCapped {
+            default_max_workers: WORKSTATION_DEFAULT_MAX_WORKERS,
+        };
+    }
+
+    if !ctx.dirty_files.is_empty() {
+        return GateExecutionTarget::RefuseDirtyOnWorkstation {
+            dirty_count: ctx.dirty_files.len(),
+            backends: ctx.remote_backends.to_vec(),
+        };
+    }
+
+    GateExecutionTarget::RemoteOffload {
+        backends: ctx.remote_backends.to_vec(),
+    }
+}
+
+/// Resolves the local worker thread count for the chosen [`GateExecutionTarget`].
+///
+/// On `LocalWorkstationCapped`, defaults are capped at `default_max_workers` (2 on `lab`)
+/// unless `--workers` explicitly overrides.
+pub fn resolve_gate_workers(
+    target: &GateExecutionTarget,
+    explicit_workers: Option<usize>,
+    config_workers: Option<usize>,
+    available_parallelism: usize,
+) -> usize {
+    let avail = available_parallelism.max(1);
+    match target {
+        GateExecutionTarget::LocalWorkstationCapped {
+            default_max_workers,
+        } => explicit_workers
+            .unwrap_or_else(|| config_workers.unwrap_or(avail).min(*default_max_workers))
+            .max(1),
+        GateExecutionTarget::InsideFleetSandbox
+        | GateExecutionTarget::RemoteOffload { .. }
+        | GateExecutionTarget::RefuseDirtyOnWorkstation { .. } => explicit_workers
+            .or(config_workers)
+            .unwrap_or_else(|| avail.min(SANDBOX_DEFAULT_MAX_WORKERS))
+            .max(1),
+    }
+}
+
+/// Builds the `fleet job run ... -- fleet gate run --local ...` argument vector for auto-offload.
+pub fn build_remote_offload_args(spec: &GateOffloadCommandSpec<'_>) -> Vec<String> {
+    let mut args = vec![
+        "job".to_owned(),
+        "run".to_owned(),
+        "--git-mirror".to_owned(),
+        spec.repo.to_owned(),
+        "--rev".to_owned(),
+        "HEAD".to_owned(),
+    ];
+    if let Some(base_sha) = spec.git_base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--git-base".to_owned());
+        args.push(base_sha.to_owned());
+    }
+    args.extend([
+        "--cpus".to_owned(),
+        REMOTE_OFFLOAD_CPUS.to_string(),
+        "--memory-mb".to_owned(),
+        REMOTE_OFFLOAD_MEMORY_MB.to_string(),
+        "--".to_owned(),
+        "fleet".to_owned(),
+        "gate".to_owned(),
+        "run".to_owned(),
+        "--local".to_owned(),
+        "--repo".to_owned(),
+        ".".to_owned(),
+        "--config".to_owned(),
+        spec.config_rel.to_owned(),
+        "--tier".to_owned(),
+        spec.tier_raw.to_owned(),
+        "--base".to_owned(),
+        spec.git_base_sha.unwrap_or(spec.base).to_owned(),
+    ]);
+    if spec.run_all {
+        args.push("--all".to_owned());
+    }
+    match spec.output {
+        GateOutputMode::Json => args.push("--json".to_owned()),
+        GateOutputMode::Human { quiet_pass: true } => args.push("--quiet-pass".to_owned()),
+        GateOutputMode::Human { quiet_pass: false } => {}
+    }
+    if let Some(workers) = spec.workers_opt {
+        args.push("--workers".to_owned());
+        args.push(workers.to_string());
+    }
+    if let Some(cache_dir) = spec.cache_dir_opt {
+        args.push("--cache-dir".to_owned());
+        args.push(cache_dir.to_owned());
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +1090,207 @@ autofix = "python3 scripts/check.py --fix"
         )?;
         assert_eq!(pre.len(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn gate_execution_target_covers_all_four_states() {
+        let remotes = vec!["mini1".to_owned(), "mini2".to_owned()];
+        let clean: Vec<String> = Vec::new();
+        let dirty = vec!["src/lib.rs".to_owned(), "README.md".to_owned()];
+
+        // 1. InsideFleetSandbox when JOB_TASK is set (even on lab with dirty tree).
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "lab",
+                job_task_env: Some("run-123"),
+                local_flag: false,
+                local_env: None,
+                remote_backends: &remotes,
+                dirty_files: &dirty,
+            }),
+            GateExecutionTarget::InsideFleetSandbox
+        );
+
+        // 1b. InsideFleetSandbox on non-lab host (mini1/mini2).
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "mini2",
+                job_task_env: None,
+                local_flag: false,
+                local_env: None,
+                remote_backends: &remotes,
+                dirty_files: &dirty,
+            }),
+            GateExecutionTarget::InsideFleetSandbox
+        );
+
+        // 2. RemoteOffload on lab (including FQDN) with clean tree and enabled remote backends.
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "lab.local",
+                job_task_env: None,
+                local_flag: false,
+                local_env: None,
+                remote_backends: &remotes,
+                dirty_files: &clean,
+            }),
+            GateExecutionTarget::RemoteOffload {
+                backends: remotes.clone(),
+            }
+        );
+
+        // 3. RefuseDirtyOnWorkstation on lab with dirty tree and no --local.
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "lab",
+                job_task_env: None,
+                local_flag: false,
+                local_env: None,
+                remote_backends: &remotes,
+                dirty_files: &dirty,
+            }),
+            GateExecutionTarget::RefuseDirtyOnWorkstation {
+                dirty_count: 2,
+                backends: remotes.clone(),
+            }
+        );
+
+        // 4a. LocalWorkstationCapped via explicit --local flag.
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "lab",
+                job_task_env: None,
+                local_flag: true,
+                local_env: None,
+                remote_backends: &remotes,
+                dirty_files: &dirty,
+            }),
+            GateExecutionTarget::LocalWorkstationCapped {
+                default_max_workers: WORKSTATION_DEFAULT_MAX_WORKERS,
+            }
+        );
+
+        // 4b. LocalWorkstationCapped via FLEET_GATE_LOCAL=1.
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "lab",
+                job_task_env: None,
+                local_flag: false,
+                local_env: Some("1"),
+                remote_backends: &remotes,
+                dirty_files: &dirty,
+            }),
+            GateExecutionTarget::LocalWorkstationCapped {
+                default_max_workers: WORKSTATION_DEFAULT_MAX_WORKERS,
+            }
+        );
+
+        // 4c. LocalWorkstationCapped on lab when no remote backends are configured.
+        assert_eq!(
+            resolve_gate_execution_target(&GateExecutionContext {
+                hostname: "lab",
+                job_task_env: None,
+                local_flag: false,
+                local_env: None,
+                remote_backends: &[],
+                dirty_files: &clean,
+            }),
+            GateExecutionTarget::LocalWorkstationCapped {
+                default_max_workers: WORKSTATION_DEFAULT_MAX_WORKERS,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_gate_workers_caps_workstation_unless_explicitly_overridden() {
+        let sandbox = GateExecutionTarget::InsideFleetSandbox;
+        assert_eq!(resolve_gate_workers(&sandbox, None, None, 16), 12);
+        assert_eq!(resolve_gate_workers(&sandbox, None, Some(6), 16), 6);
+        assert_eq!(resolve_gate_workers(&sandbox, Some(4), Some(6), 16), 4);
+
+        let capped = GateExecutionTarget::LocalWorkstationCapped {
+            default_max_workers: WORKSTATION_DEFAULT_MAX_WORKERS,
+        };
+        assert_eq!(resolve_gate_workers(&capped, None, None, 16), 2);
+        assert_eq!(resolve_gate_workers(&capped, None, Some(8), 16), 2);
+        assert_eq!(resolve_gate_workers(&capped, Some(5), Some(8), 16), 5);
+    }
+
+    #[test]
+    fn enabled_remote_backends_filters_local_and_disabled() {
+        use crate::config::{BackendConfig, SandboxProviderKind};
+
+        let make_backend = |ssh: Option<&str>, enabled: bool| BackendConfig {
+            provider: SandboxProviderKind::Microsandbox,
+            cpus: 8,
+            memory_mb: 16_384,
+            max_jobs: None,
+            host_reserve_mb: 2_048,
+            ssh: ssh.map(str::to_owned),
+            capabilities: Vec::new(),
+            enabled,
+            temp_warn_c: None,
+            temp_crit_c: None,
+        };
+
+        let mut map = BTreeMap::new();
+        map.insert("lab".to_owned(), make_backend(None, true));
+        map.insert("mini1".to_owned(), make_backend(Some("mini1"), true));
+        map.insert("mini2".to_owned(), make_backend(Some("mini2"), false));
+        map.insert("spark".to_owned(), make_backend(Some("  "), true));
+
+        assert_eq!(enabled_remote_backends(&map), vec!["mini1".to_owned()]);
+    }
+
+    #[test]
+    fn build_remote_offload_args_forwards_flags_and_preserves_json() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let args = build_remote_offload_args(&GateOffloadCommandSpec {
+            repo: "/repo/path",
+            config_rel: "checks.toml",
+            tier_raw: "pre-submit",
+            base: "origin/main",
+            git_base_sha: Some(sha),
+            run_all: true,
+            output: GateOutputMode::Json,
+            workers_opt: Some(4),
+            cache_dir_opt: Some("/tmp/gate-cache"),
+        });
+        assert_eq!(
+            args,
+            vec![
+                "job",
+                "run",
+                "--git-mirror",
+                "/repo/path",
+                "--rev",
+                "HEAD",
+                "--git-base",
+                sha,
+                "--cpus",
+                "8",
+                "--memory-mb",
+                "8192",
+                "--",
+                "fleet",
+                "gate",
+                "run",
+                "--local",
+                "--repo",
+                ".",
+                "--config",
+                "checks.toml",
+                "--tier",
+                "pre-submit",
+                "--base",
+                sha,
+                "--all",
+                "--json",
+                "--workers",
+                "4",
+                "--cache-dir",
+                "/tmp/gate-cache",
+            ]
+        );
     }
 }

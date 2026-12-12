@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fleet_core::gate::{
-    GateCacheMode, GateCheckSpec, GateConfig, GateTier, build_globset, scaffold_gate_files,
-    select_gate_checks, validate_gate_inputs,
+    GateCacheMode, GateCheckSpec, GateConfig, GateExecutionContext, GateExecutionTarget,
+    GateOffloadCommandSpec, GateOutputMode, GateTier, WORKSTATION_DEFAULT_MAX_WORKERS,
+    build_globset, build_remote_offload_args, enabled_remote_backends,
+    resolve_gate_execution_target, resolve_gate_workers, scaffold_gate_files, select_gate_checks,
+    validate_gate_inputs,
 };
 use serde::Serialize;
 
@@ -482,40 +485,174 @@ pub(crate) fn cmd_gate_list(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cmd_gate_run(
-    repo: &Path,
-    config_rel: &str,
-    tier_raw: &str,
-    base: &str,
-    run_all: bool,
-    quiet_pass: bool,
-    workers_opt: Option<usize>,
-    cache_dir_opt: Option<&str>,
-    json: bool,
-) -> Result<()> {
+fn resolve_hostname() -> String {
+    if let Ok(raw) = std::env::var("FLEET_HOSTNAME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn is_full_git_sha(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GateRunOpts<'a> {
+    pub repo: &'a Path,
+    pub config_rel: &'a str,
+    pub tier_raw: &'a str,
+    pub base: &'a str,
+    pub run_all: bool,
+    pub local: bool,
+    pub output: GateOutputMode,
+    pub workers_opt: Option<usize>,
+    pub cache_dir_opt: Option<&'a str>,
+}
+
+fn run_remote_offload(opts: &GateRunOpts<'_>, backends: &[String]) -> Result<()> {
+    let host_list = backends.join(", ");
+    eprintln!(
+        "fleet gate: offloading clean HEAD on lab to remote backend ({host_list}) via `fleet job run`"
+    );
+    let resolved_merge_base = git_lines(opts.repo, &["merge-base", opts.base, "HEAD"])
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .filter(|sha| is_full_git_sha(sha));
+    let repo_str = opts.repo.to_string_lossy();
+    let offload_args = build_remote_offload_args(&GateOffloadCommandSpec {
+        repo: &repo_str,
+        config_rel: opts.config_rel,
+        tier_raw: opts.tier_raw,
+        base: opts.base,
+        git_base_sha: resolved_merge_base.as_deref(),
+        run_all: opts.run_all,
+        output: opts.output,
+        workers_opt: opts.workers_opt,
+        cache_dir_opt: opts.cache_dir_opt,
+    });
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fleet"));
+    let status = Command::new(&exe)
+        .args(&offload_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .with_context(|| format!("spawn offloaded `{} job run`", exe.display()))?;
+    if status.success() {
+        return Ok(());
+    }
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    anyhow::bail!("offloaded `fleet job run` terminated by signal");
+}
+
+fn resolve_execution_target_for_run(
+    opts: &GateRunOpts<'_>,
+    dirty: &[String],
+) -> GateExecutionTarget {
+    let fleet_cfg = crate::commands::load_config_or_default();
+    let remote_backends = enabled_remote_backends(&fleet_cfg.backends);
+    let hostname = resolve_hostname();
+    let job_task_env = std::env::var("JOB_TASK").ok();
+    let local_env = std::env::var("FLEET_GATE_LOCAL").ok();
+    resolve_gate_execution_target(&GateExecutionContext {
+        hostname: &hostname,
+        job_task_env: job_task_env.as_deref(),
+        local_flag: opts.local,
+        local_env: local_env.as_deref(),
+        remote_backends: &remote_backends,
+        dirty_files: dirty,
+    })
+}
+
+fn emit_gate_run_report(report: &GateRunReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    for failed_item in report.results.iter().filter(|r| r.status == "fail") {
+        println!("\n===== FAIL {} =====", failed_item.name);
+        let lines: Vec<&str> = failed_item.output.trim_end().lines().collect();
+        for line in &lines[lines.len().saturating_sub(40)..] {
+            println!("{line}");
+        }
+    }
+    let elapsed_str = format_secs(report.elapsed_ms);
+    if report.ok {
+        println!(
+            "fleet gate ({}): PASS ({} checks, {} cached, {elapsed_str}s)",
+            report.tier.as_str(),
+            report.checks_run,
+            report.cache_hits
+        );
+    } else {
+        println!(
+            "\nfleet gate ({}): FAILED ({} failed / {} checks, {elapsed_str}s)",
+            report.tier.as_str(),
+            report.failed,
+            report.checks_run
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_gate_run(opts: &GateRunOpts<'_>) -> Result<()> {
     let started = Instant::now();
-    let (cfg_path, cfg) = load_gate_config(repo, config_rel)?;
+    let tier = GateTier::parse(opts.tier_raw)?;
+    let dirty = collect_dirty_files(opts.repo);
+    let target = resolve_execution_target_for_run(opts, &dirty);
+
+    match &target {
+        GateExecutionTarget::RefuseDirtyOnWorkstation {
+            dirty_count,
+            backends,
+        } => {
+            let hosts = backends.join("/");
+            anyhow::bail!(
+                "refusing to run `fleet gate run` locally on lab with {dirty_count} dirty file(s) (heavy checks saturate lab CPU).\n\
+                 Commit your changes so `fleet gate run` auto-offloads to {hosts}, OR pass `--local` (capped to {WORKSTATION_DEFAULT_MAX_WORKERS} workers) only for fast changed-file checks."
+            );
+        }
+        GateExecutionTarget::RemoteOffload { backends } => {
+            return run_remote_offload(opts, backends);
+        }
+        GateExecutionTarget::InsideFleetSandbox
+        | GateExecutionTarget::LocalWorkstationCapped { .. } => {}
+    }
+
+    let (json, quiet_pass) = match opts.output {
+        GateOutputMode::Json => (true, false),
+        GateOutputMode::Human { quiet_pass } => (false, quiet_pass),
+    };
+    let (cfg_path, cfg) = load_gate_config(opts.repo, opts.config_rel)?;
     let specs = cfg.resolve_checks()?;
-    let tier = GateTier::parse(tier_raw)?;
-    let merge_base = resolve_merge_base(repo, base);
-    let changed = collect_changed_files(repo, &merge_base);
-    let selected = select_gate_checks(&specs, tier, &changed, run_all)?;
-    let tracked = git_lines(repo, &["ls-files"]).unwrap_or_default();
-    let dirty = collect_dirty_files(repo);
+    let merge_base = resolve_merge_base(opts.repo, opts.base);
+    let changed = collect_changed_files(opts.repo, &merge_base);
+    let selected = select_gate_checks(&specs, tier, &changed, opts.run_all)?;
+    let tracked = git_lines(opts.repo, &["ls-files"]).unwrap_or_default();
     let effective_quiet = quiet_pass || cfg.defaults.quiet_pass;
     let cache_dir = Some(default_gate_cache_dir(
-        repo,
-        cache_dir_opt.or(cfg.defaults.cache_dir.as_deref()),
+        opts.repo,
+        opts.cache_dir_opt.or(cfg.defaults.cache_dir.as_deref()),
     ));
-    let workers = workers_opt
-        .or(cfg.defaults.workers)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get)
-                .min(12)
-        })
-        .max(1);
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let workers = resolve_gate_workers(&target, opts.workers_opt, cfg.defaults.workers, avail);
 
     let abort_slow = Arc::new(AtomicBool::new(false));
     let mut results = Vec::with_capacity(selected.len());
@@ -523,7 +660,7 @@ pub(crate) fn cmd_gate_run(
 
     for spec in &exclusive {
         let res = run_one_check(
-            repo,
+            opts.repo,
             spec,
             &merge_base,
             cache_dir.as_deref(),
@@ -540,7 +677,7 @@ pub(crate) fn cmd_gate_run(
     results.extend(run_parallel_checks(
         parallel,
         workers,
-        repo,
+        opts.repo,
         &merge_base,
         cache_dir,
         tracked,
@@ -565,34 +702,7 @@ pub(crate) fn cmd_gate_run(
         results,
     };
 
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        for failed_item in report.results.iter().filter(|r| r.status == "fail") {
-            println!("\n===== FAIL {} =====", failed_item.name);
-            let lines: Vec<&str> = failed_item.output.trim_end().lines().collect();
-            for line in &lines[lines.len().saturating_sub(40)..] {
-                println!("{line}");
-            }
-        }
-        let elapsed_str = format_secs(report.elapsed_ms);
-        if report.ok {
-            println!(
-                "fleet gate ({}): PASS ({} checks, {} cached, {elapsed_str}s)",
-                tier.as_str(),
-                report.checks_run,
-                report.cache_hits
-            );
-        } else {
-            println!(
-                "\nfleet gate ({}): FAILED ({} failed / {} checks, {elapsed_str}s)",
-                tier.as_str(),
-                report.failed,
-                report.checks_run
-            );
-        }
-    }
-
+    emit_gate_run_report(&report, json)?;
     if !report.ok {
         anyhow::bail!("fleet gate failed ({failed} check(s))");
     }

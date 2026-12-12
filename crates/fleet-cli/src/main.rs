@@ -473,6 +473,9 @@ enum GateCommands {
         workers: Option<usize>,
         #[arg(long)]
         cache_dir: Option<String>,
+        /// Run checks locally instead of auto-offloading on lab (caps default workers to 2 on lab).
+        #[arg(long)]
+        local: bool,
         #[arg(long)]
         json: bool,
     },
@@ -529,18 +532,26 @@ fn dispatch_gate(command: GateCommands) -> Result<()> {
             quiet_pass,
             workers,
             cache_dir,
+            local,
             json,
-        } => gate::cmd_gate_run(
-            Path::new(&repo),
-            &config,
-            &tier,
-            &base,
-            all,
-            quiet_pass,
-            workers,
-            cache_dir.as_deref(),
-            json,
-        ),
+        } => {
+            let output = if json {
+                fleet_core::gate::GateOutputMode::Json
+            } else {
+                fleet_core::gate::GateOutputMode::Human { quiet_pass }
+            };
+            gate::cmd_gate_run(&gate::GateRunOpts {
+                repo: Path::new(&repo),
+                config_rel: &config,
+                tier_raw: &tier,
+                base: &base,
+                run_all: all,
+                local,
+                output,
+                workers_opt: workers,
+                cache_dir_opt: cache_dir.as_deref(),
+            })
+        }
         GateCommands::Fix {
             repo,
             config,
