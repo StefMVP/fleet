@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use fleet_adapters::agent_client::{
-    ClientProfile, ClientRegistry, ProfileLaunchRequest, build_profile_launch_argv,
+    ClientProfile, ClientRegistry, LaunchArgv, ProfileLaunchRequest, build_profile_launch_argv,
+    build_profile_launch_argv_typed,
 };
 use fleet_adapters::alert::SystemAlertSink;
 use fleet_adapters::clock::{Clock, SystemClock};
@@ -2090,7 +2091,7 @@ pub(crate) fn build_client_catalog_rows(
             if lead_model.is_some() && lead_effort.is_none() {
                 lead_profile.default_effort = None;
             }
-            let lead_argv = build_profile_launch_argv(
+            let lead_argv_typed = build_profile_launch_argv_typed(
                 &lead_profile,
                 &ProfileLaunchRequest {
                     model: argv_model,
@@ -2102,6 +2103,8 @@ pub(crate) fn build_client_catalog_rows(
                 },
             )
             .ok();
+            let lead_argv_state = lead_argv_typed.as_ref().map(LaunchArgv::state_str);
+            let lead_argv = lead_argv_typed.map(LaunchArgv::into_vec);
             serde_json::json!({
                 "id": p.id,
                 "executable": p.executable,
@@ -2117,6 +2120,7 @@ pub(crate) fn build_client_catalog_rows(
                 "lead_model": lead_model,
                 "lead_effort": lead_effort,
                 "lead_argv": lead_argv,
+                "lead_argv_state": lead_argv_state,
             })
         })
         .collect()
@@ -2794,6 +2798,10 @@ mod tests {
             .find(|r| r.get("id").and_then(|v| v.as_str()) == Some("agy"))
             .ok_or("missing agy row")?;
         assert_eq!(agy.get("is_lead_default"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            agy.get("lead_argv_state"),
+            Some(&serde_json::json!("template"))
+        );
         let argv: Vec<&str> = agy
             .get("lead_argv")
             .and_then(|v| v.as_array())

@@ -862,7 +862,10 @@ pub fn detect_startup_blocker(screen: &str) -> Option<StartupBlockerKind> {
         || clean.contains("do you trust the files in this folder");
     let codex_trust = clean.contains("do you trust the contents of this directory")
         || (clean.contains("trust this directory") && clean.contains("don't trust"));
-    if claude_trust || codex_trust {
+    let agy_trust = clean.contains("do you trust the contents of this project")
+        || clean
+            .contains("antigravity cli requires permission to read, edit, and execute files here");
+    if claude_trust || codex_trust || agy_trust {
         return Some(StartupBlockerKind::WorkspaceTrustPrompt);
     }
     detect_session_fatal_error(&stripped).map(|(kind, _)| StartupBlockerKind::from(kind))
@@ -1969,6 +1972,11 @@ mod tests {
             "Do you trust the contents of this directory?\n1. Trust this directory\n2. Don't trust";
         assert_eq!(
             detect_startup_blocker(codex_prompt),
+            Some(StartupBlockerKind::WorkspaceTrustPrompt)
+        );
+        let agy_prompt = "Accessing workspace:\n/tmp/demo\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.";
+        assert_eq!(
+            detect_startup_blocker(agy_prompt),
             Some(StartupBlockerKind::WorkspaceTrustPrompt)
         );
         assert_eq!(

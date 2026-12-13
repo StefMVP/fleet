@@ -1,0 +1,25 @@
+diff --git i/crates/fleet-core/src/bot.rs w/crates/fleet-core/src/bot.rs
+index 865ad98..311769a 100644
+--- i/crates/fleet-core/src/bot.rs
++++ w/crates/fleet-core/src/bot.rs
+@@ -945,19 +945,7 @@ pub fn build_bot_launch_argv(
+                 strip_redundant_agy_effort(rest_slice)
+             }
+             AgySettingsState::TemplatePlaceholder | AgySettingsState::ConcreteJson => {
+-                let raw = find_agy_settings_value(rest_slice).unwrap_or("{}");
+-                let materialized =
+-                    materialize_agy_settings_json(raw, non_empty_cwd).or_else(|| {
+-                        non_empty_cwd.map(|dir| {
+-                            serde_json::json!({ "trustedWorkspaces": [dir] }).to_string()
+-                        })
+-                    });
+-                if let Some(json_str) = materialized {
+-                    prefix.push("--settings".to_owned());
+-                    prefix.push(json_str);
+-                }
+-                let without_settings = strip_agy_settings_args(rest_slice);
+-                strip_redundant_agy_effort(&without_settings)
++                strip_redundant_agy_effort(rest_slice)
+             }
+             AgySettingsState::OpaqueExternal => {
+                 let expanded: Vec<String> = rest_slice

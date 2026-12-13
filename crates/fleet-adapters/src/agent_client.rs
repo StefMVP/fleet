@@ -23,6 +23,102 @@ pub enum AgentClientError {
     MissingReason,
     #[error("client executable must not be empty")]
     EmptyExecutable,
+    #[error("launch argv still contains unexpanded '{{cwd}}' placeholder")]
+    UnexpandedCwdPlaceholder,
+}
+
+/// Explicit readiness state of a client launch argv so templates containing `{cwd}`
+/// cannot be confused with executable argv.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "argv", rename_all = "kebab-case")]
+pub enum LaunchArgv {
+    Ready(Vec<String>),
+    Template(Vec<String>),
+}
+
+impl LaunchArgv {
+    pub fn classify(argv: Vec<String>) -> Self {
+        if argv.iter().any(|arg| arg.contains("{cwd}")) {
+            Self::Template(argv)
+        } else {
+            Self::Ready(argv)
+        }
+    }
+
+    pub const fn state_str(&self) -> &'static str {
+        match self {
+            Self::Ready(_) => "ready",
+            Self::Template(_) => "template",
+        }
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        match self {
+            Self::Ready(argv) | Self::Template(argv) => argv,
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Ready(argv) | Self::Template(argv) => argv,
+        }
+    }
+
+    /// Expand any `{cwd}` template placeholders safely (JSON-escaped inside JSON arguments)
+    /// and fail loudly if a template is materialized without a working directory.
+    pub fn materialize(&self, cwd: Option<&Path>) -> Result<Vec<String>, AgentClientError> {
+        match self {
+            Self::Ready(argv) => Ok(argv.clone()),
+            Self::Template(argv) => {
+                let dir = cwd
+                    .map(|p| p.to_string_lossy())
+                    .filter(|s| !s.is_empty())
+                    .ok_or(AgentClientError::UnexpandedCwdPlaceholder)?;
+                let expanded: Vec<String> = argv
+                    .iter()
+                    .map(|arg| expand_cwd_in_arg(arg, dir.as_ref()))
+                    .collect();
+                if expanded.iter().any(|arg| arg.contains("{cwd}")) {
+                    return Err(AgentClientError::UnexpandedCwdPlaceholder);
+                }
+                Ok(expanded)
+            }
+        }
+    }
+}
+
+fn substitute_json_value_cwd(value: &mut serde_json::Value, cwd: &str) {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains("{cwd}") {
+                *s = s.replace("{cwd}", cwd);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                substitute_json_value_cwd(item, cwd);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                substitute_json_value_cwd(val, cwd);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn expand_cwd_in_arg(arg: &str, cwd: &str) -> String {
+    if !arg.contains("{cwd}") {
+        return arg.to_owned();
+    }
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(arg) {
+        substitute_json_value_cwd(&mut parsed, cwd);
+        if let Ok(serialized) = serde_json::to_string(&parsed) {
+            return serialized;
+        }
+    }
+    arg.replace("{cwd}", cwd)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,10 +475,10 @@ fn model_effort_suffix(model: &str) -> Option<&'static str> {
     None
 }
 
-pub fn build_profile_launch_argv(
+pub fn build_profile_launch_argv_typed(
     profile: &ClientProfile,
     req: &ProfileLaunchRequest,
-) -> Result<Vec<String>, AgentClientError> {
+) -> Result<LaunchArgv, AgentClientError> {
     if profile.executable.trim().is_empty() {
         return Err(AgentClientError::EmptyExecutable);
     }
@@ -438,7 +534,7 @@ pub fn build_profile_launch_argv(
     let cwd_str = req.cwd.as_deref().map(|p| p.to_string_lossy());
     argv.extend(profile.launch_flags.iter().map(|flag| {
         if let Some(ref cwd) = cwd_str {
-            flag.replace("{cwd}", cwd)
+            expand_cwd_in_arg(flag, cwd.as_ref())
         } else {
             flag.clone()
         }
@@ -470,7 +566,19 @@ pub fn build_profile_launch_argv(
             argv.push(prompt.clone());
         }
     }
-    Ok(argv)
+    Ok(LaunchArgv::classify(argv))
+}
+
+pub fn build_profile_launch_argv(
+    profile: &ClientProfile,
+    req: &ProfileLaunchRequest,
+) -> Result<Vec<String>, AgentClientError> {
+    let typed = build_profile_launch_argv_typed(profile, req)?;
+    if req.cwd.is_some() {
+        typed.materialize(req.cwd.as_deref())
+    } else {
+        Ok(typed.into_vec())
+    }
 }
 
 pub fn builtin_spec(kind: ClientKind) -> ClientSpec {
@@ -822,7 +930,7 @@ mod tests {
             ]
         );
 
-        let without_cwd = build_profile_launch_argv(
+        let without_cwd = build_profile_launch_argv_typed(
             &profile,
             &ProfileLaunchRequest {
                 model: None,
@@ -833,12 +941,27 @@ mod tests {
                 cwd: None,
             },
         )?;
+        assert_eq!(without_cwd.state_str(), "template");
         assert_eq!(
-            without_cwd,
-            vec![
+            without_cwd.as_slice(),
+            &[
                 "agy",
                 "--settings",
                 "{\"trustedWorkspaces\":[\"{cwd}\"]}",
+                "--no-color",
+            ]
+        );
+        assert_eq!(
+            without_cwd.materialize(None),
+            Err(AgentClientError::UnexpandedCwdPlaceholder)
+        );
+        let escaped = without_cwd.materialize(Some(Path::new("/tmp/my \"repo\"/wt")))?;
+        assert_eq!(
+            escaped,
+            vec![
+                "agy",
+                "--settings",
+                r#"{"trustedWorkspaces":["/tmp/my \"repo\"/wt"]}"#,
                 "--no-color",
             ]
         );

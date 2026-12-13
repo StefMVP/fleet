@@ -160,5 +160,6 @@ mutants = [
     "tests/sim_mutants/bot-skip-gate-exit3.patch",
     "tests/sim_mutants/bot-skip-gate-dedup.patch",
     "tests/sim_mutants/bot-skip-prompt-flag.patch",
+    "tests/sim_mutants/bot-skip-cwd-template-expand.patch",
     "tests/sim_mutants/bot-reset-interrupts-busy.patch",
 ]

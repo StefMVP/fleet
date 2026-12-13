@@ -799,6 +799,116 @@ pub fn build_trigger_prompt(
     parts.join("\n\n")
 }
 
+/// Explicit state of an incoming Antigravity `--settings` flag before materializing `cwd` trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgySettingsState {
+    Absent,
+    TemplatePlaceholder,
+    ConcreteJson,
+    OpaqueExternal,
+}
+
+fn find_agy_settings_value(args: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = &args[idx];
+        if tok == "--settings" {
+            return args.get(idx + 1).map(String::as_str);
+        }
+        if let Some(val) = tok.strip_prefix("--settings=") {
+            return Some(val);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Classify the incoming Antigravity `--settings` directive into a closed state enum.
+pub fn classify_agy_settings(args: &[String]) -> AgySettingsState {
+    let Some(raw) = find_agy_settings_value(args) else {
+        return AgySettingsState::Absent;
+    };
+    if raw.contains("{cwd}") {
+        return AgySettingsState::TemplatePlaceholder;
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Object(_)) => AgySettingsState::ConcreteJson,
+        _ => AgySettingsState::OpaqueExternal,
+    }
+}
+
+fn substitute_json_cwd(value: &mut serde_json::Value, dir: &str) {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains("{cwd}") {
+                *s = s.replace("{cwd}", dir);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                substitute_json_cwd(item, dir);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                substitute_json_cwd(val, dir);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn strip_agy_settings_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for tok in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if tok == "--settings" {
+            skip_next = true;
+            continue;
+        }
+        if tok.starts_with("--settings=") {
+            continue;
+        }
+        out.push(tok.clone());
+    }
+    out
+}
+
+fn materialize_agy_settings_json(raw: &str, cwd: Option<&str>) -> Option<String> {
+    let mut parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object_mut()?;
+    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+        for val in obj.values_mut() {
+            substitute_json_cwd(val, dir);
+        }
+        let mut trusted: Vec<String> = obj
+            .get("trustedWorkspaces")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty() && !s.contains("{cwd}"))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !trusted.iter().any(|p| p == dir) {
+            trusted.push(dir.to_owned());
+        }
+        obj.insert("trustedWorkspaces".to_owned(), serde_json::json!(trusted));
+    } else if let Some(arr) = obj
+        .get_mut("trustedWorkspaces")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        arr.retain(|v| v.as_str().is_none_or(|s| !s.contains("{cwd}")));
+    }
+    serde_json::to_string(&parsed).ok()
+}
+
 /// Build exact CLI argv for each supported agent without misusing positional prompts.
 pub fn build_bot_launch_argv(
     agent_argv: &[String],
@@ -825,17 +935,40 @@ pub fn build_bot_launch_argv(
         {
             prefix.push("--dangerously-skip-permissions".to_owned());
         }
-        let has_settings = rest_slice
-            .iter()
-            .any(|a| a == "--settings" || a.starts_with("--settings="));
-        if let Some(dir) = cwd
-            && !dir.is_empty()
-            && !has_settings
-        {
-            prefix.push("--settings".to_owned());
-            prefix.push(serde_json::json!({ "trustedWorkspaces": [dir] }).to_string());
-        }
-        let cleaned = strip_redundant_agy_effort(rest_slice);
+        let non_empty_cwd = cwd.filter(|d| !d.is_empty());
+        let cleaned = match classify_agy_settings(rest_slice) {
+            AgySettingsState::Absent => {
+                if let Some(dir) = non_empty_cwd {
+                    prefix.push("--settings".to_owned());
+                    prefix.push(serde_json::json!({ "trustedWorkspaces": [dir] }).to_string());
+                }
+                strip_redundant_agy_effort(rest_slice)
+            }
+            AgySettingsState::TemplatePlaceholder | AgySettingsState::ConcreteJson => {
+                let raw = find_agy_settings_value(rest_slice).unwrap_or("{}");
+                let materialized =
+                    materialize_agy_settings_json(raw, non_empty_cwd).or_else(|| {
+                        non_empty_cwd.map(|dir| {
+                            serde_json::json!({ "trustedWorkspaces": [dir] }).to_string()
+                        })
+                    });
+                if let Some(json_str) = materialized {
+                    prefix.push("--settings".to_owned());
+                    prefix.push(json_str);
+                }
+                let without_settings = strip_agy_settings_args(rest_slice);
+                strip_redundant_agy_effort(&without_settings)
+            }
+            AgySettingsState::OpaqueExternal => {
+                let expanded: Vec<String> = rest_slice
+                    .iter()
+                    .map(|tok| {
+                        non_empty_cwd.map_or_else(|| tok.clone(), |dir| tok.replace("{cwd}", dir))
+                    })
+                    .collect();
+                strip_redundant_agy_effort(&expanded)
+            }
+        };
         prefix.extend(cleaned);
         if let Some(p) = prompt.filter(|s| !s.is_empty()) {
             prefix.push("--prompt-interactive".to_owned());
@@ -1590,6 +1723,64 @@ mod tests {
             build_bot_launch_argv(&["codex".to_owned()], Some("hi"), Some("/tmp/ws")),
             vec!["codex", "hi"]
         );
+    }
+
+    #[test]
+    fn launch_argv_expands_agy_cwd_template_and_merges_concrete_settings() {
+        let from_template = build_bot_launch_argv(
+            &[
+                "agy".to_owned(),
+                "--dangerously-skip-permissions".to_owned(),
+                "--settings".to_owned(),
+                r#"{"trustedWorkspaces":["{cwd}"]}"#.to_owned(),
+                "--model".to_owned(),
+                "gemini-4-neon-xhigh".to_owned(),
+            ],
+            Some("run check"),
+            Some("/tmp/space \"quoted\"/repo"),
+        );
+        assert!(from_template.iter().all(|a| !a.contains("{cwd}")));
+        let settings_idx = from_template.iter().position(|a| a == "--settings");
+        assert!(settings_idx.is_some());
+        let settings_json = from_template
+            .get(settings_idx.unwrap_or(0) + 1)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        assert_eq!(
+            settings_json,
+            Some(serde_json::json!({ "trustedWorkspaces": ["/tmp/space \"quoted\"/repo"] }))
+        );
+
+        let from_concrete = build_bot_launch_argv(
+            &[
+                "agy".to_owned(),
+                "--settings".to_owned(),
+                r#"{"agentMode":"auto","trustedWorkspaces":["/old/dir"]}"#.to_owned(),
+            ],
+            None,
+            Some("/new/dir"),
+        );
+        let merged_idx = from_concrete.iter().position(|a| a == "--settings");
+        let merged_json = from_concrete
+            .get(merged_idx.unwrap_or(0) + 1)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        assert_eq!(
+            merged_json,
+            Some(serde_json::json!({
+                "agentMode": "auto",
+                "trustedWorkspaces": ["/old/dir", "/new/dir"]
+            }))
+        );
+
+        let no_cwd = build_bot_launch_argv(
+            &[
+                "agy".to_owned(),
+                "--settings".to_owned(),
+                r#"{"trustedWorkspaces":["{cwd}"]}"#.to_owned(),
+            ],
+            None,
+            None,
+        );
+        assert!(no_cwd.iter().all(|a| !a.contains("{cwd}")));
     }
 
     #[test]

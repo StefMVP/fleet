@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use fleet_adapters::agent_client::{
     AgentClientError, ClientProfile, ClientRegistry, ProfileLaunchRequest,
-    build_profile_launch_argv,
+    build_profile_launch_argv_typed,
 };
 use fleet_adapters::alert::{AlertSeverity, AlertSink, FleetAlert};
 use fleet_adapters::entitlement::EntitlementProbe;
@@ -406,7 +406,7 @@ pub fn execute_spawn_with_fallback(
                 source,
             }
         })?;
-        let mut argv = build_profile_launch_argv(
+        let mut argv = build_profile_launch_argv_typed(
             &profile,
             &ProfileLaunchRequest {
                 model: selected.model.clone(),
@@ -417,6 +417,7 @@ pub fn execute_spawn_with_fallback(
                 cwd: Some(req.cwd.clone()),
             },
         )
+        .and_then(|typed| typed.materialize(Some(&req.cwd)))
         .map_err(|source| LaunchCoordinatorError::InvalidLaunchArgs {
             client: profile.id.clone(),
             source,

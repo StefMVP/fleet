@@ -443,6 +443,21 @@ fn run_sim(seed: u64) -> ExitCode {
             "--effort".to_owned(),
             "medium".to_owned(),
         ],
+        vec![
+            "agy".to_owned(),
+            "--dangerously-skip-permissions".to_owned(),
+            "--settings".to_owned(),
+            r#"{"trustedWorkspaces":["{cwd}"]}"#.to_owned(),
+            "--model".to_owned(),
+            "gemini-4-neon-xhigh".to_owned(),
+        ],
+        vec![
+            "agy".to_owned(),
+            "--settings".to_owned(),
+            r#"{"agentMode":"auto","trustedWorkspaces":["/stale/old-dir"]}"#.to_owned(),
+            "--model".to_owned(),
+            "gemini-4-neon-medium".to_owned(),
+        ],
         vec!["opencode".to_owned()],
         vec!["codex".to_owned()],
         vec!["claude".to_owned()],
@@ -472,10 +487,29 @@ fn run_sim(seed: u64) -> ExitCode {
                     serde_json::json!({"step": step, "launch": launch}),
                 );
             }
-            if !launch.iter().any(|t| t == "--settings") {
+            if launch.iter().any(|t| t.contains("{cwd}")) {
+                return fail_invariant(
+                    "antigravity_no_unexpanded_cwd",
+                    serde_json::json!({"step": step, "launch": launch}),
+                );
+            }
+            let settings_val = launch
+                .iter()
+                .position(|t| t == "--settings")
+                .and_then(|idx| launch.get(idx + 1))
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            let trusts_exact_cwd = settings_val
+                .as_ref()
+                .and_then(|v| v.get("trustedWorkspaces"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|entry| entry.as_str() == Some("/tmp/sim-bot-ws"))
+                });
+            if !trusts_exact_cwd {
                 return fail_invariant(
                     "antigravity_trusts_cwd",
-                    serde_json::json!({"step": step, "launch": launch}),
+                    serde_json::json!({"step": step, "launch": launch, "settings": settings_val}),
                 );
             }
             if launch
