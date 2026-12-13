@@ -343,6 +343,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage Herdr space leadership (`transfer`).
+    Lead {
+        #[command(subcommand)]
+        command: LeadCommands,
+    },
     /// Push a structured Fleet signal (`timebox`, `quota`, `wake`, `stall`, `drain`) to a session.
     Signal {
         #[arg(long)]
@@ -593,6 +598,42 @@ fn dispatch_gate(command: GateCommands) -> Result<()> {
             force,
         } => gate::cmd_gate_init(Path::new(&repo), stack.as_deref(), write, force),
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum LeadCommands {
+    /// Transfer space leadership to a fresh successor using `[lead]` defaults.
+    Transfer {
+        /// Path to the handoff markdown file for the successor lead.
+        #[arg(long)]
+        handoff: String,
+        /// Target workspace / Herdr space name or ID (defaults to caller's space).
+        #[arg(long)]
+        space: Option<String>,
+        /// Working directory for the successor lead (defaults to current directory).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Tab/session name for the successor lead (defaults to `<space>-lead` or `lead`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Override `[lead].client` (e.g. `agy`, `claude`, `codex`).
+        #[arg(long)]
+        client: Option<String>,
+        /// Override `[lead].model`.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override `[lead].effort`.
+        #[arg(long)]
+        effort: Option<String>,
+        /// Override the default handoff prompt sent to the successor.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Preview the planned transfer without mutating labels or spawning.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1193,6 +1234,31 @@ fn run() -> Result<()> {
             Some(AccountsAction::Disable { name }) => accounts::cmd_set(&name, false)?,
         },
         Commands::Clients { json } => session::cmd_clients(json)?,
+        Commands::Lead { command } => match command {
+            LeadCommands::Transfer {
+                handoff,
+                space,
+                cwd,
+                name,
+                client,
+                model,
+                effort,
+                prompt,
+                dry_run,
+                json,
+            } => session::cmd_lead_transfer(&session::LeadTransferOpts {
+                handoff,
+                space,
+                cwd,
+                name,
+                client,
+                model,
+                effort,
+                prompt,
+                dry_run,
+                json,
+            })?,
+        },
         Commands::Signal {
             session,
             kind,

@@ -24,6 +24,14 @@
         "repo": ""
       }
     },
+    "lead": {
+      "$ref": "#/$defs/LeadConfig",
+      "default": {
+        "client": null,
+        "effort": null,
+        "model": null
+      }
+    },
     "orchestrator": {
       "$ref": "#/$defs/OrchestratorConfig",
       "default": {
@@ -407,6 +415,34 @@
             "$ref": "#/$defs/TaskPinConfig"
           },
           "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "LeadConfig": {
+      "description": "Default client, model, and effort for new Herdr space leads (`fleet spawn --lead`,\n`fleet lead transfer`, and Herdr space creation via `fleet clients --json`).",
+      "type": "object",
+      "properties": {
+        "client": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false

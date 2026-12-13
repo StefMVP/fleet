@@ -9,6 +9,12 @@ paths = ["~/src/app-*"]
 [orchestrator]
 name = "orchestrator"
 
+[lead]
+# Default client and model for new Herdr space leads (`fleet spawn --lead`,
+# `fleet lead transfer`, and Herdr space creation).
+client = "agy"
+model = "gemini-4-neon-xhigh"
+
 [session_host]
 # Built-in adapters: "tmux" (default), "headless", "herdr", or "json" (external plugin).
 adapter = "tmux"

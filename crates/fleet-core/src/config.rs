@@ -143,6 +143,19 @@ pub struct ClientProfileConfig {
     pub trust_strategy: Option<WorkspaceTrustStrategy>,
 }
 
+/// Default client, model, and effort for new Herdr space leads (`fleet spawn --lead`,
+/// `fleet lead transfer`, and Herdr space creation via `fleet clients --json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeadConfig {
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FleetConfig {
@@ -150,6 +163,8 @@ pub struct FleetConfig {
     pub owner: OwnerConfig,
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
+    #[serde(default)]
+    pub lead: LeadConfig,
     #[serde(default)]
     pub session_host: SessionHostConfig,
     #[serde(default)]

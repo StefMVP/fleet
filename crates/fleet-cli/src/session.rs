@@ -80,6 +80,19 @@ pub(crate) struct CloseOpts {
     pub(crate) json: bool,
 }
 
+pub(crate) struct LeadTransferOpts {
+    pub(crate) handoff: String,
+    pub(crate) space: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) client: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) dry_run: bool,
+    pub(crate) json: bool,
+}
+
 /// Session label marking a worker tab to stay open on `fleet deliver` and `fleet close --done`.
 pub(crate) const KEEP_OPEN_LABEL_KEY: &str = "fleet.keep_open";
 
@@ -468,12 +481,24 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         }
     }
 
+    let lead_client = (opts.role == SpawnRole::SpaceLead)
+        .then_some(cfg.lead.client.as_deref())
+        .flatten();
+    let effective_client = opts.client.as_deref().or(lead_client);
     let profile = pick_client_profile(
         &registry,
-        opts.client.as_deref(),
+        effective_client,
         host.as_ref(),
         caller_session.as_deref(),
     )?;
+    let (resolved_model, resolved_effort) = resolve_lead_model_effort(
+        opts.role,
+        &cfg.lead,
+        &registry,
+        &profile.id,
+        opts.model.as_deref(),
+        opts.effort.as_deref(),
+    );
 
     let raw_prompt = if let Some(ref tf) = opts.task_file {
         let expanded = expand_tilde(tf);
@@ -534,8 +559,8 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         parent_session: caller_session.clone(),
         requested_client_id: profile.id.clone(),
         explicit_account: opts.account.clone(),
-        explicit_model: opts.model.clone(),
-        explicit_effort: opts.effort.clone(),
+        explicit_model: resolved_model,
+        explicit_effort: resolved_effort,
         job_class: opts.job_class.clone(),
         fast: opts.fast,
         reason: opts.reason.clone(),
@@ -1196,9 +1221,157 @@ pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
     Ok(())
 }
 
+fn resolve_lead_model_effort(
+    role: SpawnRole,
+    lead: &fleet_core::config::LeadConfig,
+    registry: &ClientRegistry,
+    resolved_client_id: &str,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let lead_client_matches = lead
+        .client
+        .as_deref()
+        .and_then(|c| registry.lookup(c))
+        .is_none_or(|p| p.id == resolved_client_id);
+    let use_lead = role == SpawnRole::SpaceLead && lead_client_matches;
+    let model = explicit_model
+        .map(str::to_owned)
+        .or_else(|| use_lead.then(|| lead.model.clone()).flatten());
+    let effort = explicit_effort
+        .map(str::to_owned)
+        .or_else(|| use_lead.then(|| lead.effort.clone()).flatten());
+    (model, effort)
+}
+
+fn build_lead_transfer_prompt(handoff: &Path, custom: Option<&str>) -> String {
+    if let Some(p) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_owned();
+    }
+    format!(
+        "Load the herdr-lead skill, read {}, start the top streams, and message the person.",
+        handoff.display()
+    )
+}
+
+pub(crate) fn cmd_lead_transfer(opts: &LeadTransferOpts) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let host = commands::build_session_host(&cfg)?;
+
+    let handoff = expand_tilde(&opts.handoff);
+    if !handoff.is_file() {
+        bail!("handoff file does not exist: {}", handoff.display());
+    }
+    let handoff = std::fs::canonicalize(&handoff).unwrap_or(handoff);
+
+    let cwd = match opts.cwd.as_deref() {
+        Some(raw) => expand_tilde(raw),
+        None => std::env::current_dir().context("resolve current directory")?,
+    };
+    if !cwd.is_dir() {
+        bail!("working directory does not exist: {}", cwd.display());
+    }
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+
+    let caller_session = std::env::var("HC_TERMINAL_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let space_hint = opts
+        .space
+        .clone()
+        .or_else(|| {
+            std::env::var("HERDR_SPACE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("HERDR_SPACE_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    let resolved_space = host
+        .resolve_workspace(space_hint.as_deref(), &cwd, caller_session.as_deref())
+        .context("resolve target workspace for lead transfer")?;
+
+    let tab_name = opts
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                resolved_space
+                    .as_deref()
+                    .map_or_else(|| "lead".to_owned(), |sp| format!("{sp}-lead"))
+            },
+            str::to_owned,
+        );
+
+    let prompt = build_lead_transfer_prompt(&handoff, opts.prompt.as_deref());
+
+    let spawn_opts = SpawnOpts {
+        name: tab_name,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        space: resolved_space.clone(),
+        client: opts.client.clone(),
+        account: None,
+        no_fallback: false,
+        model: opts.model.clone(),
+        effort: opts.effort.clone(),
+        fast: false,
+        reason: "lead transfer".to_owned(),
+        job_class: None,
+        task: Some(prompt),
+        task_file: None,
+        no_brief_lint: true,
+        keep_open: false,
+        repo: None,
+        branch: None,
+        no_parent: true,
+        role: SpawnRole::SpaceLead,
+        allow_owner: true,
+        hidden: false,
+        dry_run: opts.dry_run,
+        json: opts.json,
+        extra_args: Vec::new(),
+    };
+
+    if opts.dry_run {
+        return cmd_spawn(&spawn_opts);
+    }
+
+    // Release old lead labels before spawning so SessionStart sees no conflicting lead.
+    // Restore them if spawning the successor fails.
+    let mut released = false;
+    if let Some(ref old_id) = caller_session {
+        let _ = host.set_label(old_id, "herdr.role", None);
+        let _ = host.set_label(old_id, "herdr.lead.space", None);
+        released = true;
+    }
+
+    match cmd_spawn(&spawn_opts) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if released && let Some(ref old_id) = caller_session {
+                let _ = host.set_label(old_id, "herdr.role", Some("lead"));
+                if let Some(ref sp) = resolved_space {
+                    let _ = host.set_label(old_id, "herdr.lead.space", Some(sp));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 pub(crate) fn cmd_clients(json: bool) -> Result<()> {
     let cfg = commands::load_config_or_default();
     let registry = ClientRegistry::with_overrides(&cfg.clients);
+    let lead_client_id = cfg
+        .lead
+        .client
+        .as_deref()
+        .and_then(|c| registry.lookup(c))
+        .map(|p| p.id);
     let rows: Vec<serde_json::Value> = registry
         .list()
         .into_iter()
@@ -1206,6 +1379,9 @@ pub(crate) fn cmd_clients(json: bool) -> Result<()> {
             let installed = commands::probe_tool(&p.executable);
             let (def_model, def_effort) =
                 load_child_default(&p.id, cfg.workers.child_defaults_path.as_deref());
+            let is_lead_default = lead_client_id.as_deref() == Some(p.id.as_str());
+            let lead_model = is_lead_default.then(|| cfg.lead.model.clone()).flatten();
+            let lead_effort = is_lead_default.then(|| cfg.lead.effort.clone()).flatten();
             serde_json::json!({
                 "id": p.id,
                 "executable": p.executable,
@@ -1217,6 +1393,9 @@ pub(crate) fn cmd_clients(json: bool) -> Result<()> {
                 "trust_strategy": p.trust_strategy,
                 "default_model": p.default_model.clone().or(def_model),
                 "default_effort": p.default_effort.clone().or(def_effort),
+                "is_lead_default": is_lead_default,
+                "lead_model": lead_model,
+                "lead_effort": lead_effort,
             })
         })
         .collect();
@@ -1735,5 +1914,51 @@ mod tests {
         assert_eq!(reopened.lease_epoch.0, 2);
         assert_eq!(reopened.session_id.as_deref(), Some("t102"));
         Ok(())
+    }
+
+    #[test]
+    fn lead_model_defaults_apply_only_to_matching_lead_client() {
+        let registry = ClientRegistry::with_overrides(&BTreeMap::new());
+        let lead = fleet_core::config::LeadConfig {
+            client: Some("agy".to_owned()),
+            model: Some("gemini-4-neon-xhigh".to_owned()),
+            effort: None,
+        };
+        assert_eq!(
+            resolve_lead_model_effort(SpawnRole::SpaceLead, &lead, &registry, "agy", None, None),
+            (Some("gemini-4-neon-xhigh".to_owned()), None)
+        );
+        // Explicit override wins.
+        assert_eq!(
+            resolve_lead_model_effort(
+                SpawnRole::SpaceLead,
+                &lead,
+                &registry,
+                "agy",
+                Some("gemini-4-neon-medium"),
+                None,
+            ),
+            (Some("gemini-4-neon-medium".to_owned()), None)
+        );
+        // Different client does not receive agy's lead model.
+        assert_eq!(
+            resolve_lead_model_effort(SpawnRole::SpaceLead, &lead, &registry, "claude", None, None),
+            (None, None)
+        );
+        // Workers never inherit lead model.
+        assert_eq!(
+            resolve_lead_model_effort(SpawnRole::Worker, &lead, &registry, "agy", None, None),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn lead_transfer_prompt_uses_handoff_path_or_custom() {
+        let p = PathBuf::from("/tmp/handoff.md");
+        assert!(build_lead_transfer_prompt(&p, None).contains("/tmp/handoff.md"));
+        assert_eq!(
+            build_lead_transfer_prompt(&p, Some("  custom prompt  ")),
+            "custom prompt"
+        );
     }
 }
