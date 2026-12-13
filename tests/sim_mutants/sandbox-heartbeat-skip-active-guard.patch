@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/lib.rs b/crates/fleet-store/src/lib.rs
+--- a/crates/fleet-store/src/lib.rs
++++ b/crates/fleet-store/src/lib.rs
+@@ -876,7 +876,7 @@ impl FleetStore {
+         let changed = self.conn.execute(
+             "UPDATE sandbox_tasks
+              SET updated_at_ms = ?1
+-             WHERE id = ?2 AND state IN ('starting', 'running')",
++             WHERE id = ?2",
+             params![now_ms, task_id],
+         )?;
+         Ok(changed == 1)

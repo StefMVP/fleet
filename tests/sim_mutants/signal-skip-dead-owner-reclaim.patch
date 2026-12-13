@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/lib.rs b/crates/fleet-store/src/lib.rs
+--- a/crates/fleet-store/src/lib.rs
++++ b/crates/fleet-store/src/lib.rs
+@@ -1641,7 +1641,7 @@ impl FleetStore {
+                     .parse::<SignalDeliveryState>()
+                     .map_err(StoreError::CorruptState)?;
+                 let prior_pid = prior_pid_raw.and_then(|v| u32::try_from(v).ok());
+-                let prior_owner_dead = prior_pid.is_some_and(|pid| !is_pid_alive(pid));
++                let prior_owner_dead = false;
+                 match existing_state {
+                     SignalDeliveryState::Delivered => SignalClaimOutcome::DuplicateSuppressed {
+                         existing_state: SignalDeliveryState::Delivered,

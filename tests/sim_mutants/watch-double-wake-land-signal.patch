@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-dispatch/src/watch.rs b/crates/fleet-dispatch/src/watch.rs
+--- a/crates/fleet-dispatch/src/watch.rs
++++ b/crates/fleet-dispatch/src/watch.rs
+@@ -398,10 +398,6 @@ impl<'a> WatchEngine<'a> {
+             // `landd` already sends a deduplicated wake via `fleet signal --event-id land:...`.
+             // If that wake already succeeded, settle this terminal `land` watch without a duplicate wake.
+-            let already_notified_by_land = owed.kind == WatchKind::Land
+-                && owed.state.is_terminal()
+-                && store
+-                    .has_delivered_land_signal(&owed.session_id, &owed.target)
+-                    .unwrap_or(false);
++            let already_notified_by_land = false;
+             let outcome = if already_notified_by_land {
+                 NoticeOutcome::Delivered
+             } else {

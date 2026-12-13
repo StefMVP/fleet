@@ -552,6 +552,142 @@ fn verify_stop_loss_guard(
     Ok(())
 }
 
+fn verify_signal_reclaim(
+    store: &mut FleetStore,
+    clock: &SimClock,
+    seed: u64,
+) -> Result<(), &'static str> {
+    let event_id = format!("land:sim:{seed}:landed");
+    let t0 = clock.now_ms();
+    let owner_a = 90_000_u32.saturating_add(u32::try_from(seed % 1000).unwrap_or(0));
+
+    let c1 = store
+        .claim_signal_delivery_with_owner(
+            "t-sim",
+            &event_id,
+            t0,
+            Some(owner_a),
+            600_000,
+            86_400_000,
+            |_| true,
+        )
+        .map_err(|_| "signal_claim_error")?;
+    if c1 != fleet_store::SignalClaimOutcome::Claimed {
+        return Err("initial_signal_claim_failed");
+    }
+
+    let c2 = store
+        .claim_signal_delivery_with_owner(
+            "t-sim",
+            &event_id,
+            t0 + 1_000,
+            Some(owner_a + 1),
+            600_000,
+            86_400_000,
+            |pid| pid == owner_a,
+        )
+        .map_err(|_| "signal_claim_error")?;
+    if !matches!(
+        c2,
+        fleet_store::SignalClaimOutcome::DuplicateSuppressed {
+            existing_state: fleet_store::SignalDeliveryState::InFlight,
+            ..
+        }
+    ) {
+        return Err("live_owner_signal_not_suppressed");
+    }
+
+    let c3 = store
+        .claim_signal_delivery_with_owner(
+            "t-sim",
+            &event_id,
+            t0 + 2_000,
+            Some(owner_a + 2),
+            600_000,
+            86_400_000,
+            |_| false,
+        )
+        .map_err(|_| "signal_claim_error")?;
+    if c3 != fleet_store::SignalClaimOutcome::Claimed {
+        return Err("dead_owner_signal_not_reclaimed");
+    }
+    Ok(())
+}
+
+fn verify_sandbox_heartbeat(
+    store: &mut FleetStore,
+    clock: &SimClock,
+    seed: u64,
+) -> Result<(), &'static str> {
+    let t0 = clock.now_ms();
+    let owner_a = 90_000_u32.saturating_add(u32::try_from(seed % 1000).unwrap_or(0));
+    let hb_id = format!("hb-{seed}");
+    let rec = SandboxTaskRecord {
+        id: hb_id.clone(),
+        repo: "org/app".to_owned(),
+        rev: Some("abc123".to_owned()),
+        check_name: "hb".to_owned(),
+        command: vec!["true".to_owned()],
+        cpus: 2,
+        memory_mb: 1024,
+        state: SandboxTaskState::Running,
+        backend: Some("sim-node".to_owned()),
+        sandbox_name: Some(format!("job-{hb_id}-a1")),
+        attempt: 1,
+        exit_code: None,
+        stdout: None,
+        stderr: None,
+        trace_id: None,
+        owner_pid: Some(owner_a),
+        created_at_ms: t0,
+        updated_at_ms: t0,
+    };
+    store
+        .submit_sandbox_task(&rec)
+        .map_err(|_| "hb_submit_error")?;
+    if !store
+        .heartbeat_sandbox_task(&hb_id, t0 + 30_000)
+        .map_err(|_| "hb_error")?
+    {
+        return Err("active_sandbox_heartbeat_missed");
+    }
+    let mut done = store
+        .get_sandbox_task(&hb_id)
+        .map_err(|_| "hb_get_error")?
+        .ok_or("hb_missing")?;
+    if done.updated_at_ms != t0 + 30_000 {
+        return Err("active_sandbox_heartbeat_timestamp_mismatch");
+    }
+    done.state = SandboxTaskState::Succeeded;
+    done.updated_at_ms = t0 + 40_000;
+    store
+        .update_sandbox_task(&done)
+        .map_err(|_| "hb_update_error")?;
+    if store
+        .heartbeat_sandbox_task(&hb_id, t0 + 70_000)
+        .map_err(|_| "hb_terminal_error")?
+    {
+        return Err("heartbeat_mutated_terminal_task");
+    }
+    let after = store
+        .get_sandbox_task(&hb_id)
+        .map_err(|_| "hb_get_after_error")?
+        .ok_or("hb_missing_after")?;
+    if after.updated_at_ms != t0 + 40_000 {
+        return Err("heartbeat_overwrote_terminal_timestamp");
+    }
+    Ok(())
+}
+
+fn verify_signal_reclaim_and_sandbox_heartbeat(
+    store: &mut FleetStore,
+    clock: &SimClock,
+    seed: u64,
+) -> Result<(), &'static str> {
+    verify_signal_reclaim(store, clock, seed)?;
+    verify_sandbox_heartbeat(store, clock, seed)
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -606,6 +742,12 @@ fn main() -> ExitCode {
     if let Err(inv) =
         verify_stop_loss_guard(&engine, &provider, &mut store, &backends, &clock, seed)
     {
+        emit(&serde_json::json!({"event": "invariant", "name": inv}));
+        return ExitCode::from(1);
+    }
+
+    // Verify dead-owner signal claim reclaim + active-only sandbox heartbeat invariants.
+    if let Err(inv) = verify_signal_reclaim_and_sandbox_heartbeat(&mut store, &clock, seed) {
         emit(&serde_json::json!({"event": "invariant", "name": inv}));
         return ExitCode::from(1);
     }

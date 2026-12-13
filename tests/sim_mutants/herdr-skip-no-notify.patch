@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-host-herdr/src/lib.rs b/crates/fleet-host-herdr/src/lib.rs
+--- a/crates/fleet-host-herdr/src/lib.rs
++++ b/crates/fleet-host-herdr/src/lib.rs
+@@ -1157,9 +1157,6 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
+             args.push("--parent".to_owned());
+             args.push(parent.clone());
+             args.push("--outlive-parent".to_owned());
+-            // Suppress un-debounced unsolicited parent notes; ChildWakeWatcher
+-            // owns debounced done/blocked/exit wakeups for spawned workers.
+-            args.push("--no-notify".to_owned());
+         } else {
+             args.push("--no-parent".to_owned());
+         }

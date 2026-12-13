@@ -57,6 +57,8 @@ mutants = [
     "tests/sim_mutants/job-record-unmeasured-sample.patch",
     "tests/sim_mutants/job-cache-failed-result.patch",
     "tests/sim_mutants/job-skip-stop-loss.patch",
+    "tests/sim_mutants/signal-skip-dead-owner-reclaim.patch",
+    "tests/sim_mutants/sandbox-heartbeat-skip-active-guard.patch",
 ]
 
 [[target]]
@@ -97,6 +99,7 @@ mutants = [
     "tests/sim_mutants/herdr-skip-startup-probe.patch",
     "tests/sim_mutants/herdr-labeled-counts-as-mounted.patch",
     "tests/sim_mutants/herdr-skip-pre-trust.patch",
+    "tests/sim_mutants/herdr-skip-no-notify.patch",
 ]
 
 [[target]]
@@ -116,6 +119,7 @@ mutants = [
     "tests/sim_mutants/watch-stall-terminal.patch",
     "tests/sim_mutants/watch-skip-stalled-poll.patch",
     "tests/sim_mutants/watch-ignore-permanent-error.patch",
+    "tests/sim_mutants/watch-double-wake-land-signal.patch",
 ]
 
 [[target]]

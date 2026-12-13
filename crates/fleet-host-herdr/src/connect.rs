@@ -421,6 +421,8 @@ pub struct ConnectedHerdrRunner {
     fallback: ProcessHerdrRunner,
     conn: Arc<SharedConn>,
     connect_lock: Mutex<()>,
+    rpc_timeout: Duration,
+    send_timeout: Duration,
 }
 
 impl Drop for ConnectedHerdrRunner {
@@ -431,6 +433,15 @@ impl Drop for ConnectedHerdrRunner {
 
 impl ConnectedHerdrRunner {
     pub fn new(core_bin: impl Into<String>, app_bin: impl Into<String>) -> Self {
+        Self::with_timeouts(core_bin, app_bin, DEFAULT_RPC_TIMEOUT, SEND_RPC_TIMEOUT)
+    }
+
+    pub fn with_timeouts(
+        core_bin: impl Into<String>,
+        app_bin: impl Into<String>,
+        rpc_timeout: Duration,
+        send_timeout: Duration,
+    ) -> Self {
         let core = core_bin.into();
         let fallback = ProcessHerdrRunner::new(core.clone(), app_bin);
         Self {
@@ -438,6 +449,8 @@ impl ConnectedHerdrRunner {
             fallback,
             conn: Arc::new(SharedConn::new()),
             connect_lock: Mutex::new(()),
+            rpc_timeout,
+            send_timeout,
         }
     }
 
@@ -602,7 +615,7 @@ impl ConnectedHerdrRunner {
                 let res = self.conn.call_rpc(
                     "terminal.get",
                     &serde_json::json!({ "terminal": tid }),
-                    DEFAULT_RPC_TIMEOUT,
+                    self.rpc_timeout,
                 )?;
                 let json = serde_json::to_string(&res)
                     .map_err(|e| SessionHostError::Protocol(format!("encode get JSON: {e}")))?;
@@ -621,7 +634,7 @@ impl ConnectedHerdrRunner {
                 let res = self.conn.call_rpc(
                     "terminal.label",
                     &serde_json::json!({ "terminal": tid, "labels": labels }),
-                    DEFAULT_RPC_TIMEOUT,
+                    self.rpc_timeout,
                 )?;
                 Ok(Some(res.to_string()))
             }
@@ -632,7 +645,7 @@ impl ConnectedHerdrRunner {
                 let res = self.conn.call_rpc(
                     "terminal.send",
                     &serde_json::json!({ "terminal": tid, "text": text }),
-                    SEND_RPC_TIMEOUT,
+                    self.send_timeout,
                 )?;
                 Ok(Some(res.to_string()))
             }
@@ -816,23 +829,114 @@ mod tests {
         assert!(terms.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rpc_fallback_policy_forbids_duplicate_fallback_for_send() {
-        assert_eq!(
-            rpc_fallback_policy(Some("send")),
-            RpcFallbackPolicy::NoDuplicateFallback
+    fn connected_runner_forbids_oneshot_send_fallback_on_rpc_timeout_but_allows_read_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-connect-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let _guard = DirGuard(dir.clone());
+
+        let send_fallback_marker = dir.join("oneshot-send-called");
+        let get_fallback_marker = dir.join("oneshot-get-called");
+        let fake_hc = dir.join("fake-hc.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, struct, sys
+
+send_marker = pathlib.Path({send_marker:?})
+get_marker = pathlib.Path({get_marker:?})
+args = sys.argv[1:]
+
+if args and args[0] == "connect":
+    hello = sys.stdin.buffer.readline()
+    if not hello:
+        sys.exit(0)
+    sys.stdout.buffer.write(b'{{"jsonrpc":"2.0","id":0,"result":{{"ok":true}}}}\n')
+    sys.stdout.buffer.flush()
+    while True:
+        hdr = sys.stdin.buffer.read(9)
+        if len(hdr) < 9:
+            break
+        channel, kind, length = struct.unpack("<IBI", hdr)
+        payload = sys.stdin.buffer.read(length)
+        if channel == 0 and kind == 0:
+            msg = json.loads(payload.decode())
+            mid = msg.get("id")
+            method = msg.get("method")
+            if method == "events.subscribe":
+                resp = json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"channel":1,"seq":1}}}}).encode()
+                sys.stdout.buffer.write(struct.pack("<IBI", 0, 0, len(resp)) + resp)
+                sys.stdout.buffer.flush()
+            elif method == "terminal.ls":
+                resp = json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"terminals":[]}}}}).encode()
+                sys.stdout.buffer.write(struct.pack("<IBI", 0, 0, len(resp)) + resp)
+                sys.stdout.buffer.flush()
+            elif method in ("terminal.send", "terminal.get"):
+                # Intentionally stall until client RPC timeout fires.
+                pass
+    sys.exit(0)
+
+if args and args[0] == "send":
+    send_marker.write_text("called")
+    print("{{}}")
+elif args and args[0] == "get":
+    get_marker.write_text("called")
+    print(json.dumps({{"address": args[1], "state": "live", "labels": {{}}}}))
+else:
+    print("{{}}")
+"#,
+            send_marker = send_fallback_marker.to_string_lossy(),
+            get_marker = get_fallback_marker.to_string_lossy(),
         );
-        assert_eq!(
-            rpc_fallback_policy(Some("ls")),
-            RpcFallbackPolicy::AllowOneShotFallback
+        std::fs::write(&fake_hc, script)?;
+        let mut perms = std::fs::metadata(&fake_hc)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hc, perms)?;
+
+        let runner = ConnectedHerdrRunner::with_timeouts(
+            fake_hc.to_string_lossy().into_owned(),
+            "herdr-app",
+            Duration::from_millis(200),
+            Duration::from_millis(200),
         );
-        assert_eq!(
-            rpc_fallback_policy(Some("get")),
-            RpcFallbackPolicy::AllowOneShotFallback
+
+        // 1. terminal.send timeout MUST return Unavailable and NEVER invoke one-shot `hc send`.
+        let send_res = runner.run_core(&["send".to_owned(), "t1".to_owned(), "wake".to_owned()]);
+        assert!(
+            matches!(send_res, Err(SessionHostError::Unavailable(_))),
+            "expected Unavailable on timed-out terminal.send, got {send_res:?}"
         );
-        assert_eq!(
-            rpc_fallback_policy(None),
-            RpcFallbackPolicy::AllowOneShotFallback
+        assert!(
+            !send_fallback_marker.exists(),
+            "timed-out terminal.send must never fall back to one-shot hc send"
         );
+
+        // 2. terminal.get timeout reconnects and falls back to one-shot `hc get` cleanly.
+        let get_res = runner.run_core(&["get".to_owned(), "t1".to_owned(), "--json".to_owned()])?;
+        assert!(
+            get_res.contains("\"t1\""),
+            "unexpected get output: {get_res}"
+        );
+        assert!(
+            get_fallback_marker.exists(),
+            "read-only get timeout should use one-shot fallback"
+        );
+        Ok(())
     }
 }

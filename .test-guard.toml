@@ -9,3 +9,32 @@ packs = ["ops-docker"]
 min_bool_fields = 3
 check_stringly_status = true
 strict_unit_dir = true
+
+[[rules]]
+id = "no-cmdline-grep-liveness"
+scope = "repo"
+paths = ["crates/fleet-cli/src/**/*.rs", "crates/fleet-adapters/src/**/*.rs"]
+pattern = '\b(?:ps\s+-e?o|pgrep|pkill)\b'
+message = "Never probe sandbox or child process liveness by grepping process command lines; use owner_pid or .sandbox-pid with kill -0."
+fix = "Use SandboxLivenessProbe with owner_pid or .sandbox-pid instead of ps/pgrep."
+
+[[rules]]
+id = "no-tail-exec-before-pid-cleanup"
+scope = "repo"
+paths = ["crates/fleet-adapters/src/sandbox.rs"]
+pattern = ';\s*exec\s+sh\s+-c\b'
+message = "Never tail-call `exec sh -c` in remote sandbox scripts; it bypasses `.sandbox-pid` cleanup."
+fix = "Run the wrapped command without `exec`, capture `rc=$?`, remove `.sandbox-pid`, and exit \"$rc\"."
+
+[[rules]]
+id = "no-raw-controlmaster-outside-transport"
+scope = "repo"
+paths = ["crates/**/*.rs"]
+exclude = [
+  "crates/fleet-adapters/src/transport.rs",
+  "crates/fleet-cli/src/env_cmd.rs",
+  "crates/fleet-job/src/source.rs",
+]
+pattern = 'ControlMaster=auto'
+message = "Do not hardcode ControlMaster=auto outside Transport; use Transport::Ssh or Transport::ssh_dedicated with explicit SshMuxMode."
+fix = "Construct SSH commands via fleet_adapters::transport::Transport instead of hand-coding ControlMaster options."

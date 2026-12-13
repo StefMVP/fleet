@@ -4,6 +4,12 @@ presets = ["self-hosted-actions", "testing-playbook", "rust-workspace", "sim-che
 [defaults]
 quiet_pass = true
 
+[check.cargo-lock-sync]
+tier = "pre-submit"
+inputs = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]
+run = "cargo metadata --locked --offline --format-version 1 >/dev/null"
+cost_hint_s = 1
+
 [check.rust-clippy]
 run = "cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo clippy --workspace --all-targets --no-default-features -- -D warnings"
 cost_hint_s = 25

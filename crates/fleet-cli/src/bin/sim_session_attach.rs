@@ -60,6 +60,8 @@ struct SimTerm {
     mount_delay: u32,
     /// When set, `herdr-app` ignores the initial label until cleared and re-applied.
     suppress_initial_mount: bool,
+    /// Whether `--no-notify` was passed on `hc run` (required for parented worker spawns).
+    no_notify_seen: bool,
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +124,7 @@ impl SimHerdrRunner {
                 screen: String::new(),
                 mount_delay: 0,
                 suppress_initial_mount: false,
+                no_notify_seen: true,
             },
         );
         w.tabs.insert(
@@ -151,6 +154,7 @@ impl SimHerdrRunner {
                     screen: String::new(),
                     mount_delay: 1,
                     suppress_initial_mount: false,
+                    no_notify_seen: true,
                 },
             );
         }
@@ -184,9 +188,23 @@ impl SimHerdrRunner {
                     screen: String::new(),
                     mount_delay: 1,
                     suppress_initial_mount: true,
+                    no_notify_seen: true,
                 },
             );
         }
+    }
+
+    fn parented_spawns_missing_no_notify(&self) -> Vec<String> {
+        self.world
+            .lock()
+            .map(|w| {
+                w.terminals
+                    .values()
+                    .filter(|t| t.parent.is_some() && !t.no_notify_seen)
+                    .map(|t| t.address.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn set_app_availability(&self, avail: SimAppAvailability) {
@@ -346,9 +364,14 @@ impl HerdrRunner for SimHerdrRunner {
                 let mut parent = None;
                 let mut labels = BTreeMap::new();
                 let mut cmd = Vec::new();
+                let mut no_notify_seen = false;
                 let mut i = 1;
                 while i < args.len() {
                     match args[i].as_str() {
+                        "--no-notify" => {
+                            no_notify_seen = true;
+                            i += 1;
+                        }
                         "--name" => {
                             name = args.get(i + 1).cloned().unwrap_or_default();
                             i += 2;
@@ -418,6 +441,7 @@ impl HerdrRunner for SimHerdrRunner {
                         screen,
                         mount_delay: 2,
                         suppress_initial_mount: false,
+                        no_notify_seen,
                     },
                 );
                 Ok(serde_json::json!({"address": addr}).to_string())
@@ -707,6 +731,18 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
         spawned_ids.push((info.id, label));
+    }
+
+    // Every parented worker spawn must suppress unsolicited herdr-core notes via --no-notify
+    // so transient startup auth flashes never spam the parent lead.
+    let missing_no_notify = runner.parented_spawns_missing_no_notify();
+    if !missing_no_notify.is_empty() {
+        emit(&serde_json::json!({
+            "event": "invariant",
+            "name": "parented_spawn_missing_no_notify",
+            "terminals": missing_no_notify,
+        }));
+        return ExitCode::from(1);
     }
 
     // Verify startup blocker fault (simulated Claude trust modal) MUST fail loudly and NEVER return Ready.

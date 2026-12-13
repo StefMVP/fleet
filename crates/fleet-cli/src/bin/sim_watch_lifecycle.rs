@@ -461,6 +461,90 @@ fn step_sim_tick(world: &mut SimWorld<'_>, tick: u32) -> Result<(), serde_json::
     Ok(())
 }
 
+fn verify_land_watch_dedups_delivered_signal(
+    world: &mut SimWorld<'_>,
+) -> Result<(), serde_json::Value> {
+    let session_id = world.sessions[0].clone();
+    let watch_id = "w-land-dedup-check";
+    let target_id = "9901";
+    let now_ms = world.clock.now_ms();
+    let Ok(rec) = WatchRecord::new(
+        watch_id,
+        WatchKind::Land,
+        target_id,
+        Some("/sim/repo".to_owned()),
+        &session_id,
+        WatchLimits::for_kind(WatchKind::Land),
+        now_ms,
+    ) else {
+        return Err(violation(
+            "dedup_watch_new_failed",
+            1000,
+            &serde_json::Value::Null,
+        ));
+    };
+    if world.engine.register(&mut world.store, rec).is_err() {
+        return Err(violation(
+            "dedup_watch_register_failed",
+            1000,
+            &serde_json::Value::Null,
+        ));
+    }
+    let event_id = format!("land:sim:{target_id}:landed");
+    if world
+        .store
+        .claim_signal_delivery(&session_id, &event_id, now_ms)
+        .is_err()
+        || world
+            .store
+            .mark_signal_delivered(&session_id, &event_id, now_ms + 10)
+            .is_err()
+    {
+        return Err(violation(
+            "dedup_signal_seed_failed",
+            1000,
+            &serde_json::Value::Null,
+        ));
+    }
+    let before_signals = world.host.delivered_signals().unwrap_or_default().len();
+    world.probe.set_truth(
+        watch_id,
+        TargetTruth::Succeeded {
+            at_ms: now_ms + 100,
+        },
+    );
+    world
+        .clock
+        .advance_ms(WatchKind::Land.poll_interval_ms() + 1_000);
+    if world.engine.poll_once(&mut world.store).is_err() {
+        return Err(violation(
+            "dedup_poll_failed",
+            1000,
+            &serde_json::Value::Null,
+        ));
+    }
+    let after_signals = world.host.delivered_signals().unwrap_or_default().len();
+    if after_signals != before_signals {
+        return Err(violation(
+            "duplicate_land_watch_wake",
+            1000,
+            &serde_json::json!({"before": before_signals, "after": after_signals}),
+        ));
+    }
+    let settled = world.store.get_watch(watch_id).ok().flatten();
+    if !matches!(
+        settled.as_ref().map(|w| (&w.state, &w.notice)),
+        Some((WatchState::Completed, WatchNotice::Delivered { .. }))
+    ) {
+        return Err(violation(
+            "dedup_land_watch_not_settled",
+            1000,
+            &serde_json::json!({"watch": settled.map(|w| w.state.as_str().to_owned())}),
+        ));
+    }
+    Ok(())
+}
+
 /// Finishes every still-running target and checks that each open watch converges.
 fn final_drain(world: &mut SimWorld<'_>) -> Result<serde_json::Value, serde_json::Value> {
     let ids: Vec<String> = world
@@ -504,6 +588,10 @@ fn final_drain(world: &mut SimWorld<'_>) -> Result<serde_json::Value, serde_json
             &serde_json::json!({"watch_id": open.id, "state": open.state}),
         ));
     }
+
+    // Verify terminal WatchKind::Land deduplicates when landd already delivered its wake signal.
+    verify_land_watch_dedups_delivered_signal(world)?;
+
     let signals = world.host.delivered_signals().unwrap_or_default();
     let (_, stalls, _) = count_wakes(&signals);
     let mut by_state: BTreeMap<&str, usize> = BTreeMap::new();
