@@ -363,6 +363,14 @@ fn build_env_exports(spec: &GitMirrorSpec, state_expr: &str) -> String {
         script,
         "export SCCACHE_DIR=\"${{SCCACHE_DIR:-{state_expr}/sccache}}\""
     );
+    let _ = writeln!(
+        script,
+        "export SCCACHE_CACHE_SIZE=\"${{SCCACHE_CACHE_SIZE:-20G}}\""
+    );
+    let _ = writeln!(
+        script,
+        "if [ -z \"${{RUSTC_WRAPPER+x}}\" ] && command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER=\"sccache\"; fi"
+    );
     let _ = writeln!(script, "mkdir -p \"$CARGO_TARGET_DIR\" \"$SCCACHE_DIR\"");
     let _ = writeln!(
         script,
@@ -490,7 +498,7 @@ pub fn build_remote_git_wrapper_command(
     );
     let _ = writeln!(
         script,
-        "if [ -f \"$WT/mise.toml\" ] && command -v mise >/dev/null 2>&1; then mise trust -y \"$WT/mise.toml\" >/dev/null 2>&1 || mise trust \"$WT/mise.toml\" >/dev/null 2>&1 || true; fi"
+        "if command -v mise >/dev/null 2>&1; then mise trust -y --all \"$WT\" >/dev/null 2>&1 || {{ [ -f \"$WT/mise.toml\" ] && mise trust -y \"$WT/mise.toml\" >/dev/null 2>&1; }} || true; fi"
     );
     let _ = writeln!(script, "flock -u 9");
     let _ = writeln!(script, "exec 9>&-");
@@ -770,6 +778,8 @@ mod tests {
         assert!(script.contains("$STATE/runs/wt.XXXXXX"));
         assert!(script.contains("CARGO_TARGET_DIR"));
         assert!(script.contains("SCCACHE_DIR"));
+        assert!(script.contains("SCCACHE_CACHE_SIZE"));
+        assert!(script.contains("RUSTC_WRAPPER=\"sccache\""));
         assert!(script.contains(&format!("LAND_HEAD_SHA={}", head_spec.head_sha)));
         assert!(script.contains(&format!("LAND_BASE_SHA={}", base_spec.head_sha)));
         for tool_dir in HOME_TOOL_DIRS {

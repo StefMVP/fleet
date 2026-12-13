@@ -129,6 +129,7 @@ fn collect_dirty_files(repo: &Path) -> Vec<String> {
 fn compute_tree_cache_key(
     repo: &Path,
     spec: &GateCheckSpec,
+    base: &str,
     tracked_files: &[String],
     dirty_files: &[String],
 ) -> Option<String> {
@@ -169,9 +170,62 @@ fn compute_tree_cache_key(
     };
     mix(spec.name.as_bytes());
     mix(spec.cwd.as_bytes());
-    mix(spec.run.as_bytes());
+    let effective_run = spec.run.replace("{base}", base);
+    mix(effective_run.as_bytes());
+    for (k, v) in &spec.env {
+        mix(k.as_bytes());
+        mix(v.as_bytes());
+    }
     mix(&out.stdout);
     Some(format!("{h1:016x}{h2:016x}"))
+}
+
+fn canonical_gate_repo_slug(repo: &Path) -> String {
+    if let Ok(lines) = git_lines(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) && let Some(raw) = lines.into_iter().next()
+    {
+        let common_dir = PathBuf::from(raw);
+        let common_name = common_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if common_name == ".git"
+            && let Some(name) = common_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            && !name.is_empty()
+        {
+            return name.to_owned();
+        }
+        if common_name == "mirror.git"
+            && let Some(parent) = common_dir.parent()
+        {
+            let parent_name = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if parent_name == ".land" {
+                if let Some(name) = parent
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    && !name.is_empty()
+                {
+                    return name.to_owned();
+                }
+            } else if !parent_name.is_empty() {
+                return parent_name.to_owned();
+            }
+        }
+    }
+    repo.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("repo")
+        .to_owned()
 }
 
 fn default_gate_cache_dir(repo: &Path, configured: Option<&str>) -> PathBuf {
@@ -184,7 +238,7 @@ fn default_gate_cache_dir(repo: &Path, configured: Option<&str>) -> PathBuf {
     {
         return PathBuf::from(env_dir);
     }
-    let repo_name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+    let repo_name = canonical_gate_repo_slug(repo);
     let base = std::env::var("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".cache")))
@@ -252,7 +306,7 @@ fn run_one_check(
     }
 
     let key_file = cache_dir.and_then(|dir| {
-        compute_tree_cache_key(repo, spec, tracked_files, dirty_files)
+        compute_tree_cache_key(repo, spec, base, tracked_files, dirty_files)
             .map(|k| dir.join(format!("{k}.ok")))
     });
     if let Some(ref kf) = key_file
@@ -857,4 +911,118 @@ pub(crate) fn cmd_gate_init(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn git_ok(dir: &Path, args: &[&str]) -> Result<()> {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_gate_repo_slug_resolves_worktrees_and_fleet_git_mirrors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("acme-app");
+        std::fs::create_dir_all(&repo)?;
+        std::fs::write(repo.join("README.md"), "hi\n")?;
+        git_ok(&repo, &["init", "-q"])?;
+        git_ok(&repo, &["add", "README.md"])?;
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        )?;
+
+        // Linked worktree under .worktrees/<branch> must map back to canonical repo name.
+        let linked_wt = repo.join(".worktrees/feature-abc");
+        let linked_wt_s = linked_wt.to_string_lossy().into_owned();
+        git_ok(
+            &repo,
+            &["worktree", "add", "--detach", &linked_wt_s, "HEAD"],
+        )?;
+        assert_eq!(canonical_gate_repo_slug(&linked_wt), "acme-app");
+
+        // Ephemeral worktree from `~/.cache/fleet-git/<slug>/mirror.git` must map back to `<slug>`.
+        let mirror_parent = dir.path().join("fleet-git/my-service");
+        let mirror = mirror_parent.join("mirror.git");
+        std::fs::create_dir_all(&mirror)?;
+        git_ok(&mirror, &["init", "--bare", "-q"])?;
+        let mirror_s = mirror.to_string_lossy().into_owned();
+        git_ok(&repo, &["push", "-q", &mirror_s, "HEAD:refs/heads/main"])?;
+        let run_wt = mirror_parent.join("runs/wt.abc123");
+        let run_wt_s = run_wt.to_string_lossy().into_owned();
+        git_ok(&mirror, &["worktree", "add", "--detach", &run_wt_s, "main"])?;
+        assert_eq!(canonical_gate_repo_slug(&run_wt), "my-service");
+        Ok(())
+    }
+
+    #[test]
+    fn tree_cache_key_incorporates_env_and_expanded_base() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("demo");
+        std::fs::create_dir_all(&repo)?;
+        std::fs::write(repo.join("a.py"), "x = 1\n")?;
+        git_ok(&repo, &["init", "-q"])?;
+        git_ok(&repo, &["add", "a.py"])?;
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        )?;
+        let tracked = vec!["a.py".to_owned()];
+        let mut spec = GateCheckSpec {
+            name: "lint".to_owned(),
+            tier: GateTier::Land,
+            cwd: ".".to_owned(),
+            inputs: vec!["a.py".to_owned()],
+            run: "check --base {base}".to_owned(),
+            autofix: None,
+            cache: GateCacheMode::TreeHash,
+            exclusive: false,
+            abort_on_fast_fail: false,
+            cost_hint_s: 1,
+            env: BTreeMap::new(),
+        };
+
+        let k1 = compute_tree_cache_key(&repo, &spec, "base-aaa", &tracked, &[]);
+        let k2 = compute_tree_cache_key(&repo, &spec, "base-bbb", &tracked, &[]);
+        assert!(k1.is_some());
+        assert_ne!(
+            k1, k2,
+            "different {{base}} values must not collide in cache"
+        );
+
+        spec.env.insert("STRICT".to_owned(), "1".to_owned());
+        let k3 = compute_tree_cache_key(&repo, &spec, "base-aaa", &tracked, &[]);
+        assert_ne!(
+            k1, k3,
+            "different spec.env values must not collide in cache"
+        );
+        Ok(())
+    }
 }
