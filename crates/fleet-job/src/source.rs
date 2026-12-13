@@ -331,6 +331,16 @@ pub fn sync_remote_git_mirror(
     if let Some(ref base) = spec.base_sha {
         refspecs.push(format!("{base}:refs/fleet/bases/{base}"));
     }
+    // Mirror `origin/main` (or the explicit base commit) into the remote bare mirror so remote
+    // checks invoking `git merge-base HEAD origin/main` or `--base origin/main` always resolve.
+    if let Some(origin_main) = spec
+        .base_sha
+        .clone()
+        .or_else(|| git_rev_parse(&spec.mirror_path, "refs/remotes/origin/main^{commit}").ok())
+        .or_else(|| git_rev_parse(&spec.mirror_path, "refs/heads/main^{commit}").ok())
+    {
+        refspecs.push(format!("{origin_main}:refs/remotes/origin/main"));
+    }
 
     let mut push_cmd = Command::new("git");
     push_cmd

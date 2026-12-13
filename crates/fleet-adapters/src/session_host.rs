@@ -700,6 +700,27 @@ impl SimSessionHost {
         Ok(())
     }
 
+    pub fn set_session_finished(
+        &self,
+        session_id: &str,
+        exit_code: Option<i32>,
+        reason: Option<&str>,
+    ) -> Result<(), SessionHostError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| SessionHostError::Unavailable("sim host lock poisoned".to_owned()))?;
+        let session = guard
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SessionHostError::NotFound(session_id.to_owned()))?;
+        session.liveness = SessionLiveness::Finished {
+            exit_code,
+            reason: reason.map(str::to_owned),
+        };
+        Ok(())
+    }
+
     pub fn set_session_screen(
         &self,
         session_id: &str,
@@ -740,6 +761,19 @@ impl SessionHost for SimSessionHost {
     }
 
     fn list_sessions(&self) -> Result<Vec<SessionInfo>, SessionHostError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| SessionHostError::Unavailable("sim host lock poisoned".to_owned()))?;
+        Ok(guard
+            .sessions
+            .values()
+            .filter(|s| s.is_live())
+            .cloned()
+            .collect())
+    }
+
+    fn list_all_sessions(&self) -> Result<Vec<SessionInfo>, SessionHostError> {
         let guard = self
             .state
             .lock()

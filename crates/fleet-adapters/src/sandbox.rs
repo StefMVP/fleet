@@ -207,7 +207,15 @@ impl SandboxProvider for LocalDirSandboxProvider {
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        let browser_argv = ["sh", "-c", BROWSER_ENV, "fleet-job"];
+        let pid_file = self.dir_for(name).join(".sandbox-pid");
+        let pid_file_str = pid_file.to_string_lossy().into_owned();
+        let wrapper = format!(
+            "printf '%s\\n' \"$$\" > {}; {} ; rc=$?; rm -f {}; exit \"$rc\"",
+            crate::transport::shell_quote(&pid_file_str),
+            "sh -c \"$0\" fleet-job \"$@\"",
+            crate::transport::shell_quote(&pid_file_str),
+        );
+        let browser_argv = ["sh", "-c", &wrapper, BROWSER_ENV];
         let profiled: Vec<_> = browser_argv.iter().chain(argv).copied().collect();
         let owned_argv = build_local_scoped_argv(cpus, &profiled, systemd_user_scope_available());
         let exec_argv: Vec<&str> = owned_argv.iter().map(String::as_str).collect();
@@ -234,21 +242,25 @@ impl SandboxProvider for LocalDirSandboxProvider {
 }
 
 /// Remote SSH directory sandbox provider (executes inside a private temp directory on a remote
-/// host over multiplexed `ControlMaster` SSH — replaces legacy `offload` SSH execution).
+/// host: fast control RPCs share a `ControlMaster` socket while long-running executions use a
+/// dedicated non-multiplexed SSH channel so `MaxSessions` is never exhausted).
 #[derive(Debug, Clone)]
 pub struct SshDirSandboxProvider {
     transport: Transport,
+    run_transport: Transport,
     remote_root: String,
 }
 
 impl SshDirSandboxProvider {
     pub fn new(host: impl Into<String>, control_dir: PathBuf) -> Self {
+        let host_str = host.into();
         Self {
             transport: Transport::Ssh {
-                host: host.into(),
+                host: host_str.clone(),
                 control_dir,
                 extra_opts: Vec::new(),
             },
+            run_transport: Transport::ssh_dedicated(host_str),
             remote_root: "$HOME/.local/state/fleet/sandboxes".to_owned(),
         }
     }
@@ -313,6 +325,8 @@ fi
 exec "$@"
 "#;
 
+const SSH_STDIN_SCRIPT_THRESHOLD_BYTES: usize = 16_384;
+
 fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
     let cmd_str = ["sh", "-c", BROWSER_ENV, "fleet-job"]
         .iter()
@@ -321,16 +335,22 @@ fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let timeout_secs = timeout.as_secs().max(1);
+    // Keep the outer shell alive (no tail-call `exec`) and record its PID in `.sandbox-pid` so
+    // zombie probes can verify exact process liveness via `kill -0` instead of cmdline grepping.
     format!(
-        "wd=\"{dir}/work\"; \
+        "printf '%s\\n' \"$$\" > \"{dir}/.sandbox-pid\"; \
+         wd=\"{dir}/work\"; \
          if [ -f \"{dir}/.sandbox-workdir\" ]; then wd=\"$(cat \"{dir}/.sandbox-workdir\")\"; fi; \
          case \"$wd\" in '~/'*) wd=\"$HOME/${{wd#\\~/}}\";; '~') wd=\"$HOME\";; esac; \
-         cd \"$wd\" || exit 2; \
+         cd \"$wd\" || {{ rm -f \"{dir}/.sandbox-pid\"; exit 2; }}; \
          if [ -x \"$HOME/.local/bin/fleet\" ]; then \
            FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
          else \
            {cmd_str}; \
-         fi"
+         fi; \
+         rc=$?; \
+         rm -f \"{dir}/.sandbox-pid\"; \
+         exit \"$rc\""
     )
 }
 
@@ -374,10 +394,16 @@ impl SandboxProvider for SshDirSandboxProvider {
     ) -> Result<CommandOutput, SandboxError> {
         let dir = self.remote_dir(name);
         let script = build_ssh_run_script(&dir, argv, timeout);
-        let mut out = self
-            .transport
-            .run(&["sh", "-c", &script], None, None, timeout)
-            .map_err(|e| SandboxError::Runtime(e.to_string()))?;
+        // Feed large scripts over stdin (`sh -s`) to avoid OS `E2BIG` ("Argument list too long").
+        let mut out = if script.len() > SSH_STDIN_SCRIPT_THRESHOLD_BYTES {
+            self.run_transport
+                .run(&["sh", "-s"], None, Some(script.as_bytes()), timeout)
+                .map_err(|e| SandboxError::Runtime(e.to_string()))?
+        } else {
+            self.run_transport
+                .run(&["sh", "-c", &script], None, None, timeout)
+                .map_err(|e| SandboxError::Runtime(e.to_string()))?
+        };
         extract_remote_metrics(&mut out);
         Ok(out)
     }
@@ -993,5 +1019,22 @@ mod tests {
         );
         let unscoped = build_local_scoped_argv(2, &["echo", "hi"], false);
         assert_eq!(unscoped, vec!["echo", "hi"]);
+    }
+
+    #[test]
+    fn ssh_run_script_records_and_cleans_sandbox_pid_without_tail_exec() {
+        let script = build_ssh_run_script("/tmp/sb", &["echo", "hi"], Duration::from_secs(60));
+        assert!(
+            script.contains("printf '%s\\n' \"$$\" > \"/tmp/sb/.sandbox-pid\""),
+            "expected .sandbox-pid recording in script: {script}"
+        );
+        assert!(
+            script.contains("rm -f \"/tmp/sb/.sandbox-pid\""),
+            "expected .sandbox-pid cleanup in script: {script}"
+        );
+        assert!(
+            !script.contains("exec sh -c"),
+            "script must not tail-call exec before .sandbox-pid cleanup: {script}"
+        );
     }
 }

@@ -24,7 +24,7 @@ use fleet_core::entitlement::{
 };
 use fleet_core::quota::AccountAvailability;
 use fleet_core::watch::{WatchKind, WatchLimits, WatchRecord};
-use fleet_dispatch::child_wake::ChildWakeWatcher;
+use fleet_dispatch::child_wake::{ChildWakeReason, ChildWakeWatcher};
 use fleet_dispatch::launch::{
     CoordinatedSpawnRequest, LaunchCoordinatorError, execute_spawn_with_fallback,
 };
@@ -790,6 +790,109 @@ fn main() -> ExitCode {
             "event": "invariant",
             "name": "deferred_watch_wake_did_not_deliver_on_recovery",
             "wakes": wakes.len(),
+        }));
+        return ExitCode::from(1);
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 7: ChildWakeWatcher suppresses transient startup Blocked flashes,
+    // wakes once on sustained Blocked, and wakes once on live->Finished exit.
+    // -------------------------------------------------------------------------
+    let host_child = SimSessionHost::new();
+    let Ok(s7_lead) = host_child.create_session(&CreateSessionRequest {
+        label: "s7-lead".to_owned(),
+        cwd: PathBuf::from("/sim/repo"),
+        workspace_hint: Some("sp-s7".to_owned()),
+        parent_session: None,
+        command: vec!["claude".to_owned()],
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    }) else {
+        emit(&serde_json::json!({"event": "invariant", "name": "s7_lead_create_failed"}));
+        return ExitCode::from(1);
+    };
+    let Ok(s7_worker) = host_child.create_session(&CreateSessionRequest {
+        label: "s7-worker".to_owned(),
+        cwd: PathBuf::from("/sim/repo"),
+        workspace_hint: Some("sp-s7".to_owned()),
+        parent_session: Some(s7_lead.id.clone()),
+        command: vec!["agy".to_owned()],
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    }) else {
+        emit(&serde_json::json!({"event": "invariant", "name": "s7_worker_create_failed"}));
+        return ExitCode::from(1);
+    };
+    let _ = host_child.set_session_state(&s7_lead.id, AgentStatus::Idle, Some(1));
+    let _ = host_child.set_session_state(&s7_worker.id, AgentStatus::Blocked, Some(0));
+
+    let mut s7_watcher = ChildWakeWatcher::with_windows(45_000, 15_000, 5_000);
+    let flash_ms = i64::try_from(500 + rng.next_usize(10_000)).unwrap_or(1_000);
+    let _ = s7_watcher.poll_once(&host_child, 1_000);
+    let early = s7_watcher
+        .poll_once(&host_child, 1_000 + flash_ms)
+        .unwrap_or_default();
+    if !early.is_empty()
+        || !host_child
+            .delivered_signals()
+            .unwrap_or_default()
+            .is_empty()
+    {
+        emit(&serde_json::json!({
+            "event": "invariant",
+            "name": "transient_blocked_woke_parent",
+            "flash_ms": flash_ms,
+        }));
+        return ExitCode::from(1);
+    }
+    // Worker recovers from startup auth flash -> must stay silent forever.
+    let _ = host_child.set_session_state(&s7_worker.id, AgentStatus::Working, Some(0));
+    let _ = s7_watcher.poll_once(&host_child, 1_500 + flash_ms);
+    let _ = s7_watcher.poll_once(&host_child, 40_000);
+    if !host_child
+        .delivered_signals()
+        .unwrap_or_default()
+        .is_empty()
+    {
+        emit(&serde_json::json!({
+            "event": "invariant",
+            "name": "recovered_blocked_woke_parent",
+        }));
+        return ExitCode::from(1);
+    }
+
+    // Real sustained block -> wakes exactly once after 15s.
+    let _ = host_child.set_session_state(&s7_worker.id, AgentStatus::Blocked, Some(1));
+    let _ = s7_watcher.poll_once(&host_child, 50_000);
+    let blocked_wakes = s7_watcher
+        .poll_once(&host_child, 65_000)
+        .unwrap_or_default();
+    if blocked_wakes.len() != 1
+        || blocked_wakes[0].reason != ChildWakeReason::SustainedBlocked
+        || host_child.delivered_signals().unwrap_or_default().len() != 1
+    {
+        emit(&serde_json::json!({
+            "event": "invariant",
+            "name": "sustained_blocked_did_not_wake_once",
+            "count": blocked_wakes.len(),
+        }));
+        return ExitCode::from(1);
+    }
+
+    // Worker crashes unexpectedly -> wakes once after exit grace.
+    let _ = host_child.set_session_finished(&s7_worker.id, Some(1), Some("exited"));
+    let _ = s7_watcher.poll_once(&host_child, 70_000);
+    let exit_wakes = s7_watcher
+        .poll_once(&host_child, 75_000)
+        .unwrap_or_default();
+    if exit_wakes.len() != 1
+        || exit_wakes[0].reason != ChildWakeReason::ExitedWithoutReport
+        || host_child.delivered_signals().unwrap_or_default().len() != 2
+    {
+        emit(&serde_json::json!({
+            "event": "invariant",
+            "name": "unreported_exit_did_not_wake_once",
+            "count": exit_wakes.len(),
         }));
         return ExitCode::from(1);
     }

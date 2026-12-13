@@ -218,13 +218,13 @@ impl JobRecord {
             JobState::Finished => {
                 self.finished_at_ms = Some(now_ms);
             }
-            JobState::Orphaned => {
+            JobState::Orphaned | JobState::Dropped => {
                 self.finished_at_ms = Some(now_ms);
                 if let Some(reason) = proof.map(str::trim).filter(|s| !s.is_empty()) {
                     self.note = Some(reason.to_owned());
                 }
             }
-            JobState::Running | JobState::Blocked | JobState::Dropped => {}
+            JobState::Running | JobState::Blocked => {}
         }
         self.state = target;
         self.updated_at_ms = now_ms;

@@ -199,6 +199,7 @@ fn inject_and_recover_crash(
         updated_at_ms: clock.now_ms(),
         trace_id: None,
         rev: None,
+        owner_pid: None,
     });
     if engine.recover_interrupted(store).is_err() {
         return Err("recovery_error");

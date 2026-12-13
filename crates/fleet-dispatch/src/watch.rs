@@ -38,7 +38,11 @@ pub enum WatchProbeResult {
     Failed {
         detail: Option<String>,
     },
+    /// Transient probe failure (network blip, locked DB); watch retries on next poll.
     ProbeError(String),
+    /// Permanent misconfiguration or missing target (e.g. missing `.land/config.json`);
+    /// fails the watch immediately instead of polling every 5s until expiry.
+    PermanentError(String),
 }
 
 pub trait WatchProbe: Send + Sync + std::fmt::Debug {
@@ -181,15 +185,37 @@ pub fn parse_gh_run_json(raw: &str) -> WatchProbeResult {
     }
 }
 
+fn is_permanent_land_probe_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("cannot read")
+        || lower.contains(".land/config.json")
+        || lower.contains("no such submission")
+        || lower.contains("submission not found")
+        || lower.contains("not found:")
+}
+
 fn probe_land(watch: &WatchRecord) -> WatchProbeResult {
     let cwd = watch.repo.as_deref().map(Path::new).filter(|p| p.is_dir());
+    if let Some(repo) = watch.repo.as_deref() {
+        let repo_path = Path::new(repo);
+        if !repo_path.is_absolute() || !repo_path.is_dir() {
+            return WatchProbeResult::PermanentError(format!(
+                "invalid land watch repo path '{repo}' (must be an existing absolute directory)"
+            ));
+        }
+    }
     let args = ["land", "status", watch.target.as_str(), "--json"];
     let out = match Transport::Local.run(&args, cwd, None, Duration::from_secs(10)) {
         Ok(out) => out,
         Err(err) => return WatchProbeResult::ProbeError(err.to_string()),
     };
     if out.code != 0 {
-        return WatchProbeResult::ProbeError(out.stderr.trim().to_owned());
+        let msg = out.stderr.trim().to_owned();
+        return if is_permanent_land_probe_error(&msg) {
+            WatchProbeResult::PermanentError(msg)
+        } else {
+            WatchProbeResult::ProbeError(msg)
+        };
     }
     parse_land_status_json(&out.stdout)
 }
@@ -326,6 +352,11 @@ impl<'a> WatchEngine<'a> {
                 watch.detail = Some(format!("probe error: {err}"));
                 Ok(())
             }
+            WatchProbeResult::PermanentError(err) => watch.transition(
+                WatchState::Failed,
+                Some(format!("probe error: {err}")),
+                now_ms,
+            ),
         }
     }
 
@@ -363,11 +394,22 @@ impl<'a> WatchEngine<'a> {
                 // Once the session recovers and `fleet.error` clears, the pending notice delivers automatically.
                 continue;
             }
-            let outcome = match self.host.send_signal(&owed.session_id, &owed.wake_signal()) {
-                Ok(()) => NoticeOutcome::Delivered,
-                Err(SessionHostError::NotFound(_)) => NoticeOutcome::SessionGone,
-                // Host unreachable: the notice stays pending and retries next tick.
-                Err(_) => continue,
+            // `landd` already sends a deduplicated wake via `fleet signal --event-id land:...`.
+            // If that wake already succeeded, settle this terminal `land` watch without a duplicate wake.
+            let already_notified_by_land = owed.kind == WatchKind::Land
+                && owed.state.is_terminal()
+                && store
+                    .has_delivered_land_signal(&owed.session_id, &owed.target)
+                    .unwrap_or(false);
+            let outcome = if already_notified_by_land {
+                NoticeOutcome::Delivered
+            } else {
+                match self.host.send_signal(&owed.session_id, &owed.wake_signal()) {
+                    Ok(()) => NoticeOutcome::Delivered,
+                    Err(SessionHostError::NotFound(_)) => NoticeOutcome::SessionGone,
+                    // Host unreachable: the notice stays pending and retries next tick.
+                    Err(_) => continue,
+                }
             };
             let mut settled = owed.clone();
             settled.settle_notice(outcome, now_ms)?;
@@ -777,6 +819,83 @@ mod tests {
                 detail: Some(detail),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_probe_error_fails_watch_immediately_without_stalling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+        let host = SimSessionHost::new();
+        let sess = sim_session(&host)?;
+        let clock = SimClock::new(1_000);
+        let probe = ScriptedProbe::new(WatchProbeResult::PermanentError(
+            "land watch missing valid absolute repo path".to_owned(),
+        ));
+        let mut engine = WatchEngine::new(&probe, &host, &clock);
+        engine.register(
+            &mut store,
+            WatchRecord::new(
+                "w-perm",
+                WatchKind::Land,
+                "42",
+                Some(".".to_owned()),
+                &sess,
+                WatchLimits::for_kind(WatchKind::Land),
+                clock.now_ms(),
+            )?,
+        )?;
+
+        clock.advance_ms(6_000);
+        let events = engine.poll_once(&mut store)?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, WatchState::Failed);
+        assert!(matches!(events[0].notice, WatchNotice::Delivered { .. }));
+        assert!(events[0].label_cleared);
+        let stored = store.get_watch("w-perm")?.ok_or("missing w-perm")?;
+        assert_eq!(stored.state, WatchState::Failed);
+        assert_eq!(host.delivered_signals()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn land_watch_skips_duplicate_wake_when_land_signal_already_delivered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+        let host = SimSessionHost::new();
+        let sess = sim_session(&host)?;
+        let clock = SimClock::new(1_000);
+        let probe = ScriptedProbe::new(WatchProbeResult::Completed {
+            detail: Some("landed".to_owned()),
+        });
+        let mut engine = WatchEngine::new(&probe, &host, &clock);
+        engine.register(
+            &mut store,
+            WatchRecord::new(
+                "w-land-dedup",
+                WatchKind::Land,
+                "77",
+                Some("/repo".to_owned()),
+                &sess,
+                WatchLimits::for_kind(WatchKind::Land),
+                clock.now_ms(),
+            )?,
+        )?;
+
+        // Simulate land notifier already delivering `land:demo:77:merged`.
+        let claim = store.claim_signal_delivery(&sess, "land:demo:77:merged", 2_000)?;
+        assert_eq!(claim, fleet_store::SignalClaimOutcome::Claimed);
+        store.mark_signal_delivered(&sess, "land:demo:77:merged", 2_100)?;
+
+        clock.advance_ms(6_000);
+        let events = engine.poll_once(&mut store)?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, WatchState::Completed);
+        assert!(matches!(events[0].notice, WatchNotice::Delivered { .. }));
+        assert!(events[0].label_cleared);
+        // Zero duplicate wake signals sent by WatchEngine.
+        assert_eq!(host.delivered_signals()?.len(), 0);
+        assert_eq!(host.session_label(&sess, WAIT_LABEL_KEY)?, None);
         Ok(())
     }
 }

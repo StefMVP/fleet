@@ -1157,6 +1157,9 @@ impl<R: HerdrRunner> SessionHost for HerdrSessionHost<R> {
             args.push("--parent".to_owned());
             args.push(parent.clone());
             args.push("--outlive-parent".to_owned());
+            // Suppress un-debounced unsolicited parent notes; ChildWakeWatcher
+            // owns debounced done/blocked/exit wakeups for spawned workers.
+            args.push("--no-notify".to_owned());
         } else {
             args.push("--no-parent".to_owned());
         }
@@ -1358,6 +1361,7 @@ mod tests {
         rm_calls: Vec<String>,
         kill_calls: Vec<String>,
         send_calls: Vec<Vec<String>>,
+        last_run_args: Vec<String>,
         last_run_cmd: Vec<String>,
         app_mode: AppMode,
         next_spawn_screen: Option<String>,
@@ -1603,6 +1607,7 @@ mod tests {
                         }
                     }
                     let agent = cmd.first().cloned().unwrap_or_else(|| "sh".to_owned());
+                    st.last_run_args = args.to_vec();
                     st.last_run_cmd = cmd;
                     let maybe_sp = labels.get("herdr.space").cloned();
                     let screen = st.next_spawn_screen.take().unwrap_or_default();
@@ -2156,6 +2161,82 @@ mod tests {
         assert!(args[2].starts_with("[fleet-signal] "));
         assert!(args[2].contains("\"event_id\":\"land:58:done\""));
         assert!(!args.iter().any(|a| a == "--force" || a == "--if"));
+        Ok(())
+    }
+
+    #[test]
+    fn create_session_passes_no_notify_only_for_parented_spawns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runner = std::sync::Arc::new(SimHerdrRunner::new());
+        let host = HerdrSessionHost::with_runner(
+            std::sync::Arc::clone(&runner),
+            BTreeSet::from(["sp-bot".to_owned()]),
+        );
+
+        let _child = host.create_session(&CreateSessionRequest {
+            label: "worker-child".to_owned(),
+            cwd: PathBuf::from("/work/fleet"),
+            workspace_hint: Some("sp-fleet".to_owned()),
+            parent_session: Some("t1".to_owned()),
+            command: vec!["claude".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        })?;
+        {
+            let st = runner
+                .state
+                .lock()
+                .map_err(|_| "sim lock poisoned".to_owned())?;
+            let before_sep: Vec<&str> = st
+                .last_run_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .map(String::as_str)
+                .collect();
+            assert!(
+                before_sep.contains(&"--parent") && before_sep.contains(&"t1"),
+                "expected --parent t1 in {before_sep:?}"
+            );
+            assert!(
+                before_sep.contains(&"--outlive-parent"),
+                "expected --outlive-parent in {before_sep:?}"
+            );
+            assert!(
+                before_sep.contains(&"--no-notify"),
+                "expected --no-notify on parented spawn: {before_sep:?}"
+            );
+            assert!(!before_sep.contains(&"--no-parent"));
+        }
+
+        let _standalone = host.create_session(&CreateSessionRequest {
+            label: "standalone".to_owned(),
+            cwd: PathBuf::from("/work/fleet"),
+            workspace_hint: Some("sp-fleet".to_owned()),
+            parent_session: None,
+            command: vec!["claude".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        })?;
+        {
+            let st = runner
+                .state
+                .lock()
+                .map_err(|_| "sim lock poisoned".to_owned())?;
+            let before_sep: Vec<&str> = st
+                .last_run_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .map(String::as_str)
+                .collect();
+            assert!(
+                before_sep.contains(&"--no-parent"),
+                "expected --no-parent on standalone spawn: {before_sep:?}"
+            );
+            assert!(
+                !before_sep.contains(&"--no-notify"),
+                "standalone spawn should not pass --no-notify: {before_sep:?}"
+            );
+        }
         Ok(())
     }
 }

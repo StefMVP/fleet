@@ -23,6 +23,25 @@ pub const FRAME_FOCUS: u8 = 4;
 const HEADER_LEN: usize = 9;
 const INITIAL_EVENT_CREDIT: u32 = 1 << 20;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter timeout for `terminal.send` so a human draft (`draft_wait = 300s`) never freezes
+/// `fleet serve`'s single-threaded poll loop.
+const SEND_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcFallbackPolicy {
+    /// Safe to retry via one-shot `hc` subprocess (read-only or idempotent control RPCs).
+    AllowOneShotFallback,
+    /// Never spawn a blocking one-shot `hc send` after an ambiguous RPC timeout/disconnect:
+    /// doing so can stall `fleet serve` for `draft_wait` seconds and deliver duplicate wakes.
+    NoDuplicateFallback,
+}
+
+fn rpc_fallback_policy(cmd: Option<&str>) -> RpcFallbackPolicy {
+    match cmd {
+        Some("send") => RpcFallbackPolicy::NoDuplicateFallback,
+        _ => RpcFallbackPolicy::AllowOneShotFallback,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -613,7 +632,7 @@ impl ConnectedHerdrRunner {
                 let res = self.conn.call_rpc(
                     "terminal.send",
                     &serde_json::json!({ "terminal": tid, "text": text }),
-                    DEFAULT_RPC_TIMEOUT,
+                    SEND_RPC_TIMEOUT,
                 )?;
                 Ok(Some(res.to_string()))
             }
@@ -708,9 +727,12 @@ impl HerdrRunner for ConnectedHerdrRunner {
                 Err(SessionHostError::NotFound(msg)) => {
                     return Err(SessionHostError::NotFound(msg));
                 }
-                Err(_) => {
-                    // Connection dropped or RPC rejected; fall back cleanly to one-shot hc.
+                Err(err) => {
                     self.conn.disconnect();
+                    match rpc_fallback_policy(args.first().map(String::as_str)) {
+                        RpcFallbackPolicy::NoDuplicateFallback => return Err(err),
+                        RpcFallbackPolicy::AllowOneShotFallback => {}
+                    }
                 }
             }
         }
@@ -792,5 +814,25 @@ mod tests {
             })
         ));
         assert!(terms.is_empty());
+    }
+
+    #[test]
+    fn rpc_fallback_policy_forbids_duplicate_fallback_for_send() {
+        assert_eq!(
+            rpc_fallback_policy(Some("send")),
+            RpcFallbackPolicy::NoDuplicateFallback
+        );
+        assert_eq!(
+            rpc_fallback_policy(Some("ls")),
+            RpcFallbackPolicy::AllowOneShotFallback
+        );
+        assert_eq!(
+            rpc_fallback_policy(Some("get")),
+            RpcFallbackPolicy::AllowOneShotFallback
+        );
+        assert_eq!(
+            rpc_fallback_policy(None),
+            RpcFallbackPolicy::AllowOneShotFallback
+        );
     }
 }

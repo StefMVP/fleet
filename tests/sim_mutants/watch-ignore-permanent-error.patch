@@ -1,0 +1,18 @@
+diff --git a/crates/fleet-dispatch/src/watch.rs b/crates/fleet-dispatch/src/watch.rs
+--- a/crates/fleet-dispatch/src/watch.rs
++++ b/crates/fleet-dispatch/src/watch.rs
+@@ -352,10 +352,9 @@ impl<'a> WatchEngine<'a> {
+                 watch.detail = Some(format!("probe error: {err}"));
+                 Ok(())
+             }
+-            WatchProbeResult::PermanentError(err) => watch.transition(
+-                WatchState::Failed,
+-                Some(format!("probe error: {err}")),
+-                now_ms,
+-            ),
++            WatchProbeResult::PermanentError(err) => {
++                watch.detail = Some(format!("probe error: {err}"));
++                Ok(())
++            }
+         }
+     }

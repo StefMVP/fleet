@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS sandbox_tasks (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     trace_id TEXT,
-    rev TEXT
+    rev TEXT,
+    owner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_state ON sandbox_tasks (state, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_sandbox_tasks_repo_check
@@ -149,6 +150,7 @@ CREATE TABLE IF NOT EXISTS signal_deliveries (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     error TEXT,
+    owner_pid INTEGER,
     PRIMARY KEY (session_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_signal_deliveries_updated ON signal_deliveries (updated_at_ms);
@@ -505,8 +507,8 @@ impl FleetStore {
                 id, repo, check_name, command_json, cpus, memory_mb,
                 state, backend, sandbox_name, attempt, exit_code,
                 stdout, stderr, stdout_blob, stderr_blob,
-                created_at_ms, updated_at_ms, trace_id, rev
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                created_at_ms, updated_at_ms, trace_id, rev, owner_pid
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 task.id,
                 task.repo,
@@ -527,6 +529,7 @@ impl FleetStore {
                 task.updated_at_ms,
                 task.trace_id,
                 task.rev,
+                task.owner_pid.map(i64::from),
             ],
         )?;
         Ok(())
@@ -637,8 +640,8 @@ impl FleetStore {
                     id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code,
                     stdout, stderr, stdout_blob, stderr_blob,
-                    created_at_ms, updated_at_ms, trace_id, rev
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    created_at_ms, updated_at_ms, trace_id, rev, owner_pid
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     task.id,
                     task.repo,
@@ -659,6 +662,7 @@ impl FleetStore {
                     task.updated_at_ms,
                     task.trace_id,
                     task.rev,
+                    task.owner_pid.map(i64::from),
                 ],
             )?;
             tx.commit()?;
@@ -672,13 +676,14 @@ impl FleetStore {
             .query_row(
                 "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                         state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                        created_at_ms, updated_at_ms, trace_id, rev, stdout_blob, stderr_blob
+                        created_at_ms, updated_at_ms, trace_id, rev, owner_pid,
+                        stdout_blob, stderr_blob
                  FROM sandbox_tasks WHERE id = ?1",
                 params![id],
                 |row| {
                     let parsed = row_to_sandbox_task(row)?;
-                    let stdout_blob: Option<String> = row.get(17)?;
-                    let stderr_blob: Option<String> = row.get(18)?;
+                    let stdout_blob: Option<String> = row.get(18)?;
+                    let stderr_blob: Option<String> = row.get(19)?;
                     Ok((parsed, stdout_blob, stderr_blob))
                 },
             )
@@ -696,13 +701,14 @@ impl FleetStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code, stdout, stderr,
-                    created_at_ms, updated_at_ms, trace_id, rev, stdout_blob, stderr_blob
+                    created_at_ms, updated_at_ms, trace_id, rev, owner_pid,
+                    stdout_blob, stderr_blob
              FROM sandbox_tasks ORDER BY created_at_ms ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let parsed = row_to_sandbox_task(row)?;
-            let stdout_blob: Option<String> = row.get(17)?;
-            let stderr_blob: Option<String> = row.get(18)?;
+            let stdout_blob: Option<String> = row.get(18)?;
+            let stderr_blob: Option<String> = row.get(19)?;
             Ok((parsed, stdout_blob, stderr_blob))
         })?;
         let mut out = Vec::new();
@@ -733,7 +739,7 @@ impl FleetStore {
             let mut stmt = self.conn.prepare(
                 "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                         state, backend, sandbox_name, attempt, exit_code, NULL, NULL,
-                        created_at_ms, updated_at_ms, trace_id, rev
+                        created_at_ms, updated_at_ms, trace_id, rev, owner_pid
                  FROM sandbox_tasks
                  WHERE state NOT IN ('queued', 'starting', 'running', 'stopping')
                  ORDER BY created_at_ms DESC
@@ -762,7 +768,7 @@ impl FleetStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code, NULL, NULL,
-                    created_at_ms, updated_at_ms, trace_id, rev
+                    created_at_ms, updated_at_ms, trace_id, rev, owner_pid
              FROM sandbox_tasks
              WHERE state IN ('queued', 'starting', 'running', 'stopping')
              ORDER BY created_at_ms ASC",
@@ -780,7 +786,7 @@ impl FleetStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, repo, check_name, command_json, cpus, memory_mb,
                     state, backend, sandbox_name, attempt, exit_code, NULL, NULL,
-                    created_at_ms, updated_at_ms, trace_id, rev
+                    created_at_ms, updated_at_ms, trace_id, rev, owner_pid
              FROM sandbox_tasks ORDER BY created_at_ms ASC",
         )?;
         let rows = stmt.query_map([], row_to_sandbox_task)?;
@@ -839,8 +845,9 @@ impl FleetStore {
             "UPDATE sandbox_tasks
              SET state = ?1, backend = ?2, sandbox_name = ?3, attempt = ?4,
                  exit_code = ?5, stdout = ?6, stderr = ?7,
-                 stdout_blob = ?8, stderr_blob = ?9, updated_at_ms = ?10
-             WHERE id = ?11",
+                 stdout_blob = ?8, stderr_blob = ?9, updated_at_ms = ?10,
+                 owner_pid = COALESCE(?11, owner_pid)
+             WHERE id = ?12",
             params![
                 sandbox_task_state_to_str(task.state),
                 task.backend,
@@ -852,10 +859,27 @@ impl FleetStore {
                 stdout_blob,
                 stderr_blob,
                 task.updated_at_ms,
+                task.owner_pid.map(i64::from),
                 task.id,
             ],
         )?;
         Ok(())
+    }
+
+    /// Refreshes `updated_at_ms` for an active (`starting` or `running`) sandbox task so
+    /// watches observe continuous progress while the owning process is alive.
+    pub fn heartbeat_sandbox_task(
+        &mut self,
+        task_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE sandbox_tasks
+             SET updated_at_ms = ?1
+             WHERE id = ?2 AND state IN ('starting', 'running')",
+            params![now_ms, task_id],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn transition_job(
@@ -1523,18 +1547,21 @@ impl FleetStore {
 
     /// Atomically claims `(session_id, event_id)` as `InFlight` before calling
     /// `SessionHost::send_signal`, pruning entries older than `SIGNAL_RETENTION_MS`.
+    /// Immediately reclaims any prior `InFlight` claim whose recorded `owner_pid` is dead.
     pub fn claim_signal_delivery(
         &mut self,
         session_id: &str,
         event_id: &str,
         now_ms: i64,
     ) -> Result<SignalClaimOutcome, StoreError> {
-        self.claim_signal_delivery_with_windows(
+        self.claim_signal_delivery_with_owner(
             session_id,
             event_id,
             now_ms,
+            Some(std::process::id()),
             SIGNAL_IN_FLIGHT_STALE_MS,
             SIGNAL_RETENTION_MS,
+            is_local_pid_alive,
         )
     }
 
@@ -1547,6 +1574,33 @@ impl FleetStore {
         stale_in_flight_ms: i64,
         retention_ms: i64,
     ) -> Result<SignalClaimOutcome, StoreError> {
+        self.claim_signal_delivery_with_owner(
+            session_id,
+            event_id,
+            now_ms,
+            Some(std::process::id()),
+            stale_in_flight_ms,
+            retention_ms,
+            is_local_pid_alive,
+        )
+    }
+
+    /// Full explicit-ownership claim method with injected `is_pid_alive` seam so both live
+    /// restarts and hermetic simulations reclaim crashed `InFlight` senders immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_signal_delivery_with_owner<F>(
+        &mut self,
+        session_id: &str,
+        event_id: &str,
+        now_ms: i64,
+        owner_pid: Option<u32>,
+        stale_in_flight_ms: i64,
+        retention_ms: i64,
+        is_pid_alive: F,
+    ) -> Result<SignalClaimOutcome, StoreError>
+    where
+        F: Fn(u32) -> bool,
+    {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1556,13 +1610,13 @@ impl FleetStore {
             params![prune_cutoff],
         )?;
 
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<(String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT state, updated_at_ms
+                "SELECT state, updated_at_ms, owner_pid
                  FROM signal_deliveries
                  WHERE session_id = ?1 AND event_id = ?2",
                 params![session_id, event_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
 
@@ -1570,28 +1624,32 @@ impl FleetStore {
             None => {
                 tx.execute(
                     "INSERT INTO signal_deliveries
-                        (session_id, event_id, state, created_at_ms, updated_at_ms, error)
-                     VALUES (?1, ?2, ?3, ?4, ?4, NULL)",
+                        (session_id, event_id, state, created_at_ms, updated_at_ms, error, owner_pid)
+                     VALUES (?1, ?2, ?3, ?4, ?4, NULL, ?5)",
                     params![
                         session_id,
                         event_id,
                         SignalDeliveryState::InFlight.as_str(),
                         now_ms,
+                        owner_pid.map(i64::from),
                     ],
                 )?;
                 SignalClaimOutcome::Claimed
             }
-            Some((state_raw, updated_at_ms)) => {
+            Some((state_raw, updated_at_ms, prior_pid_raw)) => {
                 let existing_state = state_raw
                     .parse::<SignalDeliveryState>()
                     .map_err(StoreError::CorruptState)?;
+                let prior_pid = prior_pid_raw.and_then(|v| u32::try_from(v).ok());
+                let prior_owner_dead = prior_pid.is_some_and(|pid| !is_pid_alive(pid));
                 match existing_state {
                     SignalDeliveryState::Delivered => SignalClaimOutcome::DuplicateSuppressed {
                         existing_state: SignalDeliveryState::Delivered,
                         claimed_at_ms: updated_at_ms,
                     },
                     SignalDeliveryState::InFlight
-                        if now_ms.saturating_sub(updated_at_ms) < stale_in_flight_ms =>
+                        if !prior_owner_dead
+                            && now_ms.saturating_sub(updated_at_ms) < stale_in_flight_ms =>
                     {
                         SignalClaimOutcome::DuplicateSuppressed {
                             existing_state: SignalDeliveryState::InFlight,
@@ -1601,11 +1659,12 @@ impl FleetStore {
                     SignalDeliveryState::InFlight | SignalDeliveryState::Failed => {
                         tx.execute(
                             "UPDATE signal_deliveries
-                             SET state = ?1, updated_at_ms = ?2, error = NULL
-                             WHERE session_id = ?3 AND event_id = ?4",
+                             SET state = ?1, updated_at_ms = ?2, error = NULL, owner_pid = ?3
+                             WHERE session_id = ?4 AND event_id = ?5",
                             params![
                                 SignalDeliveryState::InFlight.as_str(),
                                 now_ms,
+                                owner_pid.map(i64::from),
                                 session_id,
                                 event_id,
                             ],
@@ -1617,6 +1676,32 @@ impl FleetStore {
         };
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// Returns `true` when `landd` already delivered a wake signal for `submission_id` to
+    /// `session_id` (matching `land:<scope>:<submission_id>:<status>`). Used by `WatchEngine`
+    /// to avoid double-waking a session that also registered a `land` watch.
+    pub fn has_delivered_land_signal(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+    ) -> Result<bool, StoreError> {
+        let trimmed = submission_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let pattern = format!("land:%:{trimmed}:%");
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM signal_deliveries
+                 WHERE session_id = ?1 AND state = ?2 AND event_id LIKE ?3
+                 LIMIT 1",
+                params![session_id, SignalDeliveryState::Delivered.as_str(), pattern],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Marks a previously claimed `(session_id, event_id)` delivery as `Delivered`.
@@ -1814,6 +1899,8 @@ pub struct SandboxTaskRecord {
     pub trace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
 }
 
 const fn sandbox_task_state_to_str(state: SandboxTaskState) -> &'static str {
@@ -1871,6 +1958,9 @@ fn row_to_sandbox_task(
             updated_at_ms: row.get(14)?,
             trace_id: row.get(15)?,
             rev: row.get(16)?,
+            owner_pid: row
+                .get::<_, Option<i64>>(17)?
+                .and_then(|v| u32::try_from(v).ok()),
         })
     })();
     Ok(parsed)
@@ -1953,6 +2043,15 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     }
     if !has_column(conn, "sandbox_tasks", "stderr_blob")? {
         conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN stderr_blob TEXT", [])?;
+    }
+    if !has_column(conn, "sandbox_tasks", "owner_pid")? {
+        conn.execute("ALTER TABLE sandbox_tasks ADD COLUMN owner_pid INTEGER", [])?;
+    }
+    if !has_column(conn, "signal_deliveries", "owner_pid")? {
+        conn.execute(
+            "ALTER TABLE signal_deliveries ADD COLUMN owner_pid INTEGER",
+            [],
+        )?;
     }
     if !has_column(conn, "check_cache", "stdout_blob")? {
         conn.execute("ALTER TABLE check_cache ADD COLUMN stdout_blob TEXT", [])?;
@@ -2308,6 +2407,7 @@ mod tests {
                         updated_at_ms: 1_000,
                         trace_id: None,
                         rev: None,
+                        owner_pid: None,
                     };
                     let req = PlacementRequest {
                         cpus: 2,
@@ -2445,6 +2545,7 @@ mod tests {
             updated_at_ms: 2_000,
             trace_id: None,
             rev: None,
+            owner_pid: None,
         };
         let req = PlacementRequest {
             cpus: 8,
@@ -2546,6 +2647,7 @@ mod tests {
                 updated_at_ms: ts,
                 trace_id: Some("tr-123".to_owned()),
                 rev: rev.map(ToOwned::to_owned),
+                owner_pid: None,
             };
 
         store.submit_sandbox_task(&mk_task("t1", SandboxTaskState::Failed, Some("sha1"), 100))?;
@@ -2794,6 +2896,7 @@ mod tests {
             updated_at_ms: 2_000,
             trace_id: None,
             rev: None,
+            owner_pid: None,
         };
         let running = SandboxTaskRecord {
             id: "live-1".to_owned(),
@@ -2900,6 +3003,108 @@ mod tests {
             plan_cfg.contains("idx_sandbox_tasks_repo_check"),
             "expected idx_sandbox_tasks_repo_check in plan: {plan_cfg}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dead_owner_signal_claim_is_reclaimed_immediately_and_live_owner_preserved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+
+        // First caller claims in-flight under PID 4242.
+        let c1 = store.claim_signal_delivery_with_owner(
+            "t1",
+            "land:demo:99:merged",
+            1_000,
+            Some(4242),
+            600_000,
+            86_400_000,
+            |_| true,
+        )?;
+        assert_eq!(c1, SignalClaimOutcome::Claimed);
+
+        // While PID 4242 is alive and within stale window, second caller sees InFlight.
+        let c2 = store.claim_signal_delivery_with_owner(
+            "t1",
+            "land:demo:99:merged",
+            5_000,
+            Some(4243),
+            600_000,
+            86_400_000,
+            |pid| pid == 4242,
+        )?;
+        assert_eq!(
+            c2,
+            SignalClaimOutcome::DuplicateSuppressed {
+                existing_state: SignalDeliveryState::InFlight,
+                claimed_at_ms: 1_000,
+            }
+        );
+
+        // Once PID 4242 is dead (e.g. killed on timeout), retry reclaims immediately.
+        let c3 = store.claim_signal_delivery_with_owner(
+            "t1",
+            "land:demo:99:merged",
+            6_000,
+            Some(4244),
+            600_000,
+            86_400_000,
+            |_| false,
+        )?;
+        assert_eq!(c3, SignalClaimOutcome::Claimed);
+
+        // Before mark_delivered, land signal is not yet delivered.
+        assert!(!store.has_delivered_land_signal("t1", "99")?);
+
+        store.mark_signal_delivered("t1", "land:demo:99:merged", 6_500)?;
+        assert!(store.has_delivered_land_signal("t1", "99")?);
+        assert!(!store.has_delivered_land_signal("t1", "100")?);
+        assert!(!store.has_delivered_land_signal("t2", "99")?);
+        Ok(())
+    }
+
+    #[test]
+    fn heartbeat_sandbox_task_updates_only_active_tasks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut store = FleetStore::open_in_memory()?;
+        let active = SandboxTaskRecord {
+            id: "hb-active".to_owned(),
+            repo: "demo".to_owned(),
+            rev: Some("abc".to_owned()),
+            command: vec!["cargo".to_owned(), "test".to_owned()],
+            check_name: "test".to_owned(),
+            backend: Some("worker-1".to_owned()),
+            sandbox_name: Some("job-hb-active-a1".to_owned()),
+            state: SandboxTaskState::Running,
+            attempt: 1,
+            cpus: 2,
+            memory_mb: 1024,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            trace_id: None,
+            owner_pid: Some(1234),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.submit_sandbox_task(&active)?;
+        assert!(store.heartbeat_sandbox_task("hb-active", 31_000)?);
+        let refreshed = store
+            .get_sandbox_task("hb-active")?
+            .ok_or("missing hb-active")?;
+        assert_eq!(refreshed.updated_at_ms, 31_000);
+        assert_eq!(refreshed.owner_pid, Some(1234));
+
+        // Terminal task is not modified by heartbeat.
+        let mut done = refreshed;
+        done.state = SandboxTaskState::Succeeded;
+        done.updated_at_ms = 40_000;
+        store.update_sandbox_task(&done)?;
+        assert!(!store.heartbeat_sandbox_task("hb-active", 70_000)?);
+        let final_row = store
+            .get_sandbox_task("hb-active")?
+            .ok_or("missing hb-active")?;
+        assert_eq!(final_row.updated_at_ms, 40_000);
         Ok(())
     }
 }

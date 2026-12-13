@@ -129,6 +129,7 @@ impl<'a> JobEngine<'a> {
             updated_at_ms: now_ms,
             trace_id: fleet_core::state::resolve_trace_id(),
             rev: None,
+            owner_pid: Some(std::process::id()),
         };
         store.submit_sandbox_task(&record)?;
         Ok(record)
@@ -172,6 +173,7 @@ impl<'a> JobEngine<'a> {
             updated_at_ms: now_ms,
             trace_id,
             rev,
+            owner_pid: Some(std::process::id()),
         };
         store.submit_sandbox_task(&record)?;
         Ok(record)
@@ -634,6 +636,7 @@ mod tests {
             updated_at_ms: 9_500,
             trace_id: None,
             rev: None,
+            owner_pid: None,
         })?;
 
         // Recovery cleans up the leaked sandbox and requeues the task cleanly.

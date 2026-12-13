@@ -1599,6 +1599,32 @@ pub(crate) fn close_delivered_session(
     host.close_session(session_id).is_ok()
 }
 
+fn drop_open_jobs_for_closed_sessions(
+    store: &mut FleetStore,
+    closed: &[SessionInfo],
+    open_jobs: &[JobRecord],
+    now_ms: i64,
+) -> Result<Vec<String>> {
+    let closed_ids: BTreeSet<&str> = closed.iter().map(|s| s.id.as_str()).collect();
+    let mut dropped = Vec::new();
+    for job in open_jobs {
+        if let Some(sid) = job.session_id.as_deref()
+            && closed_ids.contains(sid)
+        {
+            store.transition_job(
+                &job.id,
+                JobState::Dropped,
+                job.attempt,
+                job.lease_epoch,
+                Some("session closed explicitly via fleet close"),
+                now_ms,
+            )?;
+            dropped.push(job.id.clone());
+        }
+    }
+    Ok(dropped)
+}
+
 pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
     let host = commands::build_session_host(&cfg)?;
@@ -1606,8 +1632,14 @@ pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
         .ok()
         .filter(|v| !v.trim().is_empty());
 
-    let open_jobs = FleetStore::open(&commands::default_db_path())?.list_open_jobs()?;
+    let mut store = FleetStore::open(&commands::default_db_path())?;
+    let open_jobs = store.list_open_jobs()?;
     let outcome = run_close_with_host(host.as_ref(), opts, caller.as_deref(), &open_jobs)?;
+    if matches!(opts.run_mode, RunMode::Execute) && !outcome.closed.is_empty() {
+        let now_ms = SystemClock.now_ms();
+        let _ =
+            drop_open_jobs_for_closed_sessions(&mut store, &outcome.closed, &open_jobs, now_ms)?;
+    }
     let targets = &outcome.closed;
 
     match opts.output {
@@ -2407,6 +2439,18 @@ mod tests {
         explicit.terminals = vec![busy.id.clone()];
         let outcome = run_close_with_host(&host, &explicit, Some(&lead.id), &open_jobs)?;
         assert_eq!(outcome.closed.len(), 1);
+        let dropped =
+            drop_open_jobs_for_closed_sessions(&mut store, &outcome.closed, &open_jobs, 3_000)?;
+        assert_eq!(dropped, vec!["bay-timer-slim"]);
+        let job = store
+            .get_job("bay-timer-slim")?
+            .ok_or("missing bay-timer-slim")?;
+        assert_eq!(job.state, JobState::Dropped);
+        assert_eq!(
+            job.note.as_deref(),
+            Some("session closed explicitly via fleet close")
+        );
+        assert_eq!(store.list_open_jobs()?.len(), 0);
         assert_eq!(host.list_sessions()?.len(), 1);
         Ok(())
     }

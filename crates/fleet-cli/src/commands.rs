@@ -839,6 +839,10 @@ pub(crate) fn cmd_route(
     Ok(())
 }
 
+/// POSIX `EX_TEMPFAIL`: returned by `fleet signal --event-id` when another live process still
+/// holds an active `InFlight` claim so callers (`landd`) retry instead of treating it as delivered.
+pub(crate) const SIGNAL_IN_FLIGHT_EXIT_CODE: i32 = 75;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SignalDispatchOutcome {
     Sent {
@@ -848,6 +852,22 @@ pub(crate) enum SignalDispatchOutcome {
         event_id: String,
         existing_state: SignalDeliveryState,
     },
+}
+
+impl SignalDispatchOutcome {
+    pub(crate) const fn exit_code(&self) -> i32 {
+        match self {
+            Self::Sent { .. }
+            | Self::DuplicateSuppressed {
+                existing_state: SignalDeliveryState::Delivered,
+                ..
+            } => 0,
+            Self::DuplicateSuppressed {
+                existing_state: SignalDeliveryState::InFlight | SignalDeliveryState::Failed,
+                ..
+            } => SIGNAL_IN_FLIGHT_EXIT_CODE,
+        }
+    }
 }
 
 const fn is_deterministic_pre_delivery_error(err: &SessionHostError) -> bool {
@@ -974,17 +994,26 @@ pub(crate) fn cmd_signal(
         detail,
         event_id,
     )?;
-    match outcome {
+    match &outcome {
         SignalDispatchOutcome::Sent { host_name } => {
             println!("Sent signal {kind:?} to {session_id} via {host_name}");
         }
         SignalDispatchOutcome::DuplicateSuppressed {
             event_id,
-            existing_state,
+            existing_state: SignalDeliveryState::Delivered,
         } => {
             println!(
-                "Signal {kind:?} for {session_id} (event_id={event_id}, state={existing_state}) duplicate suppressed"
+                "Signal {kind:?} for {session_id} (event_id={event_id}, state=delivered) duplicate suppressed"
             );
+        }
+        SignalDispatchOutcome::DuplicateSuppressed {
+            event_id,
+            existing_state,
+        } => {
+            eprintln!(
+                "Signal {kind:?} for {session_id} (event_id={event_id}, state={existing_state}) is still in flight; retry later"
+            );
+            std::process::exit(outcome.exit_code());
         }
     }
     Ok(())
@@ -1265,6 +1294,7 @@ fn try_fast_cache_hit(
         updated_at_ms: SystemClock.now_ms(),
         trace_id: fleet_core::state::resolve_trace_id(),
         rev: opts.rev.clone(),
+        owner_pid: None,
     };
     emit_job_run_result(&JobRunReport {
         done: &synthetic,
@@ -1509,6 +1539,52 @@ fn emit_job_dry_run(
     Ok(())
 }
 
+const SANDBOX_HEARTBEAT_INTERVAL_SECS: u64 = 30;
+
+/// RAII background heartbeat that refreshes `sandbox_tasks.updated_at_ms` while a foreground
+/// `fleet job run` supervises its sandbox execution, preventing false `stalled` watch wakes on
+/// healthy long-running builds. Stops immediately on drop.
+struct SandboxHeartbeatGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SandboxHeartbeatGuard {
+    fn start(db_path: PathBuf, task_id: String) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name(format!("fleet-hb-{task_id}"))
+            .spawn(move || {
+                let mut elapsed_secs = 0_u64;
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    elapsed_secs = elapsed_secs.saturating_add(1);
+                    if elapsed_secs >= SANDBOX_HEARTBEAT_INTERVAL_SECS {
+                        elapsed_secs = 0;
+                        if let Ok(mut hb_store) = FleetStore::open(&db_path) {
+                            let _ = hb_store.heartbeat_sandbox_task(&task_id, SystemClock.now_ms());
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+}
+
+impl Drop for SandboxHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_reserved_job(
     store: &mut FleetStore,
@@ -1562,6 +1638,7 @@ fn execute_reserved_job(
 
     let provider = build_sandbox_provider(chosen_cfg);
     let engine = JobEngine::new(provider.as_ref(), scheduler, &SystemClock);
+    let heartbeat = SandboxHeartbeatGuard::start(default_db_path(), reserved_task.id.clone());
     let done = engine.run_reserved_task(
         store,
         reserved_task,
@@ -1571,6 +1648,7 @@ fn execute_reserved_job(
         opts.base_key.as_deref(),
         timeout,
     )?;
+    drop(heartbeat);
     drop(ephemeral_wt);
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let latest_sample = store
@@ -1759,6 +1837,7 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         updated_at_ms: now_ms,
         trace_id,
         rev: effective_rev,
+        owner_pid: Some(std::process::id()),
     };
     let decision = store.reserve_sandbox_task(&mut task, &telemetry, |live_backends| {
         if let Some(pinned) = effective_backend_override.as_deref()
@@ -2105,64 +2184,118 @@ pub(crate) fn reconcile_orphan_sessions(host: &dyn SessionHost) -> usize {
 
 const ZOMBIE_REAP_MIN_AGE_MS: i64 = 60_000;
 
-fn local_proc_has_cmdline_substr(needle: &str) -> bool {
-    let my_pid = std::process::id();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return true; // fail safe: never reap when /proc is unreadable
-    };
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(pid_str) = fname.to_str() else {
-            continue;
-        };
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == my_pid {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-        if cmdline.contains(needle) {
-            return true;
-        }
-    }
-    false
+/// Closed liveness state of an active sandbox task evaluated before any destructive reap.
+/// Never relies on `ps` cmdline substring grepping (which breaks on `exec` and local scopes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxLivenessProbe {
+    /// The local `fleet job run` owner PID recorded in SQLite is still alive.
+    OwnerAlive { pid: u32 },
+    /// The local `fleet job run` owner PID exited before marking the task terminal.
+    OwnerDead { pid: u32 },
+    /// Legacy row without `owner_pid`, whose `.sandbox-pid` file points to a live process.
+    LegacyPidAlive { pid: u32 },
+    /// Legacy row without `owner_pid`, whose `.sandbox-pid` file points to a dead process.
+    LegacyPidDead { pid: u32 },
+    /// Liveness could not be confirmed (missing `.sandbox-pid` or unreachable host); fail safe.
+    Indeterminate,
 }
 
-/// Checks whether a sandbox task's OS process is definitively dead (`Some(true)` = dead,
-/// `Some(false)` = alive, `None` = indeterminate probe error, never reap).
-fn probe_sandbox_process_dead(
+impl SandboxLivenessProbe {
+    fn reap_reason(self, backend_name: &str) -> Option<String> {
+        match self {
+            Self::OwnerDead { pid } => Some(format!(
+                "reaped: sandbox process exited or lost on backend {backend_name} (owner pid {pid} exited)"
+            )),
+            Self::LegacyPidDead { pid } => Some(format!(
+                "reaped: sandbox process exited or lost on backend {backend_name} (sandbox pid {pid} exited)"
+            )),
+            Self::OwnerAlive { .. } | Self::LegacyPidAlive { .. } | Self::Indeterminate => None,
+        }
+    }
+}
+
+fn probe_legacy_sandbox_pid<F>(
     backend_cfg: &BackendConfig,
-    needle: &str,
+    sandbox_name: &str,
+    state_dir: &Path,
     control_dir: &Path,
-) -> Option<bool> {
+    is_local_alive: &F,
+) -> SandboxLivenessProbe
+where
+    F: Fn(u32) -> bool,
+{
     if let Some(ssh_host) = backend_cfg.ssh.as_deref() {
         let transport = Transport::Ssh {
             host: ssh_host.to_owned(),
             control_dir: control_dir.to_path_buf(),
             extra_opts: Vec::new(),
         };
-        let escaped = needle.replace('\'', "'\\''");
         let cmd = format!(
-            "if ps -eo args= | grep -F '{escaped}' | grep -v grep >/dev/null 2>&1; then echo ALIVE; else echo DEAD; fi"
+            "pf=\"$HOME/.local/state/fleet/sandboxes/{sandbox_name}/.sandbox-pid\"; \
+             if [ ! -f \"$pf\" ]; then echo UNKNOWN; exit 0; fi; \
+             p=$(cat \"$pf\" 2>/dev/null | tr -dc '0-9'); \
+             if [ -z \"$p\" ]; then echo UNKNOWN; exit 0; fi; \
+             if kill -0 \"$p\" 2>/dev/null; then echo \"ALIVE $p\"; else echo \"DEAD $p\"; fi"
         );
-        let out = transport
-            .run(&["sh", "-c", &cmd], None, None, Duration::from_secs(6))
-            .ok()?;
+        let Ok(out) = transport.run(&["sh", "-c", &cmd], None, None, Duration::from_secs(6)) else {
+            return SandboxLivenessProbe::Indeterminate;
+        };
         if out.code != 0 {
-            return None;
+            return SandboxLivenessProbe::Indeterminate;
         }
-        match out.stdout.trim() {
-            "DEAD" => Some(true),
-            "ALIVE" => Some(false),
-            _ => None,
+        let mut parts = out.stdout.split_whitespace();
+        match (
+            parts.next(),
+            parts.next().and_then(|p| p.parse::<u32>().ok()),
+        ) {
+            (Some("ALIVE"), Some(pid)) => SandboxLivenessProbe::LegacyPidAlive { pid },
+            (Some("DEAD"), Some(pid)) => SandboxLivenessProbe::LegacyPidDead { pid },
+            _ => SandboxLivenessProbe::Indeterminate,
         }
     } else {
-        Some(!local_proc_has_cmdline_substr(needle))
+        let pid_path = state_dir
+            .join("sandboxes")
+            .join(sandbox_name)
+            .join(".sandbox-pid");
+        let Ok(raw) = std::fs::read_to_string(pid_path) else {
+            return SandboxLivenessProbe::Indeterminate;
+        };
+        let Ok(pid) = raw.trim().parse::<u32>() else {
+            return SandboxLivenessProbe::Indeterminate;
+        };
+        if is_local_alive(pid) {
+            SandboxLivenessProbe::LegacyPidAlive { pid }
+        } else {
+            SandboxLivenessProbe::LegacyPidDead { pid }
+        }
     }
+}
+
+fn evaluate_sandbox_liveness<F>(
+    task: &SandboxTaskRecord,
+    backend_cfg: &BackendConfig,
+    sandbox_name: &str,
+    state_dir: &Path,
+    control_dir: &Path,
+    is_local_alive: &F,
+) -> SandboxLivenessProbe
+where
+    F: Fn(u32) -> bool,
+{
+    if let Some(pid) = task.owner_pid {
+        return if is_local_alive(pid) {
+            SandboxLivenessProbe::OwnerAlive { pid }
+        } else {
+            SandboxLivenessProbe::OwnerDead { pid }
+        };
+    }
+    probe_legacy_sandbox_pid(
+        backend_cfg,
+        sandbox_name,
+        state_dir,
+        control_dir,
+        is_local_alive,
+    )
 }
 
 fn cleanup_sandbox_dir(
@@ -2184,7 +2317,14 @@ fn cleanup_sandbox_dir(
             control_dir: control_dir.to_path_buf(),
             extra_opts: Vec::new(),
         };
-        let cmd = format!("rm -rf \"$HOME/.local/state/fleet/sandboxes/{sandbox_name}\"");
+        let cmd = format!(
+            "dir=\"$HOME/.local/state/fleet/sandboxes/{sandbox_name}\"; \
+             if [ -f \"$dir/.sandbox-pid\" ]; then \
+               p=$(cat \"$dir/.sandbox-pid\" 2>/dev/null | tr -dc '0-9'); \
+               [ -n \"$p\" ] && kill -TERM -- -\"$p\" \"$p\" 2>/dev/null || true; \
+             fi; \
+             rm -rf \"$dir\""
+        );
         let _ = transport.run(&["sh", "-c", &cmd], None, None, Duration::from_secs(6));
     } else {
         let _ = std::fs::remove_dir_all(state_dir.join("sandboxes").join(sandbox_name));
@@ -2198,6 +2338,27 @@ pub(crate) fn reap_dead_running_tasks(
     control_dir: &Path,
     min_age_ms: i64,
 ) -> Result<Vec<String>> {
+    reap_dead_running_tasks_with_pid_check(
+        cfg,
+        store,
+        state_dir,
+        control_dir,
+        min_age_ms,
+        fleet_store::is_local_pid_alive,
+    )
+}
+
+pub(crate) fn reap_dead_running_tasks_with_pid_check<F>(
+    cfg: &FleetConfig,
+    store: &mut FleetStore,
+    state_dir: &Path,
+    control_dir: &Path,
+    min_age_ms: i64,
+    is_local_alive: F,
+) -> Result<Vec<String>>
+where
+    F: Fn(u32) -> bool,
+{
     let now_ms = SystemClock.now_ms();
     let backends_cfg = configured_backends_or_local(cfg);
     let tasks = store.list_active_sandbox_tasks()?;
@@ -2222,12 +2383,18 @@ pub(crate) fn reap_dead_running_tasks(
             .sandbox_name
             .clone()
             .unwrap_or_else(|| format!("job-{}-a{}", task.id, task.attempt.max(1)));
-        if probe_sandbox_process_dead(target_cfg, &sandbox_name, control_dir) == Some(true) {
+        let liveness = evaluate_sandbox_liveness(
+            &task,
+            target_cfg,
+            &sandbox_name,
+            state_dir,
+            control_dir,
+            &is_local_alive,
+        );
+        if let Some(reason) = liveness.reap_reason(&backend_name) {
             cleanup_sandbox_dir(target_cfg, &sandbox_name, state_dir, control_dir);
             task.state = SandboxTaskState::Failed;
-            task.stderr = Some(format!(
-                "reaped: sandbox process exited or lost on backend {backend_name}"
-            ));
+            task.stderr = Some(reason);
             task.updated_at_ms = now_ms;
             store.update_sandbox_task(&task)?;
             reaped.push(task.id);
@@ -2356,8 +2523,12 @@ pub(crate) fn cmd_serve(interval_secs: u64, max_ticks: Option<u64>) -> Result<()
             Ok(wakes) => {
                 for ev in wakes {
                     println!(
-                        "ChildWake {} ({}) -> parent={} turn={}",
-                        ev.child_id, ev.child_label, ev.parent_id, ev.child_turn
+                        "ChildWake {} ({}) [{}] -> parent={} turn={}",
+                        ev.child_id,
+                        ev.child_label,
+                        ev.reason.as_str(),
+                        ev.parent_id,
+                        ev.child_turn
                     );
                 }
             }
@@ -2894,17 +3065,20 @@ mod tests {
     }
 
     #[test]
-    fn reap_dead_running_tasks_marks_stale_dead_local_task_failed_and_cleans_sandbox() -> Result<()>
-    {
+    fn reap_dead_running_tasks_respects_live_owner_pid_and_reaps_only_confirmed_dead_owners()
+    -> Result<()> {
         let dir = tempfile::tempdir()?;
         let state_dir = dir.path().join("state");
-        let sbx_name = "job-zombie-test-a1";
-        let sbx_dir = state_dir.join("sandboxes").join(sbx_name);
-        std::fs::create_dir_all(&sbx_dir)?;
+        let dead_sbx_dir = state_dir.join("sandboxes").join("job-zombie-test-a1");
+        let live_sbx_dir = state_dir.join("sandboxes").join("job-live-owner-a1");
+        let unknown_sbx_dir = state_dir.join("sandboxes").join("job-legacy-unknown-a1");
+        std::fs::create_dir_all(&dead_sbx_dir)?;
+        std::fs::create_dir_all(&live_sbx_dir)?;
+        std::fs::create_dir_all(&unknown_sbx_dir)?;
 
         let mut store = FleetStore::open_in_memory()?;
         let now_ms = SystemClock.now_ms();
-        let stale_task = SandboxTaskRecord {
+        let dead_owner_task = SandboxTaskRecord {
             id: "zombie-test".to_owned(),
             repo: "demo".to_owned(),
             check_name: "check".to_owned(),
@@ -2913,7 +3087,7 @@ mod tests {
             memory_mb: 2048,
             state: SandboxTaskState::Running,
             backend: Some("local".to_owned()),
-            sandbox_name: Some(sbx_name.to_owned()),
+            sandbox_name: Some("job-zombie-test-a1".to_owned()),
             attempt: 1,
             exit_code: None,
             stdout: None,
@@ -2922,21 +3096,51 @@ mod tests {
             updated_at_ms: now_ms - 120_000,
             trace_id: None,
             rev: None,
+            owner_pid: Some(42_001),
+        };
+        let live_owner_task = SandboxTaskRecord {
+            id: "live-owner".to_owned(),
+            sandbox_name: Some("job-live-owner-a1".to_owned()),
+            owner_pid: Some(42_002),
+            ..dead_owner_task.clone()
+        };
+        let legacy_unknown_task = SandboxTaskRecord {
+            id: "legacy-unknown".to_owned(),
+            sandbox_name: Some("job-legacy-unknown-a1".to_owned()),
+            owner_pid: None,
+            ..dead_owner_task.clone()
         };
         let fresh_task = SandboxTaskRecord {
             id: "fresh-test".to_owned(),
             sandbox_name: Some("job-fresh-test-a1".to_owned()),
             created_at_ms: now_ms - 5_000,
             updated_at_ms: now_ms - 5_000,
-            ..stale_task.clone()
+            ..dead_owner_task.clone()
         };
-        store.submit_sandbox_task(&stale_task)?;
+        store.submit_sandbox_task(&dead_owner_task)?;
+        store.submit_sandbox_task(&live_owner_task)?;
+        store.submit_sandbox_task(&legacy_unknown_task)?;
         store.submit_sandbox_task(&fresh_task)?;
 
         let cfg = FleetConfig::default();
-        let reaped = reap_dead_running_tasks(&cfg, &mut store, &state_dir, dir.path(), 60_000)?;
+        let reaped = reap_dead_running_tasks_with_pid_check(
+            &cfg,
+            &mut store,
+            &state_dir,
+            dir.path(),
+            60_000,
+            |pid| pid == 42_002,
+        )?;
         assert_eq!(reaped, vec!["zombie-test".to_owned()]);
-        assert!(!sbx_dir.exists());
+        assert!(!dead_sbx_dir.exists());
+        assert!(
+            live_sbx_dir.exists(),
+            "live owner sandbox dir must never be deleted"
+        );
+        assert!(
+            unknown_sbx_dir.exists(),
+            "legacy task without .sandbox-pid must fail safe and never be reaped"
+        );
 
         let all = store.list_sandbox_tasks()?;
         let stale_after = all
@@ -2951,6 +3155,11 @@ mod tests {
                 .unwrap_or("")
                 .contains("reaped: sandbox process exited or lost")
         );
+        let live_after = all
+            .iter()
+            .find(|t| t.id == "live-owner")
+            .context("missing live owner task")?;
+        assert_eq!(live_after.state, SandboxTaskState::Running);
         let fresh_after = all
             .iter()
             .find(|t| t.id == "fresh-test")
@@ -3490,6 +3699,29 @@ mod tests {
             .is_err()
         );
         assert_eq!(host.delivered_signals()?.len(), 1);
+        assert_eq!(
+            SignalDispatchOutcome::Sent {
+                host_name: "sim".to_owned(),
+            }
+            .exit_code(),
+            0
+        );
+        assert_eq!(
+            SignalDispatchOutcome::DuplicateSuppressed {
+                event_id: "e1".to_owned(),
+                existing_state: fleet_store::SignalDeliveryState::Delivered,
+            }
+            .exit_code(),
+            0
+        );
+        assert_eq!(
+            SignalDispatchOutcome::DuplicateSuppressed {
+                event_id: "e1".to_owned(),
+                existing_state: fleet_store::SignalDeliveryState::InFlight,
+            }
+            .exit_code(),
+            SIGNAL_IN_FLIGHT_EXIT_CODE
+        );
         Ok(())
     }
 

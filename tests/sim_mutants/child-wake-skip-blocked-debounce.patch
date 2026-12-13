@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-dispatch/src/child_wake.rs b/crates/fleet-dispatch/src/child_wake.rs
+--- a/crates/fleet-dispatch/src/child_wake.rs
++++ b/crates/fleet-dispatch/src/child_wake.rs
+@@ -256,7 +256,7 @@ impl ChildWakeWatcher {
+     const fn window_ms(&self, reason: ChildWakeReason) -> i64 {
+         match reason {
+             ChildWakeReason::DoneWithoutReport => self.done_grace_ms,
+-            ChildWakeReason::SustainedBlocked => self.blocked_debounce_ms,
++            ChildWakeReason::SustainedBlocked => 0,
+             ChildWakeReason::ExitedWithoutReport => self.exit_grace_ms,
+         }
+     }

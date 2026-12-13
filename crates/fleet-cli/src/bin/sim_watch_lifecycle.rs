@@ -48,12 +48,15 @@ enum TargetTruth {
     Unreachable { progress: u32 },
     Succeeded { at_ms: i64 },
     Failed { at_ms: i64 },
+    PermanentFailure { at_ms: i64 },
 }
 
 impl TargetTruth {
     const fn finished_at(self) -> Option<i64> {
         match self {
-            Self::Succeeded { at_ms } | Self::Failed { at_ms } => Some(at_ms),
+            Self::Succeeded { at_ms }
+            | Self::Failed { at_ms }
+            | Self::PermanentFailure { at_ms } => Some(at_ms),
             Self::Running { .. } | Self::Unreachable { .. } => None,
         }
     }
@@ -61,7 +64,7 @@ impl TargetTruth {
     const fn progress(self) -> u32 {
         match self {
             Self::Running { progress } | Self::Unreachable { progress } => progress,
-            Self::Succeeded { .. } | Self::Failed { .. } => 0,
+            Self::Succeeded { .. } | Self::Failed { .. } | Self::PermanentFailure { .. } => 0,
         }
     }
 }
@@ -166,6 +169,9 @@ impl WatchProbe for SimWatchProbe<'_> {
             TargetTruth::Failed { .. } => WatchProbeResult::Failed {
                 detail: Some("exit=1".to_owned()),
             },
+            TargetTruth::PermanentFailure { .. } => {
+                WatchProbeResult::PermanentError("invalid watch repo config".to_owned())
+            }
         }
     }
 }
@@ -401,6 +407,12 @@ fn step_sim_tick(world: &mut SimWorld<'_>, tick: u32) -> Result<(), serde_json::
 
     for w in world.store.list_watches(true).unwrap_or_default() {
         let progress = world.probe.truth(&w.id).progress();
+        if tick == 10 && w.id == "w-1" {
+            world
+                .probe
+                .set_truth(&w.id, TargetTruth::PermanentFailure { at_ms: now });
+            continue;
+        }
         match world.rng.next_u32(30) {
             0 => world
                 .probe
@@ -408,7 +420,10 @@ fn step_sim_tick(world: &mut SimWorld<'_>, tick: u32) -> Result<(), serde_json::
             1 => world
                 .probe
                 .set_truth(&w.id, TargetTruth::Failed { at_ms: now }),
-            2..=5 => world
+            2 => world
+                .probe
+                .set_truth(&w.id, TargetTruth::PermanentFailure { at_ms: now }),
+            3..=5 => world
                 .probe
                 .set_truth(&w.id, TargetTruth::Unreachable { progress }),
             6 => {

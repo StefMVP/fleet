@@ -10,6 +10,7 @@ state_paths = [
     "crates/fleet-store/src/lib.rs",
     "crates/fleet-job/src/lib.rs",
     "crates/fleet-dispatch/src/bot.rs",
+    "crates/fleet-dispatch/src/child_wake.rs",
     "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/lib.rs",
@@ -64,6 +65,7 @@ cmd = ["cargo", "run", "--quiet", "--bin", "sim_dispatch_lifecycle", "--", "--se
 sources = [
     "crates/fleet-dispatch/src/lib.rs",
     "crates/fleet-dispatch/src/bot.rs",
+    "crates/fleet-dispatch/src/child_wake.rs",
     "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-scheduler/src/rebalance.rs",
     "crates/fleet-cli/src/bin/sim_dispatch_lifecycle.rs",
@@ -113,6 +115,7 @@ mutants = [
     "tests/sim_mutants/watch-skip-label-clear.patch",
     "tests/sim_mutants/watch-stall-terminal.patch",
     "tests/sim_mutants/watch-skip-stalled-poll.patch",
+    "tests/sim_mutants/watch-ignore-permanent-error.patch",
 ]
 
 [[target]]
@@ -126,6 +129,7 @@ sources = [
     "crates/fleet-adapters/src/alert.rs",
     "crates/fleet-adapters/src/session_host.rs",
     "crates/fleet-dispatch/src/bot.rs",
+    "crates/fleet-dispatch/src/child_wake.rs",
     "crates/fleet-dispatch/src/job_reaper.rs",
     "crates/fleet-dispatch/src/launch.rs",
     "crates/fleet-dispatch/src/session_health.rs",
@@ -141,6 +145,7 @@ mutants = [
     "tests/sim_mutants/launch-skip-startup-fallback-cleanup.patch",
     "tests/sim_mutants/watch-wake-unhealthy-session.patch",
     "tests/sim_mutants/session-health-duplicate-alerts.patch",
+    "tests/sim_mutants/child-wake-skip-blocked-debounce.patch",
 ]
 
 [[target]]

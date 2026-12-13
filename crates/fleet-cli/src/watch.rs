@@ -1,5 +1,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
 use fleet_adapters::clock::{Clock, SystemClock};
 use fleet_core::watch::{WatchKind, WatchLimits, WatchRecord};
@@ -7,6 +9,39 @@ use fleet_dispatch::watch::{SystemWatchProbe, WAIT_LABEL_KEY, WatchEngine};
 use fleet_store::FleetStore;
 
 use crate::commands;
+
+/// Resolves `--repo` for `land` watches to an absolute directory containing `.land/config.json`
+/// so `fleet serve` (running from `$HOME`) never fails on relative `"."` or omitted repo paths.
+pub(crate) fn resolve_land_watch_repo(raw_repo: Option<&str>, cwd: &Path) -> Result<String> {
+    let candidate = match raw_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let expanded = fleet_core::paths::expand_tilde(raw);
+            if expanded.is_relative() {
+                cwd.join(expanded)
+            } else {
+                expanded
+            }
+        }
+        None => cwd.to_path_buf(),
+    };
+    let canonical = std::fs::canonicalize(&candidate).with_context(|| {
+        format!(
+            "land watch repo path does not exist: {}",
+            candidate.display()
+        )
+    })?;
+    let mut cur: Option<&Path> = Some(canonical.as_path());
+    while let Some(dir) = cur {
+        if dir.join(".land").join("config.json").is_file() {
+            return Ok(dir.to_string_lossy().into_owned());
+        }
+        cur = dir.parent();
+    }
+    anyhow::bail!(
+        "no .land/config.json found at or above {}; pass --repo <ABS_REPO_PATH>",
+        canonical.display()
+    );
+}
 
 pub(crate) struct WatchAddOpts {
     pub(crate) id: Option<String>,
@@ -45,7 +80,23 @@ pub(crate) fn cmd_watch_add(opts: WatchAddOpts) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("w-{}-{}-{}", kind.as_str(), now_ms, std::process::id()));
 
-    let watch = WatchRecord::new(id, kind, opts.target, opts.repo, session_id, limits, now_ms)?;
+    let resolved_repo = match kind {
+        WatchKind::Land => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            Some(resolve_land_watch_repo(opts.repo.as_deref(), &cwd)?)
+        }
+        WatchKind::GhRun | WatchKind::Job => opts.repo,
+    };
+
+    let watch = WatchRecord::new(
+        id,
+        kind,
+        opts.target,
+        resolved_repo,
+        session_id,
+        limits,
+        now_ms,
+    )?;
 
     let cfg = commands::load_config_or_default();
     let host = commands::build_session_host(&cfg)?;
@@ -128,4 +179,35 @@ pub(crate) fn cmd_watch_cancel(id: &str, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_land_watch_repo_resolves_relative_and_nested_paths_and_rejects_unconfigured()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_root = dir.path().join("repo");
+        let nested = repo_root.join("crates/sub");
+        std::fs::create_dir_all(repo_root.join(".land"))?;
+        std::fs::write(repo_root.join(".land/config.json"), "{}")?;
+        std::fs::create_dir_all(&nested)?;
+
+        let expected = std::fs::canonicalize(&repo_root)?
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(resolve_land_watch_repo(Some("."), &repo_root)?, expected);
+        assert_eq!(resolve_land_watch_repo(None, &nested)?, expected);
+        assert_eq!(
+            resolve_land_watch_repo(Some("crates/sub"), &repo_root)?,
+            expected
+        );
+
+        let no_land = dir.path().join("plain");
+        std::fs::create_dir_all(&no_land)?;
+        assert!(resolve_land_watch_repo(Some("."), &no_land).is_err());
+        Ok(())
+    }
 }

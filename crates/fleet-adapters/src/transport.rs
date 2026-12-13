@@ -39,7 +39,39 @@ pub enum Transport {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshMuxMode {
+    SharedControlMaster,
+    DedicatedChannel,
+}
+
 impl Transport {
+    /// Creates a dedicated non-multiplexed SSH transport (`ControlMaster=no`, `ControlPath=none`)
+    /// for long-running remote jobs so they never exhaust the shared `ControlMaster` `MaxSessions` cap.
+    pub fn ssh_dedicated(host: impl Into<String>) -> Self {
+        Self::Ssh {
+            host: host.into(),
+            control_dir: PathBuf::new(),
+            extra_opts: vec![
+                "-o".to_owned(),
+                "ControlMaster=no".to_owned(),
+                "-o".to_owned(),
+                "ControlPath=none".to_owned(),
+            ],
+        }
+    }
+
+    fn ssh_mux_mode(extra_opts: &[String]) -> SshMuxMode {
+        let dedicated = extra_opts
+            .iter()
+            .any(|opt| opt.eq_ignore_ascii_case("ControlMaster=no"));
+        if dedicated {
+            SshMuxMode::DedicatedChannel
+        } else {
+            SshMuxMode::SharedControlMaster
+        }
+    }
+
     fn build_command(&self, program: &str, tail: &[&str], cwd: Option<&Path>) -> Command {
         match self {
             Self::Local => {
@@ -55,8 +87,6 @@ impl Transport {
                 control_dir,
                 extra_opts,
             } => {
-                let _ = std::fs::create_dir_all(control_dir);
-                let control_path = control_dir.join("%C");
                 let mut cmd = Command::new("ssh");
                 cmd.args([
                     "-o",
@@ -67,13 +97,22 @@ impl Transport {
                     "ServerAliveInterval=15",
                     "-o",
                     "ServerAliveCountMax=3",
-                    "-o",
-                    "ControlMaster=auto",
-                    "-o",
-                    "ControlPersist=60",
-                    "-o",
-                    &format!("ControlPath={}", control_path.display()),
                 ]);
+                match Self::ssh_mux_mode(extra_opts) {
+                    SshMuxMode::SharedControlMaster => {
+                        let _ = std::fs::create_dir_all(control_dir);
+                        let control_path = control_dir.join("%C");
+                        cmd.args([
+                            "-o",
+                            "ControlMaster=auto",
+                            "-o",
+                            "ControlPersist=60",
+                            "-o",
+                            &format!("ControlPath={}", control_path.display()),
+                        ]);
+                    }
+                    SshMuxMode::DedicatedChannel => {}
+                }
                 for opt in extra_opts {
                     cmd.arg(opt);
                 }
@@ -386,5 +425,42 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn ssh_dedicated_disables_control_master_and_shared_enables_it() {
+        let dedicated = Transport::ssh_dedicated("worker-host");
+        let dedicated_cmd = dedicated.build_command("echo", &["ok"], None);
+        let dedicated_args: Vec<String> = dedicated_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            dedicated_args.iter().any(|a| a == "ControlMaster=no"),
+            "dedicated SSH transport must set ControlMaster=no: {dedicated_args:?}"
+        );
+        assert!(
+            dedicated_args.iter().any(|a| a == "ControlPath=none"),
+            "dedicated SSH transport must set ControlPath=none: {dedicated_args:?}"
+        );
+        assert!(
+            !dedicated_args.iter().any(|a| a == "ControlMaster=auto"),
+            "dedicated SSH transport must not emit ControlMaster=auto: {dedicated_args:?}"
+        );
+
+        let shared = Transport::Ssh {
+            host: "worker-host".to_owned(),
+            control_dir: std::path::PathBuf::from("/tmp/fleet-ssh-test"),
+            extra_opts: Vec::new(),
+        };
+        let shared_cmd = shared.build_command("echo", &["ok"], None);
+        let shared_args: Vec<String> = shared_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            shared_args.iter().any(|a| a == "ControlMaster=auto"),
+            "shared SSH transport must set ControlMaster=auto: {shared_args:?}"
+        );
     }
 }
