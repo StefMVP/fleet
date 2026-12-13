@@ -553,16 +553,42 @@ pub(crate) fn cmd_compact(force: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_progress(id: &str, attempt: u64, epoch: u64, note: &str) -> Result<()> {
+pub(crate) fn resolve_job_fence(
+    store: &FleetStore,
+    id: &str,
+    attempt: Option<u64>,
+    epoch: Option<u64>,
+) -> Result<(AttemptId, LeaseEpoch)> {
+    match (attempt, epoch) {
+        (Some(a), Some(e)) => Ok((AttemptId(a), LeaseEpoch(e))),
+        (opt_a, opt_e) => {
+            let job = store
+                .get_job(id)?
+                .ok_or_else(|| anyhow::anyhow!("job not found: {id}"))?;
+            if job.state.is_closed() {
+                anyhow::bail!(
+                    "job {id} is already closed ({:?}); pass explicit --attempt and --epoch if fencing",
+                    job.state
+                );
+            }
+            Ok((
+                opt_a.map_or(job.attempt, AttemptId),
+                opt_e.map_or(job.lease_epoch, LeaseEpoch),
+            ))
+        }
+    }
+}
+
+pub(crate) fn cmd_progress(
+    id: &str,
+    attempt: Option<u64>,
+    epoch: Option<u64>,
+    note: &str,
+) -> Result<()> {
     let mut store = FleetStore::open(&default_db_path())?;
+    let (attempt_id, lease_epoch) = resolve_job_fence(&store, id, attempt, epoch)?;
     let updated = store
-        .record_progress(
-            id,
-            AttemptId(attempt),
-            LeaseEpoch(epoch),
-            note,
-            SystemClock.now_ms(),
-        )
+        .record_progress(id, attempt_id, lease_epoch, note, SystemClock.now_ms())
         .context("attempt-fenced progress update rejected")?;
     println!(
         "{}",
@@ -578,18 +604,19 @@ pub(crate) fn cmd_progress(id: &str, attempt: u64, epoch: u64, note: &str) -> Re
 
 pub(crate) fn cmd_deliver(
     id: &str,
-    attempt: u64,
-    epoch: u64,
+    attempt: Option<u64>,
+    epoch: Option<u64>,
     proof: &str,
     keep_open: bool,
 ) -> Result<()> {
     let mut store = FleetStore::open(&default_db_path())?;
+    let (attempt_id, lease_epoch) = resolve_job_fence(&store, id, attempt, epoch)?;
     let updated = store
         .transition_job(
             id,
             JobState::Delivered,
-            AttemptId(attempt),
-            LeaseEpoch(epoch),
+            attempt_id,
+            lease_epoch,
             Some(proof),
             SystemClock.now_ms(),
         )
@@ -3463,6 +3490,52 @@ mod tests {
             .is_err()
         );
         assert_eq!(host.delivered_signals()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_job_fence_defaults_to_open_lease_and_preserves_explicit_fencing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+        let rec = fleet_core::state::JobRecord::new("w-fence", "w-fence", "fleet", "feat/x", 1_000);
+        store.insert_job(&rec)?;
+
+        // Omitted attempt/epoch defaults to current open job lease (1, 1).
+        let (a, e) = resolve_job_fence(&store, "w-fence", None, None)?;
+        assert_eq!((a, e), (AttemptId(1), LeaseEpoch(1)));
+        let progressed = store.record_progress("w-fence", a, e, "halfway", 2_000)?;
+        assert_eq!(progressed.note.as_deref(), Some("halfway"));
+
+        // Explicit stale fencing is preserved and rejected by the store.
+        let (stale_a, stale_e) = resolve_job_fence(&store, "w-fence", Some(1), Some(99))?;
+        assert_eq!((stale_a, stale_e), (AttemptId(1), LeaseEpoch(99)));
+        assert!(
+            store
+                .transition_job(
+                    "w-fence",
+                    JobState::Delivered,
+                    stale_a,
+                    stale_e,
+                    Some("/proof.md"),
+                    3_000,
+                )
+                .is_err()
+        );
+
+        // Omitted attempt/epoch delivers cleanly using the open lease.
+        let (da, de) = resolve_job_fence(&store, "w-fence", None, None)?;
+        let delivered = store.transition_job(
+            "w-fence",
+            JobState::Delivered,
+            da,
+            de,
+            Some("/proof.md"),
+            4_000,
+        )?;
+        assert_eq!(delivered.state, JobState::Delivered);
+
+        // Once closed, omitted attempt/epoch fails clearly.
+        assert!(resolve_job_fence(&store, "w-fence", None, None).is_err());
         Ok(())
     }
 }

@@ -300,14 +300,8 @@ impl IntakeExecutor for LiveExecutor {
         if let Some(err) = parsed.get("error").and_then(Value::as_str) {
             bail!("herdr-app space.new error: {err}");
         }
-        if let Some(id) = parsed
-            .get("id")
-            .or_else(|| parsed.get("space").and_then(|s| s.get("id")))
-            .or_else(|| parsed.get("space_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            return Ok(id.to_owned());
+        if let Some(id) = extract_space_new_id(&parsed) {
+            return Ok(id);
         }
 
         // Re-read `herdr-app ls` to resolve the newly created space ID by name/folder.
@@ -1206,6 +1200,157 @@ fn gather_open_spaces(exclusions: &BotExclusions) -> Vec<OpenSpace> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TerminalLeadRank {
+    Child = 0,
+    RootNoParent = 1,
+    ExplicitLead = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveTerminalMeta {
+    parent: Option<String>,
+    role: Option<String>,
+    lead_space: Option<String>,
+    has_inline_labels: bool,
+}
+
+fn extract_space_new_id(parsed: &Value) -> Option<String> {
+    parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("space").and_then(Value::as_str))
+        .or_else(|| {
+            parsed
+                .get("space")
+                .and_then(|s| s.get("id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| parsed.get("space_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn classify_terminal_lead_rank(meta: &LiveTerminalMeta, space_id: &str) -> TerminalLeadRank {
+    let explicit_role = meta
+        .role
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|r| matches!(r, "lead" | "coordinator"));
+    let explicit_space_lead = meta
+        .lead_space
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|sp| !sp.is_empty() && sp == space_id);
+    if explicit_role || explicit_space_lead {
+        return TerminalLeadRank::ExplicitLead;
+    }
+    let has_parent = meta
+        .parent
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty());
+    if has_parent {
+        TerminalLeadRank::Child
+    } else {
+        TerminalLeadRank::RootNoParent
+    }
+}
+
+fn select_space_lead_terminal(
+    space_id: &str,
+    space_terms: &[String],
+    live_terminals: &BTreeMap<String, LiveTerminalMeta>,
+) -> Option<String> {
+    let mut best: Option<(TerminalLeadRank, &str)> = None;
+    for addr in space_terms {
+        let Some(meta) = live_terminals.get(addr.as_str()) else {
+            continue;
+        };
+        let rank = classify_terminal_lead_rank(meta, space_id);
+        let replace = match best {
+            None => true,
+            Some((best_rank, _)) => rank > best_rank,
+        };
+        if replace {
+            best = Some((rank, addr.as_str()));
+        }
+    }
+    best.map(|(_, addr)| addr.to_owned())
+}
+
+fn fetch_terminal_lead_labels(addr: &str) -> (Option<String>, Option<String>) {
+    let Ok(out) = Command::new("hc").args(["get", addr, "--json"]).output() else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return (None, None);
+    };
+    let labels = val.get("labels");
+    let role = labels
+        .and_then(|l| l.get("herdr.role"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let lead_space = labels
+        .and_then(|l| l.get("herdr.lead.space"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (role, lead_space)
+}
+
+fn collect_live_terminals() -> BTreeMap<String, LiveTerminalMeta> {
+    let mut live_terminals: BTreeMap<String, LiveTerminalMeta> = BTreeMap::new();
+    let Ok(hc_out) = Command::new("hc").args(["ls", "--json"]).output() else {
+        return live_terminals;
+    };
+    if !hc_out.status.success() {
+        return live_terminals;
+    }
+    let Ok(hc_json) = serde_json::from_slice::<Value>(&hc_out.stdout) else {
+        return live_terminals;
+    };
+    let Some(terms) = hc_json.get("terminals").and_then(Value::as_array) else {
+        return live_terminals;
+    };
+    for t in terms {
+        let state = t.get("state").and_then(Value::as_str).unwrap_or("");
+        if state != "live" {
+            continue;
+        }
+        if let Some(addr) = t.get("address").and_then(Value::as_str) {
+            let parent = t
+                .get("parent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let labels = t.get("labels");
+            let role = labels
+                .and_then(|l| l.get("herdr.role"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let lead_space = labels
+                .and_then(|l| l.get("herdr.lead.space"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            live_terminals.insert(
+                addr.to_owned(),
+                LiveTerminalMeta {
+                    parent,
+                    role,
+                    lead_space,
+                    has_inline_labels: labels.is_some(),
+                },
+            );
+        }
+    }
+    live_terminals
+}
+
 fn list_all_open_spaces() -> Vec<OpenSpace> {
     let app_ls = Command::new("herdr-app").arg("ls").output().ok();
     let Some(app_out) = app_ls.filter(|o| o.status.success()) else {
@@ -1218,28 +1363,7 @@ fn list_all_open_spaces() -> Vec<OpenSpace> {
         return Vec::new();
     };
 
-    // Map terminal address -> (is_live, has_parent) from `hc ls --json`.
-    let mut live_terminals: BTreeMap<String, bool> = BTreeMap::new();
-    if let Ok(hc_out) = Command::new("hc").args(["ls", "--json"]).output()
-        && hc_out.status.success()
-        && let Ok(hc_json) = serde_json::from_slice::<Value>(&hc_out.stdout)
-        && let Some(terms) = hc_json.get("terminals").and_then(Value::as_array)
-    {
-        for t in terms {
-            let state = t.get("state").and_then(Value::as_str).unwrap_or("");
-            if state != "live" {
-                continue;
-            }
-            if let Some(addr) = t.get("address").and_then(Value::as_str) {
-                let is_root_lead = t
-                    .get("parent")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .is_none_or(str::is_empty);
-                live_terminals.insert(addr.to_owned(), is_root_lead);
-            }
-        }
-    }
+    let mut live_terminals = collect_live_terminals();
 
     let mut out = Vec::new();
     for sp in spaces_arr {
@@ -1270,15 +1394,25 @@ fn list_all_open_spaces() -> Vec<OpenSpace> {
             }
         }
 
-        let lead_terminal = space_terms
+        let live_in_space: Vec<&str> = space_terms
             .iter()
-            .find(|addr| live_terminals.get(addr.as_str()).copied() == Some(true))
-            .or_else(|| {
-                space_terms
-                    .iter()
-                    .find(|addr| live_terminals.contains_key(addr.as_str()))
-            })
-            .cloned();
+            .filter(|addr| live_terminals.contains_key(addr.as_str()))
+            .map(String::as_str)
+            .collect();
+        if live_in_space.len() > 1 {
+            for addr in live_in_space {
+                if let Some(meta) = live_terminals.get_mut(addr)
+                    && !meta.has_inline_labels
+                {
+                    let (role, lead_space) = fetch_terminal_lead_labels(addr);
+                    meta.role = role;
+                    meta.lead_space = lead_space;
+                    meta.has_inline_labels = true;
+                }
+            }
+        }
+
+        let lead_terminal = select_space_lead_terminal(id, &space_terms, &live_terminals);
 
         out.push(OpenSpace {
             id: id.to_owned(),
@@ -1968,5 +2102,111 @@ mod tests {
                 .iter()
                 .any(|a| a.action == IntakeAction::CreateSpace)
         );
+    }
+
+    #[test]
+    fn select_space_lead_terminal_prefers_explicit_lead_over_root_shell_and_child() {
+        let mut live = BTreeMap::new();
+        live.insert(
+            "t-shell".to_owned(),
+            LiveTerminalMeta {
+                parent: None,
+                role: None,
+                lead_space: None,
+                has_inline_labels: true,
+            },
+        );
+        live.insert(
+            "t-worker".to_owned(),
+            LiveTerminalMeta {
+                parent: Some("t-lead".to_owned()),
+                role: None,
+                lead_space: None,
+                has_inline_labels: true,
+            },
+        );
+        live.insert(
+            "t-lead".to_owned(),
+            LiveTerminalMeta {
+                parent: None,
+                role: Some("lead".to_owned()),
+                lead_space: Some("sp-1".to_owned()),
+                has_inline_labels: true,
+            },
+        );
+
+        let order = vec![
+            "t-dead".to_owned(),
+            "t-shell".to_owned(),
+            "t-worker".to_owned(),
+            "t-lead".to_owned(),
+        ];
+        assert_eq!(
+            select_space_lead_terminal("sp-1", &order, &live).as_deref(),
+            Some("t-lead")
+        );
+
+        // `herdr.lead.space == space_id` also classifies as ExplicitLead even without `herdr.role`.
+        let mut by_space_label = BTreeMap::new();
+        by_space_label.insert(
+            "t-shell".to_owned(),
+            LiveTerminalMeta {
+                parent: None,
+                role: None,
+                lead_space: None,
+                has_inline_labels: true,
+            },
+        );
+        by_space_label.insert(
+            "t-space-lead".to_owned(),
+            LiveTerminalMeta {
+                parent: Some("t-old".to_owned()),
+                role: None,
+                lead_space: Some("sp-1".to_owned()),
+                has_inline_labels: true,
+            },
+        );
+        assert_eq!(
+            select_space_lead_terminal(
+                "sp-1",
+                &["t-shell".to_owned(), "t-space-lead".to_owned()],
+                &by_space_label
+            )
+            .as_deref(),
+            Some("t-space-lead")
+        );
+
+        // Without an explicit lead, RootNoParent beats Child; Child is chosen if no root exists.
+        live.remove("t-lead");
+        assert_eq!(
+            select_space_lead_terminal("sp-1", &order, &live).as_deref(),
+            Some("t-shell")
+        );
+        live.remove("t-shell");
+        assert_eq!(
+            select_space_lead_terminal("sp-1", &order, &live).as_deref(),
+            Some("t-worker")
+        );
+    }
+
+    #[test]
+    fn extract_space_new_id_accepts_flat_space_string_and_nested_variants() {
+        assert_eq!(
+            extract_space_new_id(&serde_json::json!({"space": "sp-abc"})).as_deref(),
+            Some("sp-abc")
+        );
+        assert_eq!(
+            extract_space_new_id(&serde_json::json!({"space": {"id": "sp-nested"}})).as_deref(),
+            Some("sp-nested")
+        );
+        assert_eq!(
+            extract_space_new_id(&serde_json::json!({"id": "sp-id"})).as_deref(),
+            Some("sp-id")
+        );
+        assert_eq!(
+            extract_space_new_id(&serde_json::json!({"space_id": "sp-legacy"})).as_deref(),
+            Some("sp-legacy")
+        );
+        assert_eq!(extract_space_new_id(&serde_json::json!({"ok": true})), None);
     }
 }

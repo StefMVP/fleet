@@ -1,6 +1,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +26,6 @@ use fleet_store::FleetStore;
 
 use crate::commands;
 
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SpawnRole {
     #[default]
@@ -33,31 +33,134 @@ pub(crate) enum SpawnRole {
     SpaceLead,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FallbackPolicy {
+    #[default]
+    AllowSubscriptionFallback,
+    FailFast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SpeedMode {
+    #[default]
+    Standard,
+    Fast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BriefLintPolicy {
+    #[default]
+    Enforce,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TabRetention {
+    #[default]
+    AutoCloseOnDeliver,
+    KeepOpen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ParentLinkPolicy {
+    #[default]
+    InheritCaller,
+    DetachedRoot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CheckoutPolicy {
+    #[default]
+    ProtectOwner,
+    AllowOwner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum VisibilityMode {
+    #[default]
+    VisibleTab,
+    HiddenBackground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RunMode {
+    #[default]
+    Execute,
+    DryRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OutputFormat {
+    #[default]
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CloseScope {
+    #[default]
+    ExplicitOnly,
+    DoneChildren,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CloseGuard {
+    #[default]
+    EnforceOwnershipAndStatus,
+    ForceOverride,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeSpec {
+    pub(crate) repo: String,
+    pub(crate) base_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct InlineBriefInput {
+    pub(crate) goal: Option<String>,
+    pub(crate) done: Option<String>,
+    pub(crate) inputs: Vec<String>,
+    pub(crate) owns: Option<String>,
+    pub(crate) timebox: Option<String>,
+}
+
+impl InlineBriefInput {
+    pub(crate) fn is_present(&self) -> bool {
+        self.goal.is_some()
+            || self.done.is_some()
+            || !self.inputs.is_empty()
+            || self.owns.is_some()
+            || self.timebox.is_some()
+    }
+}
+
 pub(crate) struct SpawnOpts {
     pub(crate) name: String,
     pub(crate) cwd: Option<String>,
+    pub(crate) worktree: Option<WorktreeSpec>,
     pub(crate) space: Option<String>,
     pub(crate) client: Option<String>,
     pub(crate) account: Option<String>,
-    pub(crate) no_fallback: bool,
+    pub(crate) fallback: FallbackPolicy,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
-    pub(crate) fast: bool,
+    pub(crate) speed: SpeedMode,
     pub(crate) reason: String,
     pub(crate) job_class: Option<String>,
     pub(crate) task: Option<String>,
     pub(crate) task_file: Option<String>,
-    pub(crate) no_brief_lint: bool,
-    pub(crate) keep_open: bool,
+    pub(crate) inline_brief: InlineBriefInput,
+    pub(crate) brief_lint: BriefLintPolicy,
+    pub(crate) tab_retention: TabRetention,
     pub(crate) repo: Option<String>,
     pub(crate) branch: Option<String>,
-    pub(crate) no_parent: bool,
+    pub(crate) parent_link: ParentLinkPolicy,
     pub(crate) role: SpawnRole,
-    pub(crate) allow_owner: bool,
-    pub(crate) hidden: bool,
-    pub(crate) dry_run: bool,
-    pub(crate) json: bool,
+    pub(crate) checkout_policy: CheckoutPolicy,
+    pub(crate) visibility: VisibilityMode,
+    pub(crate) run_mode: RunMode,
+    pub(crate) output: OutputFormat,
     pub(crate) extra_args: Vec<String>,
 }
 
@@ -69,15 +172,14 @@ pub(crate) struct AttachOpts {
     pub(crate) json: bool,
 }
 
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct CloseOpts {
     pub(crate) terminals: Vec<String>,
-    pub(crate) done: bool,
+    pub(crate) scope: CloseScope,
     pub(crate) keep_open: Vec<String>,
     pub(crate) space: Option<String>,
-    pub(crate) force: bool,
-    pub(crate) dry_run: bool,
-    pub(crate) json: bool,
+    pub(crate) guard: CloseGuard,
+    pub(crate) run_mode: RunMode,
+    pub(crate) output: OutputFormat,
 }
 
 pub(crate) struct LeadTransferOpts {
@@ -414,6 +516,209 @@ fn seed_worker_job(
     Ok(Some(rec))
 }
 
+fn sanitize_slug(raw: &str) -> String {
+    let slug: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    slug.trim_matches('-').to_owned()
+}
+
+fn herdr_lead_root() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home).join(".local/share/herdr-lead")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaterializedBrief {
+    brief_path: PathBuf,
+    report_path: PathBuf,
+    content: String,
+}
+
+fn plan_inline_brief(
+    lead_root: &Path,
+    space_label: &str,
+    worker_name: &str,
+    cwd: &Path,
+    input: &InlineBriefInput,
+) -> Result<MaterializedBrief> {
+    let goal = input
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("inline brief requires --goal <TEXT>"))?;
+    let space_slug = {
+        let s = sanitize_slug(space_label);
+        if s.is_empty() {
+            "default".to_owned()
+        } else {
+            s
+        }
+    };
+    let worker_slug = {
+        let s = sanitize_slug(worker_name);
+        if s.is_empty() {
+            bail!("--name must contain at least one alphanumeric character");
+        }
+        s
+    };
+
+    let base_dir = lead_root.join(&space_slug);
+    let brief_path = base_dir.join("briefs").join(format!("{worker_slug}.md"));
+    let report_path = base_dir.join("reports").join(format!("{worker_slug}.md"));
+
+    let done = input
+        .done
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Changes implemented, verified with tests, and report written.");
+    let inputs_list: Vec<String> = if input.inputs.is_empty() {
+        vec![cwd.display().to_string()]
+    } else {
+        input
+            .inputs
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let owns = input
+        .owns
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                format!(
+                    "Own only {}; do not touch other checkouts or unrelated repos.",
+                    cwd.display()
+                )
+            },
+            str::to_owned,
+        );
+    let timebox = input
+        .timebox
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("30m");
+
+    let mut content = String::new();
+    let _ = writeln!(content, "goal: {goal}");
+    let _ = writeln!(content, "done: {done}");
+    let _ = writeln!(content, "repo/worktree: {}", cwd.display());
+    content.push_str("inputs:\n");
+    for item in &inputs_list {
+        let _ = writeln!(content, "- {item}");
+    }
+    let _ = writeln!(content, "owns / do not touch: {owns}");
+    let _ = writeln!(content, "timebox: {timebox}");
+    let _ = writeln!(
+        content,
+        "report file: {}; send one line and the path to the lead",
+        report_path.display()
+    );
+
+    Ok(MaterializedBrief {
+        brief_path,
+        report_path,
+        content,
+    })
+}
+
+fn write_materialized_brief(brief: &MaterializedBrief) -> Result<()> {
+    if let Some(parent) = brief.brief_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create brief dir {}", parent.display()))?;
+    }
+    if let Some(parent) = brief.report_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create report dir {}", parent.display()))?;
+    }
+    std::fs::write(&brief.brief_path, &brief.content)
+        .with_context(|| format!("write brief {}", brief.brief_path.display()))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedWorktree {
+    repo_root: PathBuf,
+    worktree_dir: PathBuf,
+    branch: String,
+    created: bool,
+}
+
+fn prepare_spawn_worktree(
+    spec: &WorktreeSpec,
+    explicit_cwd: Option<&str>,
+    worker_name: &str,
+    explicit_branch: Option<&str>,
+    run_mode: RunMode,
+) -> Result<PreparedWorktree> {
+    let raw_repo = if spec.repo.trim() == "." {
+        match explicit_cwd {
+            Some(c) => expand_tilde(c),
+            None => std::env::current_dir().context("resolve current directory for --worktree")?,
+        }
+    } else {
+        expand_tilde(&spec.repo)
+    };
+    if !raw_repo.is_dir() {
+        bail!(
+            "--worktree repo directory does not exist: {}",
+            raw_repo.display()
+        );
+    }
+    let repo_root = std::fs::canonicalize(&raw_repo).unwrap_or(raw_repo);
+    let slug = sanitize_slug(worker_name);
+    if slug.is_empty() {
+        bail!("--name must contain at least one alphanumeric character for --worktree");
+    }
+    let branch = explicit_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("feat/{slug}"), str::to_owned);
+
+    match run_mode {
+        RunMode::DryRun => {
+            let worktree_dir = repo_root.join(".worktrees").join(&slug);
+            Ok(PreparedWorktree {
+                repo_root,
+                worktree_dir,
+                branch,
+                created: false,
+            })
+        }
+        RunMode::Execute => {
+            let worktree_dir =
+                worktree::create_worktree(&repo_root, &slug, &branch, &spec.base_ref)
+                    .with_context(|| {
+                        format!(
+                            "create worktree '{slug}' from {} (base={})",
+                            repo_root.display(),
+                            spec.base_ref
+                        )
+                    })?;
+            Ok(PreparedWorktree {
+                repo_root,
+                worktree_dir,
+                branch,
+                created: true,
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
@@ -425,21 +730,41 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         bail!("--name must not be empty");
     }
 
-    let cwd = match opts.cwd.as_deref() {
-        Some(raw) => expand_tilde(raw),
-        None => std::env::current_dir().context("resolve current directory")?,
-    };
-    if !cwd.is_dir() {
-        bail!("working directory does not exist: {}", cwd.display());
+    if opts.inline_brief.is_present() && (opts.task.is_some() || opts.task_file.is_some()) {
+        bail!(
+            "cannot combine inline brief flags (--goal/--done/--inputs/--owns/--timebox) with --task or --task-file"
+        );
     }
-    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
 
-    let caller_session = if opts.no_parent || opts.role == SpawnRole::SpaceLead {
-        None
+    let prepared_wt = match opts.worktree.as_ref() {
+        Some(spec) => Some(prepare_spawn_worktree(
+            spec,
+            opts.cwd.as_deref(),
+            &name,
+            opts.branch.as_deref(),
+            opts.run_mode,
+        )?),
+        None => None,
+    };
+
+    let cwd = if let Some(ref wt) = prepared_wt {
+        wt.worktree_dir.clone()
     } else {
-        std::env::var("HC_TERMINAL_ID")
+        let dir = match opts.cwd.as_deref() {
+            Some(raw) => expand_tilde(raw),
+            None => std::env::current_dir().context("resolve current directory")?,
+        };
+        if !dir.is_dir() {
+            bail!("working directory does not exist: {}", dir.display());
+        }
+        std::fs::canonicalize(&dir).unwrap_or(dir)
+    };
+
+    let caller_session = match (opts.parent_link, opts.role) {
+        (ParentLinkPolicy::DetachedRoot, _) | (_, SpawnRole::SpaceLead) => None,
+        (ParentLinkPolicy::InheritCaller, SpawnRole::Worker) => std::env::var("HC_TERMINAL_ID")
             .ok()
-            .filter(|v| !v.trim().is_empty())
+            .filter(|v| !v.trim().is_empty()),
     };
     let space_hint = opts
         .space
@@ -459,26 +784,29 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         .resolve_workspace(space_hint.as_deref(), &cwd, caller_session.as_deref())
         .context("resolve target workspace")?;
 
-    if !opts.allow_owner {
-        let owner_paths: Vec<String> = cfg
-            .owner
-            .paths
-            .iter()
-            .map(|p| expand_tilde(p).to_string_lossy().into_owned())
-            .collect();
-        let policy = OwnerPolicy::new(cfg.owner.workspaces.clone(), owner_paths)
-            .context("compile owner policy")?;
-        let pane = PaneContext {
-            workspace_id: resolved_space.as_deref(),
-            cwd: Some(cwd.as_path()),
-            foreground_cwd: Some(cwd.as_path()),
-        };
-        if policy.is_owner_pane(&pane, is_registered_git_worktree) {
-            bail!(
-                "refused: {} belongs to an owner checkout; spawn in a linked worktree or pass --allow-owner",
-                cwd.display()
-            );
+    match opts.checkout_policy {
+        CheckoutPolicy::ProtectOwner => {
+            let owner_paths: Vec<String> = cfg
+                .owner
+                .paths
+                .iter()
+                .map(|p| expand_tilde(p).to_string_lossy().into_owned())
+                .collect();
+            let policy = OwnerPolicy::new(cfg.owner.workspaces.clone(), owner_paths)
+                .context("compile owner policy")?;
+            let pane = PaneContext {
+                workspace_id: resolved_space.as_deref(),
+                cwd: Some(cwd.as_path()),
+                foreground_cwd: Some(cwd.as_path()),
+            };
+            if policy.is_owner_pane(&pane, is_registered_git_worktree) {
+                bail!(
+                    "refused: {} belongs to an owner checkout; spawn in a linked worktree or pass --allow-owner",
+                    cwd.display()
+                );
+            }
         }
+        CheckoutPolicy::AllowOwner => {}
     }
 
     let lead_client = (opts.role == SpawnRole::SpaceLead)
@@ -500,20 +828,67 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         opts.effort.as_deref(),
     );
 
-    let raw_prompt = if let Some(ref tf) = opts.task_file {
+    let mut materialized_brief: Option<MaterializedBrief> = None;
+    let raw_prompt = if opts.inline_brief.is_present() {
+        let space_label = opts
+            .space
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                space_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or(resolved_space.as_deref())
+            .unwrap_or("default");
+        let planned = plan_inline_brief(
+            &herdr_lead_root(),
+            space_label,
+            &name,
+            &cwd,
+            &opts.inline_brief,
+        )?;
+        match opts.brief_lint {
+            BriefLintPolicy::Enforce => {
+                let issues =
+                    fleet_core::brief_lint::lint_brief(&planned.content, caller_session.as_deref());
+                if !issues.is_empty() {
+                    let details: Vec<String> = issues.iter().map(|i| format!("  - {i}")).collect();
+                    bail!(
+                        "brief-lint failed for inline brief {} ({} issue(s)):\n{}\n(pass --no-brief-lint to bypass)",
+                        planned.brief_path.display(),
+                        issues.len(),
+                        details.join("\n"),
+                    );
+                }
+            }
+            BriefLintPolicy::Skip => {}
+        }
+        if matches!(opts.run_mode, RunMode::Execute) {
+            write_materialized_brief(&planned)?;
+        }
+        let text = planned.content.clone();
+        materialized_brief = Some(planned);
+        Some(text)
+    } else if let Some(ref tf) = opts.task_file {
         let expanded = expand_tilde(tf);
         let text = std::fs::read_to_string(&expanded).with_context(|| format!("read {tf}"))?;
-        if !opts.no_brief_lint {
-            let issues = fleet_core::brief_lint::lint_brief(&text, caller_session.as_deref());
-            if !issues.is_empty() {
-                let details: Vec<String> = issues.iter().map(|i| format!("  - {i}")).collect();
-                bail!(
-                    "brief-lint failed for {} ({} issue(s)):\n{}\n(pass --no-brief-lint to bypass)",
-                    expanded.display(),
-                    issues.len(),
-                    details.join("\n"),
-                );
+        match opts.brief_lint {
+            BriefLintPolicy::Enforce => {
+                let issues = fleet_core::brief_lint::lint_brief(&text, caller_session.as_deref());
+                if !issues.is_empty() {
+                    let details: Vec<String> = issues.iter().map(|i| format!("  - {i}")).collect();
+                    bail!(
+                        "brief-lint failed for {} ({} issue(s)):\n{}\n(pass --no-brief-lint to bypass)",
+                        expanded.display(),
+                        issues.len(),
+                        details.join("\n"),
+                    );
+                }
             }
+            BriefLintPolicy::Skip => {}
         }
         Some(text)
     } else {
@@ -537,20 +912,29 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
     if let Some(ref tid) = trace_id {
         metadata.insert("fleet.trace_id".to_owned(), tid.clone());
     }
-    if opts.hidden {
-        metadata.insert("fleet.hidden".to_owned(), "1".to_owned());
+    match opts.visibility {
+        VisibilityMode::HiddenBackground => {
+            metadata.insert("fleet.hidden".to_owned(), "1".to_owned());
+        }
+        VisibilityMode::VisibleTab => {}
     }
-    if opts.keep_open {
-        metadata.insert(KEEP_OPEN_LABEL_KEY.to_owned(), "1".to_owned());
+    match opts.tab_retention {
+        TabRetention::KeepOpen => {
+            metadata.insert(KEEP_OPEN_LABEL_KEY.to_owned(), "1".to_owned());
+        }
+        TabRetention::AutoCloseOnDeliver => {}
     }
 
     let child_defaults_path = cfg.workers.child_defaults_path.clone();
     let load_defaults = |cid: &str| load_child_default(cid, child_defaults_path.as_deref());
     let is_installed = |bin: &str| commands::probe_tool(bin);
-    let fallback_mode = if opts.no_fallback {
-        FallbackMode::FailFastNoFallback
-    } else {
-        FallbackMode::AllowSubscriptionFallback
+    let fallback_mode = match opts.fallback {
+        FallbackPolicy::FailFast => FallbackMode::FailFastNoFallback,
+        FallbackPolicy::AllowSubscriptionFallback => FallbackMode::AllowSubscriptionFallback,
+    };
+    let fast = match opts.speed {
+        SpeedMode::Fast => true,
+        SpeedMode::Standard => false,
     };
     let coord_req = CoordinatedSpawnRequest {
         label: name.clone(),
@@ -562,7 +946,7 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         explicit_model: resolved_model,
         explicit_effort: resolved_effort,
         job_class: opts.job_class.clone(),
-        fast: opts.fast,
+        fast,
         reason: opts.reason.clone(),
         prompt,
         extra_args: opts.extra_args.clone(),
@@ -578,82 +962,92 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
     let probe = SystemEntitlementProbe::from_env();
     let now_ms = SystemClock.now_ms();
 
-    if opts.dry_run {
-        #[cfg(feature = "herdr")]
-        let spawn_path: Option<String> = if host.name() == "herdr" {
-            Some(fleet_host_herdr::current_canonical_path(
-                &cfg.session_host.extra_path,
-            ))
-        } else {
-            std::env::var("PATH").ok()
-        };
-        #[cfg(not(feature = "herdr"))]
-        let spawn_path: Option<String> = std::env::var("PATH").ok();
-
-        let (resolution, _snaps) =
-            preview_launch_resolution(&cfg, &registry, &probe, &coord_req, now_ms)?;
-        let (eff_profile, argv, env_map, account_out, billing_out) =
-            if let Some(sel) = resolution.selected() {
-                let p = registry.resolve(&sel.client_id)?;
-                let mut cmd = build_profile_launch_argv(
-                    &p,
-                    &ProfileLaunchRequest {
-                        model: sel.model.clone(),
-                        effort: sel.effort.clone(),
-                        fast: opts.fast,
-                        reason: opts.reason.clone(),
-                        prompt: coord_req.prompt.clone(),
-                        cwd: Some(cwd.clone()),
-                    },
-                )?;
-                if !opts.extra_args.is_empty() {
-                    cmd.extend(opts.extra_args.iter().cloned());
-                }
-                (
-                    p,
-                    cmd,
-                    sel.env.clone(),
-                    sel.account.clone(),
-                    Some(sel.billing),
-                )
+    match opts.run_mode {
+        RunMode::DryRun => {
+            #[cfg(feature = "herdr")]
+            let spawn_path: Option<String> = if host.name() == "herdr" {
+                Some(fleet_host_herdr::current_canonical_path(
+                    &cfg.session_host.extra_path,
+                ))
             } else {
-                (profile.clone(), Vec::new(), BTreeMap::new(), None, None)
+                std::env::var("PATH").ok()
             };
+            #[cfg(not(feature = "herdr"))]
+            let spawn_path: Option<String> = std::env::var("PATH").ok();
 
-        let mut dry_metadata = metadata;
-        if !dry_metadata.contains_key("herdr.role") {
-            dry_metadata.insert("fleet.client".to_owned(), eff_profile.id.clone());
-        }
-        if let Some(ref acct) = account_out {
-            dry_metadata.insert("fleet.account".to_owned(), acct.clone());
-        }
+            let (resolution, _snaps) =
+                preview_launch_resolution(&cfg, &registry, &probe, &coord_req, now_ms)?;
+            let (eff_profile, argv, env_map, account_out, billing_out) =
+                if let Some(sel) = resolution.selected() {
+                    let p = registry.resolve(&sel.client_id)?;
+                    let mut cmd = build_profile_launch_argv(
+                        &p,
+                        &ProfileLaunchRequest {
+                            model: sel.model.clone(),
+                            effort: sel.effort.clone(),
+                            fast,
+                            reason: opts.reason.clone(),
+                            prompt: coord_req.prompt.clone(),
+                            cwd: Some(cwd.clone()),
+                        },
+                    )?;
+                    if !opts.extra_args.is_empty() {
+                        cmd.extend(opts.extra_args.iter().cloned());
+                    }
+                    (
+                        p,
+                        cmd,
+                        sel.env.clone(),
+                        sel.account.clone(),
+                        Some(sel.billing),
+                    )
+                } else {
+                    (profile.clone(), Vec::new(), BTreeMap::new(), None, None)
+                };
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "dry_run": true,
-                "host": host.name(),
-                "name": name,
-                "client": eff_profile.id,
-                "account": account_out,
-                "billing": billing_out,
-                "trust_strategy": eff_profile.trust_strategy,
-                "workspace": resolved_space,
-                "parent": caller_session,
-                "cwd": cwd,
-                "argv": argv,
-                "env": env_map,
-                "path": spawn_path,
-                "hidden": opts.hidden,
-                "trace_id": trace_id,
-                "metadata": dry_metadata,
-                "resolution": resolution,
-            }))?
-        );
-        return Ok(());
+            let mut dry_metadata = metadata;
+            if !dry_metadata.contains_key("herdr.role") {
+                dry_metadata.insert("fleet.client".to_owned(), eff_profile.id.clone());
+            }
+            if let Some(ref acct) = account_out {
+                dry_metadata.insert("fleet.account".to_owned(), acct.clone());
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": true,
+                    "host": host.name(),
+                    "name": name,
+                    "client": eff_profile.id,
+                    "account": account_out,
+                    "billing": billing_out,
+                    "trust_strategy": eff_profile.trust_strategy,
+                    "workspace": resolved_space,
+                    "parent": caller_session,
+                    "cwd": cwd,
+                    "worktree": prepared_wt.as_ref().map(|w| serde_json::json!({
+                        "repo": w.repo_root,
+                        "path": w.worktree_dir,
+                        "branch": w.branch,
+                    })),
+                    "brief_path": materialized_brief.as_ref().map(|b| &b.brief_path),
+                    "report_path": materialized_brief.as_ref().map(|b| &b.report_path),
+                    "argv": argv,
+                    "env": env_map,
+                    "path": spawn_path,
+                    "hidden": matches!(opts.visibility, VisibilityMode::HiddenBackground),
+                    "trace_id": trace_id,
+                    "metadata": dry_metadata,
+                    "resolution": resolution,
+                }))?
+            );
+            return Ok(());
+        }
+        RunMode::Execute => {}
     }
 
-    let outcome = execute_spawn_with_fallback(
+    let outcome = match execute_spawn_with_fallback(
         &cfg,
         &registry,
         &probe,
@@ -661,19 +1055,37 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         &SystemAlertSink,
         &coord_req,
         now_ms,
-    )?;
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            if let Some(ref wt) = prepared_wt
+                && wt.created
+            {
+                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir, true, true);
+            }
+            return Err(err.into());
+        }
+    };
 
     let created = outcome.session;
     let selected = outcome.selected;
     let argv = outcome.argv;
     let trust_prep = outcome.trust;
 
-    if !opts.hidden && !created.is_mounted() {
-        bail!(
-            "session {} was created with attachment={} and is NOT mounted in a visible workspace tab",
-            created.id,
-            created.attachment.state_label()
-        );
+    match opts.visibility {
+        VisibilityMode::VisibleTab if !created.is_mounted() => {
+            if let Some(ref wt) = prepared_wt
+                && wt.created
+            {
+                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir, true, true);
+            }
+            bail!(
+                "session {} was created with attachment={} and is NOT mounted in a visible workspace tab",
+                created.id,
+                created.attachment.state_label()
+            );
+        }
+        VisibilityMode::VisibleTab | VisibilityMode::HiddenBackground => {}
     }
 
     if opts.role == SpawnRole::Worker {
@@ -699,70 +1111,80 @@ pub(crate) fn cmd_spawn(opts: &SpawnOpts) -> Result<()> {
         .map(|caller| find_open_done_children(host.as_ref(), caller, &created.id))
         .unwrap_or_default();
 
-    if opts.json {
-        let open_done_ids: Vec<&str> = open_done.iter().map(|s| s.id.as_str()).collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "session": created,
-                "client": selected.client_id,
-                "account": selected.account,
-                "billing": selected.billing,
-                "env": selected.env,
-                "trust": trust_prep,
-                "argv": argv,
-                "resolution": outcome.resolution,
-                "runtime_rejections": outcome.runtime_rejections,
-                "open_done_children": open_done_ids,
-            }))?
-        );
-    } else {
-        match &outcome.resolution {
-            FallbackResolution::FallbackSameClient {
-                from_account,
-                reason,
-                ..
-            } => {
-                eprintln!(
-                    "Notice: {} account {} unavailable ({reason}); fell back to subscription account {}",
-                    selected.client_id,
-                    from_account.as_deref().unwrap_or("default"),
-                    selected.account.as_deref().unwrap_or("default"),
-                );
-            }
-            FallbackResolution::FallbackOtherClient {
-                from_client,
-                reason,
-                ..
-            } => {
-                eprintln!(
-                    "Notice: client '{from_client}' unavailable ({reason}); fell back to subscription client '{}' (model={})",
-                    selected.client_id,
-                    selected.model.as_deref().unwrap_or("default"),
-                );
-            }
-            FallbackResolution::Primary { .. }
-            | FallbackResolution::ExplicitApiSelected { .. }
-            | FallbackResolution::Blocked { .. } => {}
+    match opts.output {
+        OutputFormat::Json => {
+            let open_done_ids: Vec<&str> = open_done.iter().map(|s| s.id.as_str()).collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "session": created,
+                    "client": selected.client_id,
+                    "account": selected.account,
+                    "billing": selected.billing,
+                    "env": selected.env,
+                    "trust": trust_prep,
+                    "argv": argv,
+                    "worktree": prepared_wt.as_ref().map(|w| serde_json::json!({
+                        "repo": w.repo_root,
+                        "path": w.worktree_dir,
+                        "branch": w.branch,
+                    })),
+                    "brief_path": materialized_brief.as_ref().map(|b| &b.brief_path),
+                    "report_path": materialized_brief.as_ref().map(|b| &b.report_path),
+                    "resolution": outcome.resolution,
+                    "runtime_rejections": outcome.runtime_rejections,
+                    "open_done_children": open_done_ids,
+                }))?
+            );
         }
-        if std::io::stdout().is_terminal()
-            && let Ok(eff_profile) = registry.resolve(&selected.client_id)
-            && let Some(osc) = format_osc_7577_resume_metadata(&eff_profile, &created.id, &cwd)
-        {
-            print!("{osc}");
-        }
-        println!(
-            "Spawned {} ({}) -> terminal={} space={} tab={} attachment={} status={}",
-            name,
-            selected.client_id,
-            created.id,
-            created.workspace_id().unwrap_or("-"),
-            created.tab_id().unwrap_or("-"),
-            created.attachment.state_label(),
-            status_str(created.status),
-        );
-        if let Some(note) = format_done_children_reminder(&open_done) {
-            eprintln!("{note}");
+        OutputFormat::Human => {
+            match &outcome.resolution {
+                FallbackResolution::FallbackSameClient {
+                    from_account,
+                    reason,
+                    ..
+                } => {
+                    eprintln!(
+                        "Notice: {} account {} unavailable ({reason}); fell back to subscription account {}",
+                        selected.client_id,
+                        from_account.as_deref().unwrap_or("default"),
+                        selected.account.as_deref().unwrap_or("default"),
+                    );
+                }
+                FallbackResolution::FallbackOtherClient {
+                    from_client,
+                    reason,
+                    ..
+                } => {
+                    eprintln!(
+                        "Notice: client '{from_client}' unavailable ({reason}); fell back to subscription client '{}' (model={})",
+                        selected.client_id,
+                        selected.model.as_deref().unwrap_or("default"),
+                    );
+                }
+                FallbackResolution::Primary { .. }
+                | FallbackResolution::ExplicitApiSelected { .. }
+                | FallbackResolution::Blocked { .. } => {}
+            }
+            if std::io::stdout().is_terminal()
+                && let Ok(eff_profile) = registry.resolve(&selected.client_id)
+                && let Some(osc) = format_osc_7577_resume_metadata(&eff_profile, &created.id, &cwd)
+            {
+                print!("{osc}");
+            }
+            println!(
+                "Spawned {} ({}) -> terminal={} space={} tab={} attachment={} status={}",
+                name,
+                selected.client_id,
+                created.id,
+                created.workspace_id().unwrap_or("-"),
+                created.tab_id().unwrap_or("-"),
+                created.attachment.state_label(),
+                status_str(created.status),
+            );
+            if let Some(note) = format_done_children_reminder(&open_done) {
+                eprintln!("{note}");
+            }
         }
     }
     Ok(())
@@ -946,7 +1368,7 @@ fn select_close_targets(
     caller_session: Option<&str>,
     resolved_space: Option<&str>,
 ) -> Result<Vec<SessionInfo>> {
-    if opts.terminals.is_empty() && !opts.done {
+    if opts.terminals.is_empty() && matches!(opts.scope, CloseScope::ExplicitOnly) {
         bail!("specify terminal ID(s)/name(s) or pass --done");
     }
 
@@ -966,37 +1388,40 @@ fn select_close_targets(
         }
     }
 
-    if opts.done {
-        if let Some(space_id) = resolved_space {
-            for s in sessions {
-                if s.is_live()
-                    && s.workspace_id() == Some(space_id)
-                    && s.parent_id.is_some()
-                    && s.status == AgentStatus::Done
-                    && caller_session.is_none_or(|c| s.id != c)
-                    && !keep_open_ids.contains(&s.id)
-                    && seen.insert(s.id.clone())
-                {
-                    selected.push(s.clone());
+    match opts.scope {
+        CloseScope::DoneChildren => {
+            if let Some(space_id) = resolved_space {
+                for s in sessions {
+                    if s.is_live()
+                        && s.workspace_id() == Some(space_id)
+                        && s.parent_id.is_some()
+                        && s.status == AgentStatus::Done
+                        && caller_session.is_none_or(|c| s.id != c)
+                        && !keep_open_ids.contains(&s.id)
+                        && seen.insert(s.id.clone())
+                    {
+                        selected.push(s.clone());
+                    }
                 }
-            }
-        } else if let Some(caller) = caller_session {
-            for s in sessions {
-                if s.is_live()
-                    && s.parent_id.as_deref() == Some(caller)
-                    && s.status == AgentStatus::Done
-                    && s.id != caller
-                    && !keep_open_ids.contains(&s.id)
-                    && seen.insert(s.id.clone())
-                {
-                    selected.push(s.clone());
+            } else if let Some(caller) = caller_session {
+                for s in sessions {
+                    if s.is_live()
+                        && s.parent_id.as_deref() == Some(caller)
+                        && s.status == AgentStatus::Done
+                        && s.id != caller
+                        && !keep_open_ids.contains(&s.id)
+                        && seen.insert(s.id.clone())
+                    {
+                        selected.push(s.clone());
+                    }
                 }
+            } else {
+                bail!(
+                    "cannot determine caller session; run inside a lead terminal or pass --space <name|id>"
+                );
             }
-        } else {
-            bail!(
-                "cannot determine caller session; run inside a lead terminal or pass --space <name|id>"
-            );
         }
+        CloseScope::ExplicitOnly => {}
     }
 
     for raw in &opts.terminals {
@@ -1004,34 +1429,37 @@ fn select_close_targets(
         if caller_session.is_some_and(|c| target.id == c) {
             bail!("refused: cannot close caller session {}", target.id);
         }
-        if !opts.force {
-            if let Some(caller) = caller_session {
-                if target.parent_id.as_deref() != Some(caller) {
+        match opts.guard {
+            CloseGuard::EnforceOwnershipAndStatus => {
+                if let Some(caller) = caller_session {
+                    if target.parent_id.as_deref() != Some(caller) {
+                        bail!(
+                            "refused: {} ({}) is not a child of caller {} (parent={}); pass --force to override",
+                            target.id,
+                            display_name(target),
+                            caller,
+                            target.parent_id.as_deref().unwrap_or("-"),
+                        );
+                    }
+                } else if target.parent_id.is_none() {
                     bail!(
-                        "refused: {} ({}) is not a child of caller {} (parent={}); pass --force to override",
+                        "refused: {} ({}) is a top-level session with no parent; pass --force to override",
                         target.id,
                         display_name(target),
-                        caller,
-                        target.parent_id.as_deref().unwrap_or("-"),
                     );
                 }
-            } else if target.parent_id.is_none() {
-                bail!(
-                    "refused: {} ({}) is a top-level session with no parent; pass --force to override",
-                    target.id,
-                    display_name(target),
-                );
+                if target.is_live()
+                    && matches!(target.status, AgentStatus::Working | AgentStatus::Blocked)
+                {
+                    bail!(
+                        "refused: {} ({}) is {}; pass --force to override",
+                        target.id,
+                        display_name(target),
+                        status_str(target.status),
+                    );
+                }
             }
-            if target.is_live()
-                && matches!(target.status, AgentStatus::Working | AgentStatus::Blocked)
-            {
-                bail!(
-                    "refused: {} ({}) is {}; pass --force to override",
-                    target.id,
-                    display_name(target),
-                    status_str(target.status),
-                );
-            }
+            CloseGuard::ForceOverride => {}
         }
         if seen.insert(target.id.clone()) {
             selected.push(target.clone());
@@ -1120,19 +1548,23 @@ fn run_close_with_host(
     };
     let sessions = host.list_all_sessions()?;
     let targets = select_close_targets(&sessions, opts, caller_session, resolved_space.as_deref())?;
-    let outcome = if opts.done && !opts.force {
-        partition_done_targets(host, opts, targets, open_jobs)
-    } else {
-        CloseOutcome {
+    let outcome = match (opts.scope, opts.guard) {
+        (CloseScope::DoneChildren, CloseGuard::EnforceOwnershipAndStatus) => {
+            partition_done_targets(host, opts, targets, open_jobs)
+        }
+        (CloseScope::ExplicitOnly, _) | (_, CloseGuard::ForceOverride) => CloseOutcome {
             closed: targets,
             kept: Vec::new(),
-        }
+        },
     };
-    if !opts.dry_run {
-        for target in &outcome.closed {
-            host.close_session(&target.id)
-                .with_context(|| format!("close session {}", target.id))?;
+    match opts.run_mode {
+        RunMode::Execute => {
+            for target in &outcome.closed {
+                host.close_session(&target.id)
+                    .with_context(|| format!("close session {}", target.id))?;
+            }
         }
+        RunMode::DryRun => {}
     }
     Ok(outcome)
 }
@@ -1177,21 +1609,24 @@ pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
     let outcome = run_close_with_host(host.as_ref(), opts, caller.as_deref(), &open_jobs)?;
     let targets = &outcome.closed;
 
-    if opts.json {
-        let kept: Vec<serde_json::Value> = outcome
-            .kept
-            .iter()
-            .map(|(s, reason)| serde_json::json!({"id": s.id, "reason": reason.to_string()}))
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "dry_run": opts.dry_run,
-                "closed": targets,
-                "kept": kept,
-            }))?
-        );
-        return Ok(());
+    match opts.output {
+        OutputFormat::Json => {
+            let kept: Vec<serde_json::Value> = outcome
+                .kept
+                .iter()
+                .map(|(s, reason)| serde_json::json!({"id": s.id, "reason": reason.to_string()}))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": matches!(opts.run_mode, RunMode::DryRun),
+                    "closed": targets,
+                    "kept": kept,
+                }))?
+            );
+            return Ok(());
+        }
+        OutputFormat::Human => {}
     }
     for (s, reason) in &outcome.kept {
         println!(
@@ -1203,10 +1638,9 @@ pub(crate) fn cmd_close(opts: &CloseOpts) -> Result<()> {
     if targets.is_empty() {
         println!("No done child sessions to close.");
     } else {
-        let verb = if opts.dry_run {
-            "Would close"
-        } else {
-            "Closed"
+        let verb = match opts.run_mode {
+            RunMode::DryRun => "Would close",
+            RunMode::Execute => "Closed",
         };
         for s in targets {
             println!(
@@ -1254,6 +1688,60 @@ fn build_lead_transfer_prompt(handoff: &Path, custom: Option<&str>) -> String {
     )
 }
 
+fn build_lead_transfer_spawn_opts(
+    opts: &LeadTransferOpts,
+    cwd: &Path,
+    resolved_space: Option<&str>,
+    handoff: &Path,
+) -> SpawnOpts {
+    let tab_name = opts
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || resolved_space.map_or_else(|| "lead".to_owned(), |sp| format!("{sp}-lead")),
+            str::to_owned,
+        );
+    let prompt = build_lead_transfer_prompt(handoff, opts.prompt.as_deref());
+    SpawnOpts {
+        name: tab_name,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        worktree: None,
+        space: resolved_space.map(str::to_owned),
+        client: opts.client.clone(),
+        account: None,
+        fallback: FallbackPolicy::AllowSubscriptionFallback,
+        model: opts.model.clone(),
+        effort: opts.effort.clone(),
+        speed: SpeedMode::Standard,
+        reason: "lead transfer".to_owned(),
+        job_class: None,
+        task: Some(prompt),
+        task_file: None,
+        inline_brief: InlineBriefInput::default(),
+        brief_lint: BriefLintPolicy::Skip,
+        tab_retention: TabRetention::AutoCloseOnDeliver,
+        repo: None,
+        branch: None,
+        parent_link: ParentLinkPolicy::DetachedRoot,
+        role: SpawnRole::SpaceLead,
+        checkout_policy: CheckoutPolicy::AllowOwner,
+        visibility: VisibilityMode::VisibleTab,
+        run_mode: if opts.dry_run {
+            RunMode::DryRun
+        } else {
+            RunMode::Execute
+        },
+        output: if opts.json {
+            OutputFormat::Json
+        } else {
+            OutputFormat::Human
+        },
+        extra_args: Vec::new(),
+    }
+}
+
 pub(crate) fn cmd_lead_transfer(opts: &LeadTransferOpts) -> Result<()> {
     let cfg = commands::load_config_or_default();
     let host = commands::build_session_host(&cfg)?;
@@ -1293,48 +1781,8 @@ pub(crate) fn cmd_lead_transfer(opts: &LeadTransferOpts) -> Result<()> {
         .resolve_workspace(space_hint.as_deref(), &cwd, caller_session.as_deref())
         .context("resolve target workspace for lead transfer")?;
 
-    let tab_name = opts
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || {
-                resolved_space
-                    .as_deref()
-                    .map_or_else(|| "lead".to_owned(), |sp| format!("{sp}-lead"))
-            },
-            str::to_owned,
-        );
-
-    let prompt = build_lead_transfer_prompt(&handoff, opts.prompt.as_deref());
-
-    let spawn_opts = SpawnOpts {
-        name: tab_name,
-        cwd: Some(cwd.to_string_lossy().into_owned()),
-        space: resolved_space.clone(),
-        client: opts.client.clone(),
-        account: None,
-        no_fallback: false,
-        model: opts.model.clone(),
-        effort: opts.effort.clone(),
-        fast: false,
-        reason: "lead transfer".to_owned(),
-        job_class: None,
-        task: Some(prompt),
-        task_file: None,
-        no_brief_lint: true,
-        keep_open: false,
-        repo: None,
-        branch: None,
-        no_parent: true,
-        role: SpawnRole::SpaceLead,
-        allow_owner: true,
-        hidden: false,
-        dry_run: opts.dry_run,
-        json: opts.json,
-        extra_args: Vec::new(),
-    };
+    let spawn_opts =
+        build_lead_transfer_spawn_opts(opts, &cwd, resolved_space.as_deref(), &handoff);
 
     if opts.dry_run {
         return cmd_spawn(&spawn_opts);
@@ -1363,25 +1811,297 @@ pub(crate) fn cmd_lead_transfer(opts: &LeadTransferOpts) -> Result<()> {
     }
 }
 
-pub(crate) fn cmd_clients(json: bool) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LeadJobSummary {
+    pub(crate) id: String,
+    pub(crate) repo: String,
+    pub(crate) branch: String,
+    pub(crate) state: JobState,
+    pub(crate) attempt: u64,
+    pub(crate) lease_epoch: u64,
+    pub(crate) session_id: Option<String>,
+    pub(crate) note: Option<String>,
+}
+
+impl From<&JobRecord> for LeadJobSummary {
+    fn from(j: &JobRecord) -> Self {
+        Self {
+            id: j.id.clone(),
+            repo: j.repo.clone(),
+            branch: j.branch.clone(),
+            state: j.state,
+            attempt: j.attempt.0,
+            lease_epoch: j.lease_epoch.0,
+            session_id: j.session_id.clone(),
+            note: j.note.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LeadWorkerStatus {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) status: AgentStatus,
+    pub(crate) attachment: String,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) agent: Option<String>,
+    pub(crate) turn: Option<u64>,
+    pub(crate) health_error: Option<String>,
+    pub(crate) job: Option<LeadJobSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LeadStatusView {
+    pub(crate) space: Option<String>,
+    pub(crate) lead_session: Option<String>,
+    pub(crate) workers: Vec<LeadWorkerStatus>,
+    pub(crate) open_jobs: Vec<LeadJobSummary>,
+    pub(crate) orphan_count: usize,
+    pub(crate) orphans: Vec<String>,
+}
+
+fn is_session_space_lead(host: &dyn SessionHost, s: &SessionInfo, space_id: Option<&str>) -> bool {
+    let explicit_role = matches!(
+        host.get_label(&s.id, "herdr.role"),
+        Ok(Some(role)) if matches!(role.trim(), "lead" | "coordinator")
+    );
+    let explicit_space = space_id.is_some_and(|sp| {
+        matches!(
+            host.get_label(&s.id, "herdr.lead.space"),
+            Ok(Some(ls)) if ls.trim() == sp
+        )
+    });
+    explicit_role || explicit_space
+}
+
+pub(crate) fn build_lead_status_view(
+    host: &dyn SessionHost,
+    sessions: &[SessionInfo],
+    open_jobs: &[JobRecord],
+    space_id: Option<&str>,
+    caller_session: Option<&str>,
+) -> LeadStatusView {
+    let by_id: BTreeMap<String, &SessionInfo> =
+        sessions.iter().map(|s| (s.id.clone(), s)).collect();
+    let scoped: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| {
+            s.is_live() && space_id.is_none_or(|want| session_matches_workspace(s, &by_id, want))
+        })
+        .collect();
+
+    let lead_session = scoped
+        .iter()
+        .find(|s| is_session_space_lead(host, s, space_id))
+        .map(|s| s.id.clone())
+        .or_else(|| {
+            caller_session
+                .and_then(|c| scoped.iter().find(|s| s.id == c))
+                .map(|s| s.id.clone())
+        })
+        .or_else(|| {
+            scoped
+                .iter()
+                .find(|s| s.parent_id.is_none())
+                .map(|s| s.id.clone())
+        });
+
+    let job_by_session: BTreeMap<&str, &JobRecord> = open_jobs
+        .iter()
+        .filter_map(|j| j.session_id.as_deref().map(|sid| (sid, j)))
+        .collect();
+    let job_by_id: BTreeMap<&str, &JobRecord> =
+        open_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+
+    let mut workers = Vec::new();
+    let mut orphans = Vec::new();
+    let mut scoped_session_ids = BTreeSet::new();
+    let mut scoped_worker_names = BTreeSet::new();
+
+    for s in &scoped {
+        scoped_session_ids.insert(s.id.as_str());
+        if !s.is_mounted() {
+            orphans.push(s.id.clone());
+        }
+        let is_lead = lead_session.as_deref() == Some(s.id.as_str());
+        if is_lead && s.parent_id.is_none() {
+            continue;
+        }
+        if !s.label.is_empty() {
+            scoped_worker_names.insert(s.label.as_str());
+        }
+        let matched_job = job_by_session
+            .get(s.id.as_str())
+            .copied()
+            .or_else(|| job_by_id.get(s.label.as_str()).copied())
+            .map(LeadJobSummary::from);
+        let health_error = host
+            .get_label(&s.id, "fleet.error")
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        workers.push(LeadWorkerStatus {
+            id: s.id.clone(),
+            name: display_name(s).to_owned(),
+            status: s.status,
+            attachment: s.attachment.state_label().to_owned(),
+            parent_id: s.parent_id.clone(),
+            agent: s.agent.clone(),
+            turn: s.turn,
+            health_error,
+            job: matched_job,
+        });
+    }
+
+    let matching_open_jobs: Vec<LeadJobSummary> = open_jobs
+        .iter()
+        .filter(|j| {
+            space_id.is_none()
+                || j.session_id
+                    .as_deref()
+                    .is_some_and(|sid| scoped_session_ids.contains(sid))
+                || scoped_worker_names.contains(j.id.as_str())
+        })
+        .map(LeadJobSummary::from)
+        .collect();
+
+    LeadStatusView {
+        space: space_id.map(str::to_owned),
+        lead_session,
+        workers,
+        open_jobs: matching_open_jobs,
+        orphan_count: orphans.len(),
+        orphans,
+    }
+}
+
+pub(crate) fn cmd_lead_status(space_filter: Option<&str>, output: OutputFormat) -> Result<()> {
     let cfg = commands::load_config_or_default();
-    let registry = ClientRegistry::with_overrides(&cfg.clients);
+    let host = commands::build_session_host(&cfg)?;
+    let caller_session = std::env::var("HC_TERMINAL_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let space_hint = space_filter
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("HERDR_SPACE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("HERDR_SPACE_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    let resolved_space = host
+        .resolve_workspace(space_hint.as_deref(), &cwd, caller_session.as_deref())
+        .context("resolve workspace for lead status")?;
+
+    let sessions = host.list_sessions()?;
+    let open_jobs = FleetStore::open(&commands::default_db_path())?.list_open_jobs()?;
+    let view = build_lead_status_view(
+        host.as_ref(),
+        &sessions,
+        &open_jobs,
+        resolved_space.as_deref(),
+        caller_session.as_deref(),
+    );
+
+    match output {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        }
+        OutputFormat::Human => {
+            println!(
+                "space={} lead={} workers={} open_jobs={} orphans={}",
+                view.space.as_deref().unwrap_or("-"),
+                view.lead_session.as_deref().unwrap_or("-"),
+                view.workers.len(),
+                view.open_jobs.len(),
+                view.orphan_count,
+            );
+            for w in &view.workers {
+                let job_part = w.job.as_ref().map_or_else(
+                    || "-".to_owned(),
+                    |j| format!("{}({:?} a{}/e{})", j.id, j.state, j.attempt, j.lease_epoch),
+                );
+                let err_part = w
+                    .health_error
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(" error={e}"));
+                println!(
+                    "  {:<8} status={:<7} attachment={:<17} name={:<20} job={}{}",
+                    w.id,
+                    status_str(w.status),
+                    w.attachment,
+                    w.name,
+                    job_part,
+                    err_part,
+                );
+            }
+            if !view.orphans.is_empty() {
+                println!(
+                    "  orphans: {} (repair with `fleet attach --orphans`)",
+                    view.orphans.join(", ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_client_catalog_rows(
+    cfg: &fleet_core::config::FleetConfig,
+    registry: &ClientRegistry,
+    is_installed: impl Fn(&str) -> bool,
+) -> Vec<serde_json::Value> {
     let lead_client_id = cfg
         .lead
         .client
         .as_deref()
         .and_then(|c| registry.lookup(c))
         .map(|p| p.id);
-    let rows: Vec<serde_json::Value> = registry
+    registry
         .list()
         .into_iter()
         .map(|p| {
-            let installed = commands::probe_tool(&p.executable);
+            let installed = is_installed(&p.executable);
             let (def_model, def_effort) =
                 load_child_default(&p.id, cfg.workers.child_defaults_path.as_deref());
             let is_lead_default = lead_client_id.as_deref() == Some(p.id.as_str());
             let lead_model = is_lead_default.then(|| cfg.lead.model.clone()).flatten();
             let lead_effort = is_lead_default.then(|| cfg.lead.effort.clone()).flatten();
+            let effective_default_model = p.default_model.clone().or(def_model);
+            let effective_default_effort = p.default_effort.clone().or(def_effort);
+            let argv_model = lead_model
+                .clone()
+                .or_else(|| effective_default_model.clone());
+            let argv_effort = if lead_model.is_some() {
+                lead_effort.clone()
+            } else {
+                lead_effort
+                    .clone()
+                    .or_else(|| effective_default_effort.clone())
+            };
+            let mut lead_profile = p.clone();
+            if lead_model.is_some() && lead_effort.is_none() {
+                lead_profile.default_effort = None;
+            }
+            let lead_argv = build_profile_launch_argv(
+                &lead_profile,
+                &ProfileLaunchRequest {
+                    model: argv_model,
+                    effort: argv_effort,
+                    fast: false,
+                    reason: "lead default".to_owned(),
+                    prompt: None,
+                    cwd: None,
+                },
+            )
+            .ok();
             serde_json::json!({
                 "id": p.id,
                 "executable": p.executable,
@@ -1391,14 +2111,21 @@ pub(crate) fn cmd_clients(json: bool) -> Result<()> {
                 "prompt_flag": p.prompt_flag,
                 "supports_effort": p.supports_effort(),
                 "trust_strategy": p.trust_strategy,
-                "default_model": p.default_model.clone().or(def_model),
-                "default_effort": p.default_effort.clone().or(def_effort),
+                "default_model": effective_default_model,
+                "default_effort": effective_default_effort,
                 "is_lead_default": is_lead_default,
                 "lead_model": lead_model,
                 "lead_effort": lead_effort,
+                "lead_argv": lead_argv,
             })
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn cmd_clients(json: bool) -> Result<()> {
+    let cfg = commands::load_config_or_default();
+    let registry = ClientRegistry::with_overrides(&cfg.clients);
+    let rows = build_client_catalog_rows(&cfg, &registry, commands::probe_tool);
 
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -1459,12 +2186,12 @@ mod tests {
     fn base_opts() -> CloseOpts {
         CloseOpts {
             terminals: Vec::new(),
-            done: false,
+            scope: CloseScope::ExplicitOnly,
             keep_open: Vec::new(),
             space: None,
-            force: false,
-            dry_run: false,
-            json: false,
+            guard: CloseGuard::EnforceOwnershipAndStatus,
+            run_mode: RunMode::Execute,
+            output: OutputFormat::Human,
         }
     }
 
@@ -1501,7 +2228,7 @@ mod tests {
 
         // Lead closes all own done children with --done (skips idle/working/blocked/other/self).
         let mut done_opts = base_opts();
-        done_opts.done = true;
+        done_opts.scope = CloseScope::DoneChildren;
         let done_picked = select_close_targets(&sessions, &done_opts, Some("t1"), None)?;
         let done_ids: Vec<&str> = done_picked.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(done_ids, vec!["t2"]);
@@ -1509,14 +2236,14 @@ mod tests {
         // Refuses self even with --force.
         let mut self_opts = base_opts();
         self_opts.terminals = vec!["t1".to_owned()];
-        self_opts.force = true;
+        self_opts.guard = CloseGuard::ForceOverride;
         assert!(select_close_targets(&sessions, &self_opts, Some("t1"), None).is_err());
 
         // Refuses another lead's child without --force; allows with --force.
         let mut other_opts = base_opts();
         other_opts.terminals = vec!["t9".to_owned()];
         assert!(select_close_targets(&sessions, &other_opts, Some("t1"), None).is_err());
-        other_opts.force = true;
+        other_opts.guard = CloseGuard::ForceOverride;
         assert_eq!(
             select_close_targets(&sessions, &other_opts, Some("t1"), None)?.len(),
             1
@@ -1527,7 +2254,7 @@ mod tests {
             let mut active_opts = base_opts();
             active_opts.terminals = vec![active.to_owned()];
             assert!(select_close_targets(&sessions, &active_opts, Some("t1"), None).is_err());
-            active_opts.force = true;
+            active_opts.guard = CloseGuard::ForceOverride;
             assert_eq!(
                 select_close_targets(&sessions, &active_opts, Some("t1"), None)?.len(),
                 1
@@ -1536,7 +2263,7 @@ mod tests {
 
         // --done with --space selects only done children in that space, never top-level t1.
         let mut sp_opts = base_opts();
-        sp_opts.done = true;
+        sp_opts.scope = CloseScope::DoneChildren;
         sp_opts.space = Some("sp-taste".to_owned());
         let sp_picked = select_close_targets(&sessions, &sp_opts, Some("t99"), Some("sp-taste"))?;
         let sp_ids: Vec<&str> = sp_picked.iter().map(|s| s.id.as_str()).collect();
@@ -1565,7 +2292,7 @@ mod tests {
         let mut top_opts = base_opts();
         top_opts.terminals = vec!["t1".to_owned()];
         assert!(select_close_targets(&sessions, &top_opts, None, None).is_err());
-        top_opts.force = true;
+        top_opts.guard = CloseGuard::ForceOverride;
         assert!(select_close_targets(&sessions, &top_opts, None, None).is_ok());
     }
 
@@ -1594,14 +2321,14 @@ mod tests {
         // FakeSessionHost starts sessions as Working; test explicit --force dry-run vs apply.
         let mut dry = base_opts();
         dry.terminals = vec![child.id.clone()];
-        dry.force = true;
-        dry.dry_run = true;
+        dry.guard = CloseGuard::ForceOverride;
+        dry.run_mode = RunMode::DryRun;
         let planned = run_close_with_host(&host, &dry, Some(&lead.id), &[])?.closed;
         assert_eq!(planned.len(), 1);
         assert_eq!(host.list_sessions()?.len(), 2);
 
         let mut apply = dry;
-        apply.dry_run = false;
+        apply.run_mode = RunMode::Execute;
         let closed = run_close_with_host(&host, &apply, Some(&lead.id), &[])?.closed;
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].id, child.id);
@@ -1646,8 +2373,8 @@ mod tests {
         let open_jobs = store.list_open_jobs()?;
 
         let mut done = base_opts();
-        done.done = true;
-        done.dry_run = true;
+        done.scope = CloseScope::DoneChildren;
+        done.run_mode = RunMode::DryRun;
         // Guard off (no ledger facts): both done children would close.
         assert_eq!(
             run_close_with_host(&host, &done, Some(&lead.id), &[])?
@@ -1656,7 +2383,7 @@ mod tests {
             2
         );
 
-        done.dry_run = false;
+        done.run_mode = RunMode::Execute;
         let outcome = run_close_with_host(&host, &done, Some(&lead.id), &open_jobs)?;
         let closed: Vec<&str> = outcome.closed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(closed, vec![accepted.id.as_str()]);
@@ -1672,7 +2399,7 @@ mod tests {
 
         // Naming the child explicitly still closes it.
         let mut explicit = base_opts();
-        explicit.done = true;
+        explicit.scope = CloseScope::DoneChildren;
         explicit.terminals = vec![busy.id.clone()];
         let outcome = run_close_with_host(&host, &explicit, Some(&lead.id), &open_jobs)?;
         assert_eq!(outcome.closed.len(), 1);
@@ -1836,7 +2563,7 @@ mod tests {
 
         // `--done --keep-open w3-flag` closes only w1 (w2 has label, w3 excluded by CLI flag).
         let mut opts = base_opts();
-        opts.done = true;
+        opts.scope = CloseScope::DoneChildren;
         opts.keep_open = vec!["w3-flag".to_owned()];
         let closed = run_close_with_host(&host, &opts, Some(&lead.id), &[])?.closed;
         let closed_ids: Vec<&str> = closed.iter().map(|s| s.id.as_str()).collect();
@@ -1960,5 +2687,232 @@ mod tests {
             build_lead_transfer_prompt(&p, Some("  custom prompt  ")),
             "custom prompt"
         );
+    }
+
+    #[test]
+    fn build_lead_status_view_joins_workers_open_jobs_and_orphans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = SimSessionHost::new();
+        let lead = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
+            label: "lead".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp-lead".to_owned()),
+            parent_session: None,
+            command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::from([
+                ("herdr.role".to_owned(), "lead".to_owned()),
+                ("herdr.lead.space".to_owned(), "sp-lead".to_owned()),
+            ]),
+        })?;
+        let w1 = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
+            label: "w-core".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp-lead".to_owned()),
+            parent_session: Some(lead.id.clone()),
+            command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        })?;
+        let orphan = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
+            label: "w-orphan".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: None,
+            parent_session: Some(lead.id.clone()),
+            command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        })?;
+        let other = host.create_session(&fleet_adapters::session_host::CreateSessionRequest {
+            label: "other-worker".to_owned(),
+            cwd: PathBuf::from("/work"),
+            workspace_hint: Some("sp-other".to_owned()),
+            parent_session: None,
+            command: vec!["agy".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        })?;
+        host.set_label(&w1.id, "fleet.error", Some("quota exhausted"))?;
+
+        let mut store = FleetStore::open_in_memory()?;
+        seed_worker_job(&mut store, "w-core", "fleet", "feat/c", &w1.id, None, 1_000)?;
+        seed_worker_job(
+            &mut store,
+            "other-worker",
+            "other",
+            "feat/o",
+            &other.id,
+            None,
+            1_000,
+        )?;
+        let open_jobs = store.list_open_jobs()?;
+        let sessions = host.list_sessions()?;
+
+        let view = build_lead_status_view(&host, &sessions, &open_jobs, Some("sp-lead"), None);
+        assert_eq!(view.lead_session.as_deref(), Some(lead.id.as_str()));
+        assert_eq!(view.workers.len(), 2);
+        assert_eq!(view.open_jobs.len(), 1);
+        assert_eq!(view.open_jobs[0].id, "w-core");
+        assert_eq!(view.orphan_count, 1);
+        assert_eq!(view.orphans, vec![orphan.id]);
+        let core_worker = view
+            .workers
+            .iter()
+            .find(|w| w.id == w1.id)
+            .ok_or("missing w1")?;
+        assert_eq!(core_worker.health_error.as_deref(), Some("quota exhausted"));
+        assert_eq!(
+            core_worker.job.as_ref().map(|j| j.id.as_str()),
+            Some("w-core")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn build_client_catalog_rows_emits_canonical_lead_argv()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = fleet_core::config::FleetConfig::default();
+        cfg.lead.client = Some("agy".to_owned());
+        cfg.lead.model = Some("gemini-4-neon-xhigh".to_owned());
+        cfg.clients.insert(
+            "agy".to_owned(),
+            fleet_core::config::ClientProfileConfig {
+                executable: "agy".to_owned(),
+                default_effort: Some("medium".to_owned()),
+                launch_flags: vec![
+                    "--dangerously-skip-permissions".to_owned(),
+                    "--settings".to_owned(),
+                    r#"{"trustedWorkspaces":["{cwd}"]}"#.to_owned(),
+                ],
+                ..Default::default()
+            },
+        );
+        let registry = ClientRegistry::with_overrides(&cfg.clients);
+        let rows = build_client_catalog_rows(&cfg, &registry, |_| true);
+        let agy = rows
+            .iter()
+            .find(|r| r.get("id").and_then(|v| v.as_str()) == Some("agy"))
+            .ok_or("missing agy row")?;
+        assert_eq!(agy.get("is_lead_default"), Some(&serde_json::json!(true)));
+        let argv: Vec<&str> = agy
+            .get("lead_argv")
+            .and_then(|v| v.as_array())
+            .ok_or("missing lead_argv")?
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "agy",
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"trustedWorkspaces":["{cwd}"]}"#,
+                "--model",
+                "gemini-4-neon-xhigh",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_brief_materializes_and_passes_brief_lint_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path().join("repo/.worktrees/w-core");
+        let planned = plan_inline_brief(
+            dir.path(),
+            "herdr",
+            "w-core",
+            &cwd,
+            &InlineBriefInput {
+                goal: Some("Implement explicit states".to_owned()),
+                done: Some("All tests green".to_owned()),
+                inputs: vec!["/tmp/spec.md".to_owned()],
+                owns: Some("Own only w-core; do not touch main".to_owned()),
+                timebox: Some("45m".to_owned()),
+            },
+        )?;
+        assert_eq!(
+            planned.brief_path,
+            dir.path().join("herdr/briefs/w-core.md")
+        );
+        assert_eq!(
+            planned.report_path,
+            dir.path().join("herdr/reports/w-core.md")
+        );
+        assert_eq!(
+            fleet_core::brief_lint::lint_brief(&planned.content, Some("t7cf")),
+            Vec::new()
+        );
+        write_materialized_brief(&planned)?;
+        assert_eq!(
+            std::fs::read_to_string(&planned.brief_path)?,
+            planned.content
+        );
+        assert!(planned.report_path.parent().is_some_and(Path::is_dir));
+
+        // Minimal `--goal` only also passes brief-lint with sensible defaults.
+        let minimal = plan_inline_brief(
+            dir.path(),
+            "herdr",
+            "w-min",
+            &cwd,
+            &InlineBriefInput {
+                goal: Some("Quick fix".to_owned()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            fleet_core::brief_lint::lint_brief(&minimal.content, None),
+            Vec::new()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_spawn_worktree_supports_dry_run_and_real_git_creation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        let repo_s = repo.to_string_lossy().into_owned();
+        for args in [
+            vec!["-C", &repo_s, "init", "-q", "-b", "main"],
+            vec![
+                "-C",
+                &repo_s,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Initial",
+            ],
+        ] {
+            let status = std::process::Command::new("git").args(&args).status()?;
+            assert!(status.success());
+        }
+
+        let spec = WorktreeSpec {
+            repo: repo_s,
+            base_ref: "HEAD".to_owned(),
+        };
+        let dry = prepare_spawn_worktree(&spec, None, "w-dry", None, RunMode::DryRun)?;
+        assert!(!dry.created);
+        assert!(!dry.worktree_dir.exists());
+        assert_eq!(dry.branch, "feat/w-dry");
+
+        let real = prepare_spawn_worktree(&spec, None, "w-real", None, RunMode::Execute)?;
+        assert!(real.created);
+        assert!(real.worktree_dir.is_dir());
+        assert!(worktree::is_registered_worktree(
+            &real.repo_root,
+            &real.worktree_dir
+        ));
+        worktree::remove_worktree(&real.repo_root, &real.worktree_dir, true, true)?;
+        Ok(())
     }
 }

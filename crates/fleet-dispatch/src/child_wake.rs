@@ -19,23 +19,42 @@ pub struct ChildWakeEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingDone {
-    child_turn: u64,
-    first_seen_ms: i64,
-    parent_id: String,
-    parent_turn_at_done: Option<u64>,
+enum ChildWakeState {
+    GracePeriod {
+        child_turn: u64,
+        first_seen_ms: i64,
+        target_id: String,
+        target_turn_at_done: Option<u64>,
+    },
+    Notified {
+        child_turn: u64,
+    },
 }
 
-/// Daemon-side safety net: wakes a parent lead if a child worker reaches `AgentStatus::Done`
-/// and the parent does not advance to a new turn within `grace_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeTarget<'a> {
+    DirectParent(&'a SessionInfo),
+    SpaceLeadFallback(&'a SessionInfo),
+}
+
+impl<'a> WakeTarget<'a> {
+    const fn session(self) -> &'a SessionInfo {
+        match self {
+            Self::DirectParent(s) | Self::SpaceLeadFallback(s) => s,
+        }
+    }
+}
+
+/// Daemon-side safety net: wakes a parent lead (or the live space lead after a lead transfer)
+/// if a child worker reaches `AgentStatus::Done` and the target does not advance to a new turn
+/// within `grace_ms`.
 ///
 /// Idempotent across daemon restarts via the `fleet.done_notified=<turn>` label on the child,
 /// and automatically re-arms if the lead sends the child another turn.
 #[derive(Debug)]
 pub struct ChildWakeWatcher {
     grace_ms: i64,
-    pending: BTreeMap<String, PendingDone>,
-    notified: BTreeMap<String, u64>,
+    states: BTreeMap<String, ChildWakeState>,
 }
 
 impl Default for ChildWakeWatcher {
@@ -48,8 +67,7 @@ impl ChildWakeWatcher {
     pub const fn new(grace_ms: i64) -> Self {
         Self {
             grace_ms,
-            pending: BTreeMap::new(),
-            notified: BTreeMap::new(),
+            states: BTreeMap::new(),
         }
     }
 
@@ -67,14 +85,14 @@ impl ChildWakeWatcher {
             .filter(|s| s.status == AgentStatus::Done && s.parent_id.is_some())
             .map(|s| s.id.as_str())
             .collect();
-        self.pending
-            .retain(|cid, _| live_done_ids.contains(cid.as_str()));
-        self.notified
-            .retain(|cid, _| by_id.contains_key(cid.as_str()));
+        self.states.retain(|cid, state| match state {
+            ChildWakeState::GracePeriod { .. } => live_done_ids.contains(cid.as_str()),
+            ChildWakeState::Notified { .. } => by_id.contains_key(cid.as_str()),
+        });
 
         let mut events = Vec::new();
         for child in &sessions {
-            if let Some(ev) = self.evaluate_child(host, child, &by_id, now_ms) {
+            if let Some(ev) = self.evaluate_child(host, child, &sessions, &by_id, now_ms) {
                 events.push(ev);
             }
         }
@@ -85,6 +103,7 @@ impl ChildWakeWatcher {
         &mut self,
         host: &dyn SessionHost,
         child: &SessionInfo,
+        sessions: &[SessionInfo],
         by_id: &BTreeMap<&str, &SessionInfo>,
         now_ms: i64,
     ) -> Option<ChildWakeEvent> {
@@ -95,69 +114,90 @@ impl ChildWakeWatcher {
             .parent_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())?;
-        let Some(parent) = by_id.get(parent_id).copied() else {
-            self.pending.remove(&child.id);
+        let Some(target) = resolve_wake_target(host, child, parent_id, sessions, by_id) else {
+            if matches!(
+                self.states.get(&child.id),
+                Some(ChildWakeState::GracePeriod { .. })
+            ) {
+                self.states.remove(&child.id);
+            }
             return None;
         };
+        let target_session = target.session();
+        let target_id = target_session.id.as_str();
 
         let child_turn = child.turn.unwrap_or(0);
-        if self.notified.get(&child.id) == Some(&child_turn) {
-            self.pending.remove(&child.id);
-            return None;
-        }
-
         let token = child_turn.to_string();
-        let same_pending = self
-            .pending
-            .get(&child.id)
-            .is_some_and(|p| p.child_turn == child_turn && p.parent_id.as_str() == parent_id);
 
-        if !same_pending {
-            if is_label_notified(host, &child.id, &token) {
-                self.notified.insert(child.id.clone(), child_turn);
-                self.pending.remove(&child.id);
+        let (first_seen_ms, target_turn_at_done) = match self.states.get(&child.id) {
+            Some(ChildWakeState::Notified { child_turn: done }) if *done == child_turn => {
                 return None;
             }
-            self.pending.insert(
-                child.id.clone(),
-                PendingDone {
-                    child_turn,
-                    first_seen_ms: now_ms,
-                    parent_id: parent_id.to_owned(),
-                    parent_turn_at_done: parent.turn,
-                },
-            );
-            return None;
-        }
+            Some(ChildWakeState::GracePeriod {
+                child_turn: armed_turn,
+                first_seen_ms,
+                target_id: armed_target,
+                target_turn_at_done,
+            }) if *armed_turn == child_turn && armed_target.as_str() == target_id => {
+                (*first_seen_ms, *target_turn_at_done)
+            }
+            None | Some(ChildWakeState::GracePeriod { .. } | ChildWakeState::Notified { .. }) => {
+                if is_label_notified(host, &child.id, &token) {
+                    self.states
+                        .insert(child.id.clone(), ChildWakeState::Notified { child_turn });
+                    return None;
+                }
+                self.states.insert(
+                    child.id.clone(),
+                    ChildWakeState::GracePeriod {
+                        child_turn,
+                        first_seen_ms: now_ms,
+                        target_id: target_id.to_owned(),
+                        target_turn_at_done: target_session.turn,
+                    },
+                );
+                return None;
+            }
+        };
 
-        let entry = self.pending.get(&child.id)?.clone();
-        if let (Some(before), Some(now_turn)) = (entry.parent_turn_at_done, parent.turn)
+        if let (Some(before), Some(now_turn)) = (target_turn_at_done, target_session.turn)
             && now_turn > before
         {
             let _ = host.set_label(&child.id, DONE_NOTIFIED_LABEL_KEY, Some(&token));
-            self.notified.insert(child.id.clone(), child_turn);
-            self.pending.remove(&child.id);
+            self.states
+                .insert(child.id.clone(), ChildWakeState::Notified { child_turn });
             return None;
         }
 
-        if now_ms.saturating_sub(entry.first_seen_ms) < self.grace_ms
-            || parent.status == AgentStatus::Working
+        if now_ms.saturating_sub(first_seen_ms) < self.grace_ms
+            || target_session.status == AgentStatus::Working
         {
             return None;
         }
 
         if is_label_notified(host, &child.id, &token) {
-            self.notified.insert(child.id.clone(), child_turn);
-            self.pending.remove(&child.id);
+            self.states
+                .insert(child.id.clone(), ChildWakeState::Notified { child_turn });
             return None;
         }
 
+        self.send_fallback_wake(host, child, target_id, child_turn, &token)
+    }
+
+    fn send_fallback_wake(
+        &mut self,
+        host: &dyn SessionHost,
+        child: &SessionInfo,
+        target_id: &str,
+        child_turn: u64,
+        token: &str,
+    ) -> Option<ChildWakeEvent> {
         let display = if child.label.trim().is_empty() {
             child.id.as_str()
         } else {
             child.label.as_str()
         };
-        if crate::session_health::is_session_unhealthy(host, parent_id) {
+        if crate::session_health::is_session_unhealthy(host, target_id) {
             return None;
         }
         let signal = FleetSignal::EventWake {
@@ -167,25 +207,76 @@ impl ChildWakeWatcher {
                 child.id, child.id, child.id
             ),
         };
-        match host.send_signal(parent_id, &signal) {
+        match host.send_signal(target_id, &signal) {
             Ok(()) => {
-                let _ = host.set_label(&child.id, DONE_NOTIFIED_LABEL_KEY, Some(&token));
-                self.notified.insert(child.id.clone(), child_turn);
-                self.pending.remove(&child.id);
+                let _ = host.set_label(&child.id, DONE_NOTIFIED_LABEL_KEY, Some(token));
+                self.states
+                    .insert(child.id.clone(), ChildWakeState::Notified { child_turn });
                 Some(ChildWakeEvent {
                     child_id: child.id.clone(),
                     child_label: display.to_owned(),
-                    parent_id: parent_id.to_owned(),
+                    parent_id: target_id.to_owned(),
                     child_turn,
                 })
             }
             Err(SessionHostError::NotFound(_)) => {
-                self.pending.remove(&child.id);
+                self.states.remove(&child.id);
                 None
             }
             Err(_) => None,
         }
     }
+}
+
+fn is_live_space_lead(host: &dyn SessionHost, session: &SessionInfo, space_id: &str) -> bool {
+    if !session.is_live() {
+        return false;
+    }
+    let in_space = session.workspace_id() == Some(space_id)
+        || matches!(
+            host.get_label(&session.id, "herdr.space"),
+            Ok(Some(sp)) if sp.trim() == space_id
+        )
+        || matches!(
+            host.get_label(&session.id, "herdr.lead.space"),
+            Ok(Some(sp)) if sp.trim() == space_id
+        );
+    if !in_space {
+        return false;
+    }
+    matches!(
+        host.get_label(&session.id, "herdr.role"),
+        Ok(Some(role)) if matches!(role.trim(), "lead" | "coordinator")
+    ) || matches!(
+        host.get_label(&session.id, "herdr.lead.space"),
+        Ok(Some(sp)) if sp.trim() == space_id
+    )
+}
+
+fn resolve_wake_target<'a>(
+    host: &dyn SessionHost,
+    child: &SessionInfo,
+    parent_id: &str,
+    sessions: &'a [SessionInfo],
+    by_id: &BTreeMap<&str, &'a SessionInfo>,
+) -> Option<WakeTarget<'a>> {
+    if let Some(parent) = by_id.get(parent_id).copied().filter(|p| p.is_live()) {
+        return Some(WakeTarget::DirectParent(parent));
+    }
+    let child_space = child
+        .workspace_id()
+        .map(str::to_owned)
+        .or_else(|| {
+            host.get_label(&child.id, "herdr.space")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+        })
+        .filter(|s| !s.is_empty())?;
+    sessions
+        .iter()
+        .find(|s| s.id != child.id && is_live_space_lead(host, s, &child_space))
+        .map(WakeTarget::SpaceLeadFallback)
 }
 
 fn is_label_notified(host: &dyn SessionHost, child_id: &str, token: &str) -> bool {
@@ -318,6 +409,35 @@ mod tests {
         let woke = watcher.poll_once(&host, 55_000)?;
         assert_eq!(woke.len(), 1);
         assert_eq!(host.delivered_signals()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_live_space_lead_when_original_parent_is_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = SimSessionHost::new();
+        let old_lead = spawn_sim(&host, "old-lead", None)?;
+        let worker = spawn_sim(&host, "w1-transfer", Some(&old_lead))?;
+        let new_lead = spawn_sim(&host, "new-lead", None)?;
+        host.set_label(&new_lead, "herdr.role", Some("lead"))?;
+        host.set_label(&new_lead, "herdr.lead.space", Some("sp1"))?;
+
+        // Original parent is closed after lead transfer; new lead is idle in the same space.
+        host.close_session(&old_lead)?;
+        host.set_session_state(&new_lead, AgentStatus::Idle, Some(1))?;
+        host.set_session_state(&worker, AgentStatus::Done, Some(1))?;
+
+        let mut watcher = ChildWakeWatcher::new(45_000);
+        assert_eq!(watcher.poll_once(&host, 1_000)?, Vec::new());
+        assert_eq!(watcher.poll_once(&host, 45_999)?, Vec::new());
+
+        let woke = watcher.poll_once(&host, 46_000)?;
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].child_id, worker);
+        assert_eq!(woke[0].parent_id, new_lead);
+        assert_eq!(woke[0].child_turn, 1);
+        assert_eq!(host.delivered_signals()?.len(), 1);
+        assert_eq!(host.delivered_signals()?[0].0, new_lead);
         Ok(())
     }
 }

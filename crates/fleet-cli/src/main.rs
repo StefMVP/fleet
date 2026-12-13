@@ -162,10 +162,12 @@ enum Commands {
     Progress {
         #[arg(long)]
         id: String,
+        /// Optional attempt fence (defaults to the open job's current attempt).
         #[arg(long)]
-        attempt: u64,
+        attempt: Option<u64>,
+        /// Optional lease epoch fence (defaults to the open job's current lease epoch).
         #[arg(long)]
-        epoch: u64,
+        epoch: Option<u64>,
         #[arg(long)]
         note: String,
     },
@@ -173,10 +175,12 @@ enum Commands {
     Deliver {
         #[arg(long)]
         id: String,
+        /// Optional attempt fence (defaults to the open job's current attempt).
         #[arg(long)]
-        attempt: u64,
+        attempt: Option<u64>,
+        /// Optional lease epoch fence (defaults to the open job's current lease epoch).
         #[arg(long)]
-        epoch: u64,
+        epoch: Option<u64>,
         #[arg(long)]
         proof: String,
         /// Keep the worker's terminal tab open instead of auto-closing it on delivery.
@@ -208,79 +212,7 @@ enum Commands {
         json: bool,
     },
     /// Spawn an interactive coding agent attached as a visible tab in the current workspace.
-    Spawn {
-        /// Human-readable worker / tab name.
-        #[arg(long)]
-        name: String,
-        /// Working directory (defaults to current directory).
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Target workspace / Herdr space name or ID (defaults to caller's space).
-        #[arg(long)]
-        space: Option<String>,
-        /// Coding agent client (`agy`, `claude`, `codex`, `opencode`, `cursor`, `pi`, or any CLI/profile).
-        #[arg(long, alias = "engine")]
-        client: Option<String>,
-        /// Explicit account name from `[workers.accounts]` (the only way to toggle onto an `api-key` account).
-        #[arg(long)]
-        account: Option<String>,
-        /// Fail instead of automatically falling back to another configured subscription client.
-        #[arg(long)]
-        no_fallback: bool,
-        /// Model override (defaults to job-class or child-defaults for the selected client).
-        #[arg(long)]
-        model: Option<String>,
-        /// Reasoning effort override (`low`, `medium`, `high`, `xhigh`, `max`).
-        #[arg(long)]
-        effort: Option<String>,
-        /// Enable fast mode (requires `--reason`).
-        #[arg(long)]
-        fast: bool,
-        /// Reason required for high/xhigh/max effort or fast mode.
-        #[arg(long, default_value = "")]
-        reason: String,
-        /// Job class (`mechanical`, `watch`, `diagnosis`, `design`) for model/effort selection.
-        #[arg(long)]
-        job_class: Option<String>,
-        /// Initial interactive prompt sent at launch.
-        #[arg(long)]
-        task: Option<String>,
-        /// Read initial interactive prompt from a file.
-        #[arg(long)]
-        task_file: Option<String>,
-        /// Skip automatic brief-lint validation on `--task-file`.
-        #[arg(long)]
-        no_brief_lint: bool,
-        /// Mark the spawned worker tab to stay open on `fleet deliver` / `fleet close --done`.
-        #[arg(long)]
-        keep_open: bool,
-        /// Record an attempt-fenced ledger job for this repo.
-        #[arg(long)]
-        repo: Option<String>,
-        /// Branch name when recording a ledger job.
-        #[arg(long)]
-        branch: Option<String>,
-        /// Do not link parent terminal.
-        #[arg(long)]
-        no_parent: bool,
-        /// Spawn as a space lead (implies `--no-parent`, stamps `herdr.role=lead` + `herdr.lead.space=<space>`, omits worker labels).
-        #[arg(long)]
-        lead: bool,
-        /// Explicitly allow spawning inside an owner checkout.
-        #[arg(long)]
-        allow_owner: bool,
-        /// Explicitly create an unattached background terminal (opt-out of visible tab).
-        #[arg(long)]
-        hidden: bool,
-        /// Print resolved launch plan without starting the terminal.
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-        /// Extra arguments appended to the client command.
-        #[arg(last = true)]
-        extra_args: Vec<String>,
-    },
+    Spawn(Box<SpawnArgs>),
     /// Attach existing unattached terminals (or `--orphans`) as visible named tabs in their space.
     Attach {
         /// Terminal IDs to attach (omit or pass `--orphans` to repair all unattached children).
@@ -343,7 +275,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Manage Herdr space leadership (`transfer`).
+    /// Manage Herdr space leadership (`status`, `transfer`).
     Lead {
         #[command(subcommand)]
         command: LeadCommands,
@@ -408,6 +340,103 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, clap::Args)]
+struct SpawnArgs {
+    /// Human-readable worker / tab name.
+    #[arg(long)]
+    name: String,
+    /// Working directory (defaults to current directory).
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Create a linked Git worktree at `<repo>/.worktrees/<name>` (O(1) Btrfs snapshot when warm template exists) and use it as `--cwd`.
+    #[arg(long, num_args = 0..=1, default_missing_value = ".")]
+    worktree: Option<String>,
+    /// Base Git ref when creating a worktree via `--worktree` (defaults to `origin/main`).
+    #[arg(long, default_value = "origin/main")]
+    worktree_base: String,
+    /// Target workspace / Herdr space name or ID (defaults to caller's space).
+    #[arg(long)]
+    space: Option<String>,
+    /// Coding agent client (`agy`, `claude`, `codex`, `opencode`, `cursor`, `pi`, or any CLI/profile).
+    #[arg(long, alias = "engine")]
+    client: Option<String>,
+    /// Explicit account name from `[workers.accounts]` (the only way to toggle onto an `api-key` account).
+    #[arg(long)]
+    account: Option<String>,
+    /// Fail instead of automatically falling back to another configured subscription client.
+    #[arg(long)]
+    no_fallback: bool,
+    /// Model override (defaults to job-class or child-defaults for the selected client).
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort override (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[arg(long)]
+    effort: Option<String>,
+    /// Enable fast mode (requires `--reason`).
+    #[arg(long)]
+    fast: bool,
+    /// Reason required for high/xhigh/max effort or fast mode.
+    #[arg(long, default_value = "")]
+    reason: String,
+    /// Job class (`mechanical`, `watch`, `diagnosis`, `design`) for model/effort selection.
+    #[arg(long)]
+    job_class: Option<String>,
+    /// Initial interactive prompt sent at launch.
+    #[arg(long)]
+    task: Option<String>,
+    /// Read initial interactive prompt from a file.
+    #[arg(long)]
+    task_file: Option<String>,
+    /// Inline brief goal (materializes `~/.local/share/herdr-lead/<space>/briefs/<name>.md` and allocates report path).
+    #[arg(long)]
+    goal: Option<String>,
+    /// Inline brief done criteria.
+    #[arg(long)]
+    done: Option<String>,
+    /// Inline brief input file/path/URL (repeatable).
+    #[arg(long = "inputs")]
+    inputs: Vec<String>,
+    /// Inline brief ownership / do-not-touch scope.
+    #[arg(long)]
+    owns: Option<String>,
+    /// Inline brief timebox (e.g. `30m`, defaults to `30m` when inline brief flags are used).
+    #[arg(long)]
+    timebox: Option<String>,
+    /// Skip automatic brief-lint validation on `--task-file`.
+    #[arg(long)]
+    no_brief_lint: bool,
+    /// Mark the spawned worker tab to stay open on `fleet deliver` / `fleet close --done`.
+    #[arg(long)]
+    keep_open: bool,
+    /// Record an attempt-fenced ledger job for this repo.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Branch name when recording a ledger job.
+    #[arg(long)]
+    branch: Option<String>,
+    /// Do not link parent terminal.
+    #[arg(long)]
+    no_parent: bool,
+    /// Spawn as a space lead (implies `--no-parent`, stamps `herdr.role=lead` + `herdr.lead.space=<space>`, omits worker labels).
+    #[arg(long)]
+    lead: bool,
+    /// Explicitly allow spawning inside an owner checkout.
+    #[arg(long)]
+    allow_owner: bool,
+    /// Explicitly create an unattached background terminal (opt-out of visible tab).
+    #[arg(long)]
+    hidden: bool,
+    /// Print resolved launch plan without starting the terminal.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+    /// Extra arguments appended to the client command.
+    #[arg(last = true)]
+    extra_args: Vec<String>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -602,6 +631,14 @@ fn dispatch_gate(command: GateCommands) -> Result<()> {
 
 #[derive(Debug, Subcommand)]
 enum LeadCommands {
+    /// Show live workers, matching open ledger jobs, and orphan count for a space in one call.
+    Status {
+        /// Target workspace / Herdr space name or ID (defaults to caller's space).
+        #[arg(long)]
+        space: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Transfer space leadership to a fresh successor using `[lead]` defaults.
     Transfer {
         /// Path to the handoff markdown file for the successor lead.
@@ -1137,61 +1174,118 @@ fn run() -> Result<()> {
                 intake::OutputMode::Human
             },
         })?,
-        Commands::Spawn {
-            name,
-            cwd,
-            space,
-            client,
-            account,
-            no_fallback,
-            model,
-            effort,
-            fast,
-            reason,
-            job_class,
-            task,
-            task_file,
-            no_brief_lint,
-            keep_open,
-            repo,
-            branch,
-            no_parent,
-            lead,
-            allow_owner,
-            hidden,
-            dry_run,
-            json,
-            extra_args,
-        } => session::cmd_spawn(&session::SpawnOpts {
-            name,
-            cwd,
-            space,
-            client,
-            account,
-            no_fallback,
-            model,
-            effort,
-            fast,
-            reason,
-            job_class,
-            task,
-            task_file,
-            no_brief_lint,
-            keep_open,
-            repo,
-            branch,
-            no_parent,
-            role: if lead {
-                session::SpawnRole::SpaceLead
-            } else {
-                session::SpawnRole::Worker
-            },
-            allow_owner,
-            hidden,
-            dry_run,
-            json,
-            extra_args,
-        })?,
+        Commands::Spawn(args) => {
+            let SpawnArgs {
+                name,
+                cwd,
+                worktree,
+                worktree_base,
+                space,
+                client,
+                account,
+                no_fallback,
+                model,
+                effort,
+                fast,
+                reason,
+                job_class,
+                task,
+                task_file,
+                goal,
+                done,
+                inputs,
+                owns,
+                timebox,
+                no_brief_lint,
+                keep_open,
+                repo,
+                branch,
+                no_parent,
+                lead,
+                allow_owner,
+                hidden,
+                dry_run,
+                json,
+                extra_args,
+            } = *args;
+            session::cmd_spawn(&session::SpawnOpts {
+                name,
+                cwd,
+                worktree: worktree.map(|repo_path| session::WorktreeSpec {
+                    repo: repo_path,
+                    base_ref: worktree_base,
+                }),
+                space,
+                client,
+                account,
+                fallback: if no_fallback {
+                    session::FallbackPolicy::FailFast
+                } else {
+                    session::FallbackPolicy::AllowSubscriptionFallback
+                },
+                model,
+                effort,
+                speed: if fast {
+                    session::SpeedMode::Fast
+                } else {
+                    session::SpeedMode::Standard
+                },
+                reason,
+                job_class,
+                task,
+                task_file,
+                inline_brief: session::InlineBriefInput {
+                    goal,
+                    done,
+                    inputs,
+                    owns,
+                    timebox,
+                },
+                brief_lint: if no_brief_lint {
+                    session::BriefLintPolicy::Skip
+                } else {
+                    session::BriefLintPolicy::Enforce
+                },
+                tab_retention: if keep_open {
+                    session::TabRetention::KeepOpen
+                } else {
+                    session::TabRetention::AutoCloseOnDeliver
+                },
+                repo,
+                branch,
+                parent_link: if no_parent {
+                    session::ParentLinkPolicy::DetachedRoot
+                } else {
+                    session::ParentLinkPolicy::InheritCaller
+                },
+                role: if lead {
+                    session::SpawnRole::SpaceLead
+                } else {
+                    session::SpawnRole::Worker
+                },
+                checkout_policy: if allow_owner {
+                    session::CheckoutPolicy::AllowOwner
+                } else {
+                    session::CheckoutPolicy::ProtectOwner
+                },
+                visibility: if hidden {
+                    session::VisibilityMode::HiddenBackground
+                } else {
+                    session::VisibilityMode::VisibleTab
+                },
+                run_mode: if dry_run {
+                    session::RunMode::DryRun
+                } else {
+                    session::RunMode::Execute
+                },
+                output: if json {
+                    session::OutputFormat::Json
+                } else {
+                    session::OutputFormat::Human
+                },
+                extra_args,
+            })?;
+        }
         Commands::Attach {
             terminals,
             space,
@@ -1221,12 +1315,28 @@ fn run() -> Result<()> {
             json,
         } => session::cmd_close(&session::CloseOpts {
             terminals,
-            done,
+            scope: if done {
+                session::CloseScope::DoneChildren
+            } else {
+                session::CloseScope::ExplicitOnly
+            },
             keep_open,
             space,
-            force,
-            dry_run,
-            json,
+            guard: if force {
+                session::CloseGuard::ForceOverride
+            } else {
+                session::CloseGuard::EnforceOwnershipAndStatus
+            },
+            run_mode: if dry_run {
+                session::RunMode::DryRun
+            } else {
+                session::RunMode::Execute
+            },
+            output: if json {
+                session::OutputFormat::Json
+            } else {
+                session::OutputFormat::Human
+            },
         })?,
         Commands::Accounts { action, json } => match action {
             None => accounts::cmd_list(json)?,
@@ -1235,6 +1345,14 @@ fn run() -> Result<()> {
         },
         Commands::Clients { json } => session::cmd_clients(json)?,
         Commands::Lead { command } => match command {
+            LeadCommands::Status { space, json } => session::cmd_lead_status(
+                space.as_deref(),
+                if json {
+                    session::OutputFormat::Json
+                } else {
+                    session::OutputFormat::Human
+                },
+            )?,
             LeadCommands::Transfer {
                 handoff,
                 space,
@@ -1466,6 +1584,102 @@ mod tests {
                 ref detail,
                 event_id: Some(ref ev),
             } if session == "t73z" && kind == "wake" && detail == "land #58 done" && ev == "land:58:done"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deliver_progress_and_lead_status_parse_optional_fence_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let deliver_auto =
+            Cli::try_parse_from(["fleet", "deliver", "--id", "w1", "--proof", "/tmp/p.md"])?;
+        assert!(matches!(
+            deliver_auto.command,
+            Commands::Deliver {
+                ref id,
+                attempt: None,
+                epoch: None,
+                ref proof,
+                keep_open: false,
+            } if id == "w1" && proof == "/tmp/p.md"
+        ));
+
+        let progress_fenced = Cli::try_parse_from([
+            "fleet",
+            "progress",
+            "--id",
+            "w1",
+            "--attempt",
+            "2",
+            "--epoch",
+            "3",
+            "--note",
+            "running",
+        ])?;
+        assert!(matches!(
+            progress_fenced.command,
+            Commands::Progress {
+                ref id,
+                attempt: Some(2),
+                epoch: Some(3),
+                ref note,
+            } if id == "w1" && note == "running"
+        ));
+
+        let lead_status =
+            Cli::try_parse_from(["fleet", "lead", "status", "--space", "herdr", "--json"])?;
+        assert!(matches!(
+            lead_status.command,
+            Commands::Lead {
+                command: LeadCommands::Status {
+                    space: Some(ref sp),
+                    json: true,
+                }
+            } if sp == "herdr"
+        ));
+
+        let spawn_wt = Cli::try_parse_from([
+            "fleet",
+            "spawn",
+            "--name",
+            "w-fast",
+            "--worktree",
+            "/tmp/repo",
+            "--goal",
+            "Ship feature",
+            "--done",
+            "Tests green",
+            "--inputs",
+            "/tmp/repo/src/lib.rs",
+            "--owns",
+            "Own only /tmp/repo/.worktrees/w-fast",
+            "--timebox",
+            "45m",
+        ])?;
+        assert!(matches!(
+            spawn_wt.command,
+            Commands::Spawn(ref s)
+                if s.name == "w-fast"
+                    && s.worktree.as_deref() == Some("/tmp/repo")
+                    && s.goal.as_deref() == Some("Ship feature")
+                    && s.done.as_deref() == Some("Tests green")
+                    && s.inputs == vec!["/tmp/repo/src/lib.rs".to_owned()]
+                    && s.owns.as_deref().is_some_and(|o| o.contains("w-fast"))
+                    && s.timebox.as_deref() == Some("45m")
+        ));
+
+        let spawn_wt_default = Cli::try_parse_from([
+            "fleet",
+            "spawn",
+            "--name",
+            "w-dot",
+            "--worktree",
+            "--goal",
+            "Fix",
+        ])?;
+        assert!(matches!(
+            spawn_wt_default.command,
+            Commands::Spawn(ref s) if s.worktree.as_deref() == Some(".")
         ));
         Ok(())
     }
