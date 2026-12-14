@@ -134,6 +134,33 @@ async function twin(browser, dir) {
       || !decoders.length || decoders.some(name => name !== "VaapiVideoDecoder")) process.exitCode = 1;
 }
 
+async function checkSubsurfaces(browser) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), "fleet-browser-subsurface-"));
+  const context = await browser.newContext({ acceptDownloads: true, viewport });
+  try {
+    const page = await context.newPage();
+    await page.setContent(
+      '<a id="link" href="http://127.0.0.1:9999/check">link</a>' +
+      '<a id="dl" download="fleet-check.txt" href="data:text/plain,ok">dl</a>'
+    );
+    // Link hover creates StatusBubbleViews; download opens the download bubble.
+    // Compositors without wl_subcompositor (such as gamescope) crash Chromium here.
+    await page.locator("#link").hover();
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator("#dl").click(),
+    ]);
+    const saved = join(dir, "fleet-check.txt");
+    await download.saveAs(saved);
+    const body = fs.readFileSync(saved, "utf8");
+    if (body !== "ok") throw new Error("Unexpected download body: " + body);
+    console.log(JSON.stringify({ subsurfaces: "ok", hover: true, download: true }));
+  } finally {
+    await context.close().catch(() => {});
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function check(plain) {
   if (os.hostname().split(".")[0] === "lab" && process.env.FLEET_ALLOW_REAL_DISPLAY !== "1")
     throw new Error("Run browser checks on a fleet worker. Lab is disabled.");
@@ -144,6 +171,7 @@ async function check(plain) {
   const browser = await chromium.launch({ executablePath: binary });
   try {
     console.log(os.hostname(), browser.version(), plain ? "plain" : binary);
+    await checkSubsurfaces(browser);
     for (const codec of ["HEVC", "H264"]) {
       const page = await browser.newPage({ viewport });
       const session = await page.context().newCDPSession(page);

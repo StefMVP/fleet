@@ -41,15 +41,24 @@ if [[ ! -d $XDG_RUNTIME_DIR ]]; then
   private_runtime=$XDG_RUNTIME_DIR
 fi
 state=$(mktemp -d "$XDG_RUNTIME_DIR/fleet-browser.XXXXXXXX")
-if [[ -x $HOME/.local/bin/gamescope ]]; then
-  # The child publishes the socket selected by gamescope.
+weston=$(command -v weston || true)
+if [[ -z $weston && -x $HOME/.local/bin/weston ]]; then
+  weston=$HOME/.local/bin/weston
+fi
+if [[ -n $weston ]]; then
+  export WAYLAND_DISPLAY=${state##*/}-socket
+  # At the default 60 Hz, Weston's headless repaint cycle caps GB10 near 39 FPS.
+  # kiosk-shell avoids spawning desktop panel/keyboard helpers and exposes wl_subcompositor.
+  "$weston" --backend=headless --shell=kiosk-shell.so --socket="$WAYLAND_DISPLAY" --no-config --idle-time=0 --width=1920 --height=1080 --refresh-rate=120000 --use-gl 3>&- 4>&- &
+elif [[ -x $HOME/.local/bin/gamescope ]]; then
+  # Fallback only when Weston is unavailable; gamescope omits wl_subcompositor so
+  # Chromium subsurface popups (link status bubble, download bubble) can crash.
   # shellcheck disable=SC2016
   "$HOME/.local/bin/gamescope" --backend headless --expose-wayland -r 120 -w 1920 -h 1080 -- \
     bash -c 'echo "$WAYLAND_DISPLAY" > "$1/display"; exec tail --pid="$2" -f /dev/null' _ "$state" "$BASHPID" 3>&- 4>&- &
 else
-  export WAYLAND_DISPLAY=${state##*/}-socket
-  # At the default 60 Hz, Weston's headless repaint cycle caps GB10 near 39 FPS.
-  weston --backend=headless --socket="$WAYLAND_DISPLAY" --no-config --idle-time=0 --width=1920 --height=1080 --refresh-rate=120000 --use-gl 3>&- 4>&- &
+  echo "Fleet Chromium requires weston (preferred) or ~/.local/bin/gamescope." >&2
+  exit 2
 fi
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -rf "$state"; if [[ -n ${private_runtime:-} ]]; then rmdir "$private_runtime" || true; fi' EXIT

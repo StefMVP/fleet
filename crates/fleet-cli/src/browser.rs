@@ -160,4 +160,80 @@ mod tests {
         assert!(String::from_utf8(missing.stderr)?.contains("---use-angle=gl"));
         Ok(())
     }
+
+    #[test]
+    fn launcher_prefers_weston_with_kiosk_shell_over_gamescope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        let local_bin = home.join(".local/bin");
+        let runtime = dir.path().join("runtime");
+        let sysbin = dir.path().join("sysbin");
+        fs::create_dir_all(&local_bin)?;
+        fs::create_dir_all(&runtime)?;
+        fs::create_dir_all(&sysbin)?;
+        for tool in ["id", "mktemp", "rm", "rmdir", "sleep"] {
+            let src = [format!("/usr/bin/{tool}"), format!("/bin/{tool}")]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.exists())
+                .with_context(|| format!("missing POSIX tool {tool}"))?;
+            std::os::unix::fs::symlink(src, sysbin.join(tool))?;
+        }
+
+        let log = dir.path().join("compositor.log");
+        let weston = local_bin.join("weston");
+        let gamescope = local_bin.join("gamescope");
+        fs::write(
+            &weston,
+            format!(
+                "#!/bin/bash\nprintf 'weston:%s\\n' \"$*\" > \"{}\"\nexit 0\n",
+                log.display()
+            ),
+        )?;
+        fs::write(
+            &gamescope,
+            format!(
+                "#!/bin/bash\nprintf 'gamescope:%s\\n' \"$*\" > \"{}\"\nexit 0\n",
+                log.display()
+            ),
+        )?;
+        fs::set_permissions(&weston, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&gamescope, fs::Permissions::from_mode(0o755))?;
+
+        let run_launcher = || {
+            Command::new("/bin/bash")
+                .args(["-c", include_str!("chromium.sh"), "chromium"])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", dir.path().join("empty-config"))
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("FLEET_ALLOW_REAL_DISPLAY", "1")
+                .env("PATH", &sysbin)
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .output()
+        };
+
+        let out = run_launcher()?;
+        assert!(!out.status.success(), "stub weston creates no socket");
+        let recorded = fs::read_to_string(&log)?;
+        assert!(
+            recorded.starts_with("weston:"),
+            "expected weston over gamescope, got: {recorded}"
+        );
+        assert!(recorded.contains("--backend=headless"), "{recorded}");
+        assert!(recorded.contains("--shell=kiosk-shell.so"), "{recorded}");
+        assert!(recorded.contains("--refresh-rate=120000"), "{recorded}");
+        assert!(recorded.contains("--use-gl"), "{recorded}");
+
+        fs::remove_file(&weston)?;
+        fs::remove_file(&gamescope)?;
+        let missing = run_launcher()?;
+        assert_eq!(missing.status.code(), Some(2));
+        assert!(
+            String::from_utf8(missing.stderr)?.contains("weston"),
+            "expected missing compositor message naming weston"
+        );
+        Ok(())
+    }
 }

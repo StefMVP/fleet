@@ -16,14 +16,18 @@ Pass that value as Playwright's `executablePath`. A bare Playwright launch
 does not read this variable.
 
 Install system Chromium, the GPU's VA-API driver, and Weston with GL support
-or Gamescope at `~/.local/bin/gamescope`. The launcher runs a private Wayland
-display because Chromium's headless backend can advertise HEVC and then fail
-to import the decoded frames. Use Node 18+, FFmpeg with libx264 and libx265,
-and `npm install --prefix ~/.cache/fleet/browser --ignore-scripts playwright-core@1.58.2`
+(on PATH or at `~/.local/bin/weston`). Weston is preferred over Gamescope
+because Weston exposes `wl_subcompositor` for Chromium popups such as link
+hover status bubbles and download bubbles, whereas Gamescope omits it. The
+launcher runs a private Wayland display because Chromium's headless backend
+can advertise HEVC and then fail to import the decoded frames. Use Node 18+,
+FFmpeg with libx264 and libx265, and
+`npm install --prefix ~/.cache/fleet/browser --ignore-scripts playwright-core@1.58.2`
 for the check. No browser download is needed.
 
 Run `fleet job run --backend HOST -- fleet browser check`. Add `--plain` to
-measure the system binary alone. The check requires MSE support, advancing
+measure the system binary alone. The check verifies link hover and file
+download subsurfaces plus MSE support, advancing
 frames, nonzero width, error-free completion, VA-API and 60 of 60 frames
 with zero drops for each synthetic sample. A WebGL2 canvas must sustain at
 least 59.5 FPS during playback at 1440 × 900. A failed check exits nonzero.
