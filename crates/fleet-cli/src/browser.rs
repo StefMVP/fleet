@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_prefers_weston_with_kiosk_shell_over_gamescope() -> Result<()> {
+    fn launcher_prefers_weston_desktop_shell_over_gamescope() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let home = dir.path().join("home");
         let local_bin = home.join(".local/bin");
@@ -222,7 +222,10 @@ mod tests {
             "expected weston over gamescope, got: {recorded}"
         );
         assert!(recorded.contains("--backend=headless"), "{recorded}");
-        assert!(recorded.contains("--shell=kiosk-shell.so"), "{recorded}");
+        assert!(
+            !recorded.contains("kiosk-shell"),
+            "kiosk-shell breaks >1920x1080 Playwright viewport resizes: {recorded}"
+        );
         assert!(recorded.contains("--refresh-rate=120000"), "{recorded}");
         assert!(recorded.contains("--use-gl"), "{recorded}");
 

@@ -154,7 +154,15 @@ async function checkSubsurfaces(browser) {
     await download.saveAs(saved);
     const body = fs.readFileSync(saved, "utf8");
     if (body !== "ok") throw new Error("Unexpected download body: " + body);
-    console.log(JSON.stringify({ subsurfaces: "ok", hover: true, download: true }));
+    // Verify viewports larger than the 1920x1080 headless output resize cleanly
+    // (kiosk-shell forces fullscreen bounds and disconnects Chromium on larger viewports).
+    for (const vp of [{ width: 2048, height: 1110 }, { width: 1600, height: 1200 }, { width: 1024, height: 768 }]) {
+      await page.setViewportSize(vp);
+      const got = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+      if (got.width !== vp.width || got.height !== vp.height)
+        throw new Error(`Viewport resize mismatch: expected ${vp.width}x${vp.height}, got ${got.width}x${got.height}`);
+    }
+    console.log(JSON.stringify({ subsurfaces: "ok", hover: true, download: true, resize: true }));
   } finally {
     await context.close().catch(() => {});
     fs.rmSync(dir, { recursive: true, force: true });

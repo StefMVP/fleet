@@ -48,8 +48,9 @@ fi
 if [[ -n $weston ]]; then
   export WAYLAND_DISPLAY=${state##*/}-socket
   # At the default 60 Hz, Weston's headless repaint cycle caps GB10 near 39 FPS.
-  # kiosk-shell avoids spawning desktop panel/keyboard helpers and exposes wl_subcompositor.
-  "$weston" --backend=headless --shell=kiosk-shell.so --socket="$WAYLAND_DISPLAY" --no-config --idle-time=0 --width=1920 --height=1080 --refresh-rate=120000 --use-gl 3>&- 4>&- &
+  # Keep default desktop-shell (not kiosk-shell) so Playwright can resize viewports
+  # larger than 1920x1080 (e.g. 2048x1110, 1600x1200) without fullscreen protocol errors.
+  "$weston" --backend=headless --socket="$WAYLAND_DISPLAY" --no-config --idle-time=0 --width=1920 --height=1080 --refresh-rate=120000 --use-gl 3>&- 4>&- &
 elif [[ -x $HOME/.local/bin/gamescope ]]; then
   # Fallback only when Weston is unavailable; gamescope omits wl_subcompositor so
   # Chromium subsurface popups (link status bubble, download bubble) can crash.
