@@ -223,11 +223,10 @@ impl ClientRegistry {
                     .prompt_flag
                     .clone()
                     .or_else(|| base.as_ref().and_then(|b| b.prompt_flag.clone())),
-                model_flag: cfg
-                    .model_flag
-                    .clone()
-                    .or_else(|| base.as_ref().and_then(|b| b.model_flag.clone()))
-                    .or_else(|| Some("--model".to_owned())),
+                model_flag: cfg.model_flag.clone().or_else(|| {
+                    base.as_ref()
+                        .map_or_else(|| Some("--model".to_owned()), |b| b.model_flag.clone())
+                }),
                 effort_flag: cfg
                     .effort_flag
                     .clone()
@@ -435,7 +434,8 @@ pub fn builtin_profiles() -> Vec<ClientProfile> {
             aliases: vec!["opencode.exe".to_owned()],
             launch_flags: Vec::new(),
             prompt_flag: Some("--prompt".to_owned()),
-            model_flag: Some("--model".to_owned()),
+            // OpenCode v2 interactive accepts no --model; the model comes from opencode.json.
+            model_flag: None,
             effort_flag: None,
             effort_template: None,
             effort_mode: EffortFlagMode::Unsupported,
@@ -793,6 +793,32 @@ mod tests {
         assert_eq!(reg.resolve("opencode")?.id, "opencode");
         assert_eq!(reg.resolve("cursor-agent")?.id, "cursor");
         assert_eq!(reg.resolve("pi")?.id, "pi");
+
+        // OpenCode v2 interactive rejects --model; keep the configured model out of argv.
+        let opencode_argv = build_profile_launch_argv(
+            &reg.resolve("opencode")?,
+            &ProfileLaunchRequest {
+                model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
+                effort: None,
+                fast: false,
+                reason: String::new(),
+                prompt: Some("check repo".to_owned()),
+                cwd: None,
+            },
+        )?;
+        assert_eq!(opencode_argv, vec!["opencode", "--prompt", "check repo"]);
+        let opencode_override = build_profile_launch_argv(
+            &reg.resolve("opencode")?,
+            &ProfileLaunchRequest {
+                model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
+                effort: None,
+                fast: false,
+                reason: String::new(),
+                prompt: None,
+                cwd: None,
+            },
+        )?;
+        assert_eq!(opencode_override, vec!["opencode"]);
 
         // Antigravity omits redundant --effort when model already encodes the effort suffix,
         // and rejects conflicting effort/model combinations loudly.

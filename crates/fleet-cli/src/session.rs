@@ -2835,8 +2835,24 @@ mod tests {
                 ..Default::default()
             },
         );
+        cfg.clients.insert(
+            "opencode".to_owned(),
+            fleet_core::config::ClientProfileConfig {
+                executable: "opencode".to_owned(),
+                default_model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
+                ..Default::default()
+            },
+        );
         let registry = ClientRegistry::with_overrides(&cfg.clients);
         let rows = build_client_catalog_rows(&cfg, &registry, |_| true);
+        let opencode = rows
+            .iter()
+            .find(|r| r.get("id").and_then(|v| v.as_str()) == Some("opencode"))
+            .ok_or("missing opencode row")?;
+        assert_eq!(
+            opencode.get("lead_argv"),
+            Some(&serde_json::json!(["opencode"]))
+        );
         let agy = rows
             .iter()
             .find(|r| r.get("id").and_then(|v| v.as_str()) == Some("agy"))
