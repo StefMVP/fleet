@@ -453,6 +453,11 @@ struct JobRunArgs {
     #[arg(long)]
     workdir: Option<String>,
     /// Local Git repository or bare mirror to sync to the selected backend.
+    ///
+    /// When `job.toml` at `--rev` lists `[outputs].paths` (relative paths or globs), fleet copies
+    /// the existing matches out of the job checkout after the command ends (pass or fail) into
+    /// `<repo>/.fleet-outputs/<job id>/` (bare mirrors: `~/.local/state/fleet/outputs/<job id>/`)
+    /// and prints the folder on stderr. Missing paths are skipped; sets over 1 GiB are not copied.
     #[arg(long = "git-mirror", visible_alias = "git-repo")]
     git_mirror: Option<String>,
     /// Git revision (commit SHA or ref) to check out from `--git-mirror` (defaults to `HEAD`).

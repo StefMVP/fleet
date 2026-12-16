@@ -291,8 +291,12 @@ fn run_one_spec(
         let prep: Result<(String, Vec<String>)> = if let Some(ssh_host) = chosen_cfg.ssh.as_deref()
         {
             let remote_state = ensure_remote_host_synced(host_sync, g, ssh_host, timeout)?;
-            let wrapped =
-                build_remote_git_wrapper_command(g, &base_argv, opts.timeout_secs.clamp(30, 300));
+            let wrapped = build_remote_git_wrapper_command(
+                g,
+                &base_argv,
+                opts.timeout_secs.clamp(30, 300),
+                None,
+            );
             Ok((remote_state, wrapped))
         } else {
             let wt = EphemeralWorktree::create(
@@ -301,7 +305,7 @@ fn run_one_spec(
                 &slot.task_id,
             )?;
             let wt_str = wt.path().to_string_lossy().into_owned();
-            let wrapped = build_local_git_wrapper_command(g, &base_argv);
+            let wrapped = build_local_git_wrapper_command(g, &base_argv, None);
             ephemeral_wt = Some(wt);
             Ok((wt_str, wrapped))
         };

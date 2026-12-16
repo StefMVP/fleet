@@ -237,6 +237,20 @@ pub struct JobOutputsSection {
     pub paths: Vec<String>,
 }
 
+impl JobOutputsSection {
+    /// Reads only the `[outputs]` table of a `job.toml`. Other tables are ignored, so a
+    /// repo-specific `job.toml` that the strict [`JobAppConfig`] rejects still yields its outputs.
+    pub fn from_job_toml(input: &str) -> Result<Self, ConfigError> {
+        #[derive(Deserialize)]
+        struct OutputsOnly {
+            #[serde(default)]
+            outputs: JobOutputsSection,
+        }
+        let parsed: OutputsOnly = toml::from_str(input)?;
+        Ok(parsed.outputs)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct JobAppConfig {

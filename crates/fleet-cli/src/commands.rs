@@ -13,7 +13,7 @@ use fleet_adapters::sandbox::{LocalDirSandboxProvider, SandboxProvider, SshDirSa
 use fleet_adapters::session_host::{
     JsonSessionHost, SessionHost, SessionHostError, TmuxSessionHost,
 };
-use fleet_adapters::transport::Transport;
+use fleet_adapters::transport::{Transport, shell_quote};
 use fleet_core::config::{BackendConfig, FleetConfig, SandboxProviderKind, SessionHostAdapter};
 use fleet_core::entitlement::{AccountEligibility, ApiOptIn, evaluate_entitlement};
 use fleet_core::scheduler::{
@@ -28,9 +28,10 @@ use fleet_dispatch::session_health::SessionHealthWatcher;
 use fleet_dispatch::watch::{SystemWatchProbe, WatchEngine};
 use fleet_job::JobEngine;
 use fleet_job::source::{
-    EphemeralWorktree, GitMirrorSpec, build_local_git_wrapper_command,
-    build_remote_git_wrapper_command, derive_git_cache_key, resolve_optional_git_mirror,
-    sync_remote_git_mirror,
+    EphemeralWorktree, GitMirrorSpec, OutputsCopy, build_local_git_wrapper_command,
+    build_remote_git_wrapper_command, count_files, derive_git_cache_key, fetch_remote_outputs,
+    load_job_output_patterns, prepare_local_outputs_parent, remote_outputs_stage_rel,
+    resolve_local_outputs_dir, resolve_optional_git_mirror, sync_remote_git_mirror,
 };
 use fleet_scheduler::rebalance::RunningWorkload;
 use fleet_scheduler::telemetry::{merge_warm_bases, probe_all_backends};
@@ -1585,6 +1586,78 @@ impl Drop for SandboxHeartbeatGuard {
     }
 }
 
+/// Copy-back plan for `job.toml` `[outputs].paths`: remote jobs stage into
+/// `~/.cache/fleet-git/<repo>/outputs/<job id>` and rsync back; local jobs copy straight into
+/// the caller folder (`<repo>/.fleet-outputs/<job id>`).
+struct JobOutputsPlan {
+    job_id: String,
+    dest: PathBuf,
+    local: OutputsCopy,
+    remote: OutputsCopy,
+}
+
+impl JobOutputsPlan {
+    fn new(spec: &GitMirrorSpec, job_id: &str) -> Option<Self> {
+        let patterns = load_job_output_patterns(spec)
+            .inspect_err(|err| eprintln!("fleet: job outputs ignored: {err}"))
+            .unwrap_or_default();
+        if patterns.is_empty() {
+            return None;
+        }
+        let dest = resolve_local_outputs_dir(spec, &default_state_dir().join("outputs"), job_id);
+        if let Err(err) = prepare_local_outputs_parent(&dest) {
+            eprintln!("fleet: job outputs disabled: {}: {err}", dest.display());
+            return None;
+        }
+        let remote_dest = format!(
+            "\"$HOME\"/{}",
+            shell_quote(&remote_outputs_stage_rel(&spec.repo_slug, job_id))
+        );
+        Some(Self {
+            job_id: job_id.to_owned(),
+            local: OutputsCopy {
+                patterns: patterns.clone(),
+                dest_expr: shell_quote(&dest.to_string_lossy()),
+            },
+            remote: OutputsCopy {
+                patterns,
+                dest_expr: remote_dest,
+            },
+            dest,
+        })
+    }
+
+    /// Brings outputs to `self.dest` and prints one stderr line naming the folder.
+    fn deliver(&self, ssh_host: Option<&str>, spec: &GitMirrorSpec, timeout: Duration) {
+        if let Some(host) = ssh_host
+            && let Err(err) = fetch_remote_outputs(
+                host,
+                &ssh_control_dir(),
+                &spec.repo_slug,
+                &self.job_id,
+                &self.dest,
+                timeout,
+            )
+        {
+            eprintln!("fleet: job outputs not copied from {host}: {err}");
+            return;
+        }
+        let files = count_files(&self.dest);
+        if files == 0 {
+            let _ = std::fs::remove_dir(&self.dest);
+            eprintln!(
+                "fleet: job outputs: none of [{}] exist",
+                self.local.patterns.join(", ")
+            );
+        } else {
+            eprintln!(
+                "fleet: job outputs ({files} files) -> {}",
+                self.dest.display()
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_reserved_job(
     store: &mut FleetStore,
@@ -1602,6 +1675,7 @@ fn execute_reserved_job(
 ) -> Result<()> {
     let timeout = Duration::from_secs(opts.timeout_secs.max(1));
     let mut ephemeral_wt: Option<EphemeralWorktree> = None;
+    let outputs = git_spec.and_then(|spec| JobOutputsPlan::new(spec, &reserved_task.id));
     let effective_workdir = if let Some(spec) = git_spec {
         let prep: Result<String> = if let Some(ssh_host) = chosen_cfg.ssh.as_deref() {
             let remote_state = sync_remote_git_mirror(spec, ssh_host, &ssh_control_dir(), timeout)?;
@@ -1609,6 +1683,7 @@ fn execute_reserved_job(
                 spec,
                 &reserved_task.command,
                 opts.timeout_secs.clamp(30, 300),
+                outputs.as_ref().map(|o| &o.remote),
             );
             Ok(remote_state)
         } else {
@@ -1618,7 +1693,11 @@ fn execute_reserved_job(
                 &reserved_task.id,
             )?;
             let wt_str = wt.path().to_string_lossy().into_owned();
-            reserved_task.command = build_local_git_wrapper_command(spec, &reserved_task.command);
+            reserved_task.command = build_local_git_wrapper_command(
+                spec,
+                &reserved_task.command,
+                outputs.as_ref().map(|o| &o.local),
+            );
             ephemeral_wt = Some(wt);
             Ok(wt_str)
         };
@@ -1650,6 +1729,9 @@ fn execute_reserved_job(
     )?;
     drop(heartbeat);
     drop(ephemeral_wt);
+    if let (Some(plan), Some(spec)) = (outputs.as_ref(), git_spec) {
+        plan.deliver(chosen_cfg.ssh.as_deref(), spec, timeout);
+    }
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let latest_sample = store
         .recent_resource_samples(repo_name, check_name, 1)
@@ -3340,8 +3422,8 @@ mod tests {
         let propagated_a = prepend_job_env(&raw_cmd, Some("run-1"), Some("tr-1"));
         let propagated_b = prepend_job_env(&raw_cmd, Some("run-2"), Some("tr-2"));
 
-        let remote_wrapped = build_remote_git_wrapper_command(&spec, &propagated_a, 60);
-        let local_wrapped = build_local_git_wrapper_command(&spec, &propagated_a);
+        let remote_wrapped = build_remote_git_wrapper_command(&spec, &propagated_a, 60, None);
+        let local_wrapped = build_local_git_wrapper_command(&spec, &propagated_a, None);
         assert!(remote_wrapped[2].contains("JOB_TASK=run-1"));
         assert!(remote_wrapped[2].contains("FLEET_TRACE_ID=tr-1"));
         assert!(local_wrapped[2].contains("JOB_TASK=run-1"));
