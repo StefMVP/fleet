@@ -1132,6 +1132,38 @@ max_jobs = 4
     assert_eq!(intake_json["router_source"], "heuristic_fallback");
     assert_eq!(intake_json["folder"], work.to_string_lossy().as_ref());
 
+    // 1b. Without `--folder`, `fleet intake --no-llm --json` defaults to `~/Work`
+    // and never guesses a repo subfolder like `agent_config`.
+    let fake_home = dir.path().join("fake-home");
+    let fake_work = fake_home.join("Work");
+    std::fs::create_dir_all(fake_work.join("agent_config"))?;
+    let intake_work = Command::new(bin)
+        .env("HOME", &fake_home)
+        .env("PATH", "")
+        .env("FLEET_CONFIG", &cfg_path)
+        .env("FLEET_STATE_DIR", &state_dir)
+        .args([
+            "intake",
+            "--no-llm",
+            "--text",
+            "G2 score update: kick off a review agent",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        intake_work.status.success(),
+        "intake default_folder failed: {}",
+        String::from_utf8_lossy(&intake_work.stderr)
+    );
+    let intake_work_json: serde_json::Value = serde_json::from_slice(&intake_work.stdout)?;
+    assert_eq!(intake_work_json["status"], "planned");
+    assert_eq!(intake_work_json["action"], "create_space");
+    assert_eq!(intake_work_json["router_source"], "heuristic_fallback");
+    assert_eq!(
+        intake_work_json["folder"],
+        fake_work.to_string_lossy().as_ref()
+    );
+
     // 2. `FLEET_TRACE_ID` propagates into sandbox task + status/throughput JSON.
     let pass = Command::new(bin)
         .env("FLEET_CONFIG", &cfg_path)

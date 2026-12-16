@@ -49,6 +49,7 @@ pub(crate) enum IntakeStatus {
     Routed,
     Created,
     Planned,
+    #[allow(dead_code)]
     NeedsConfirm,
     Error,
 }
@@ -194,6 +195,7 @@ struct RawRouterProposal {
     space_id: Option<String>,
     #[serde(default)]
     space_name: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     folder: Option<String>,
     #[serde(default)]
@@ -476,7 +478,7 @@ fn run_intake(
         if confirm.eq_ignore_ascii_case("new") {
             let folder = explicit_folder
                 .clone()
-                .unwrap_or_else(|| heuristic_primary.folder.clone());
+                .unwrap_or_else(|| ctx.default_folder.clone());
             let space_name = derive_space_name(text, &folder);
             IntakeDecision {
                 status: IntakeStatus::Planned,
@@ -548,6 +550,48 @@ fn run_intake(
         }
     };
 
+    // Unconfirmed weak open-space matches fall back to creating a new space in
+    // default_folder (or explicit --folder) rather than stopping for confirmation.
+    let confirmed = opts
+        .confirm_space
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !confirmed
+        && plan.action == IntakeAction::AppendExisting
+        && plan.confidence < CONFIDENCE_THRESHOLD
+    {
+        let fallback_folder = explicit_folder
+            .clone()
+            .unwrap_or_else(|| ctx.default_folder.clone());
+        let weak_alt = IntakeAlternative {
+            action: IntakeAction::AppendExisting,
+            space_id: plan.space_id.clone(),
+            space_name: plan.space_name.clone(),
+            folder: plan.folder.clone(),
+            confidence: plan.confidence,
+            reason: plan.reason.clone(),
+        };
+        let mut fallback_alts = vec![weak_alt];
+        for alt in &plan.alternatives {
+            if fallback_alts.len() >= 2 {
+                break;
+            }
+            if alt.space_id != plan.space_id {
+                fallback_alts.push(alt.clone());
+            }
+        }
+        plan.action = IntakeAction::CreateSpace;
+        plan.space_id = None;
+        plan.space_name = derive_space_name(text, &fallback_folder);
+        plan.folder = fallback_folder;
+        plan.lead_terminal = None;
+        plan.reason = format!(
+            "{} (open-space confidence {:.2} < {:.2}; defaulting to new space in default folder)",
+            plan.reason, plan.confidence, CONFIDENCE_THRESHOLD
+        );
+        plan.alternatives = fallback_alts;
+    }
+
     if let Some(ref forced_folder) = explicit_folder {
         plan.folder.clone_from(forced_folder);
     }
@@ -555,22 +599,6 @@ fn run_intake(
     if opts.execution == ExecutionMode::PlanOnly {
         plan.status = IntakeStatus::Planned;
         plan.undo_hint = None;
-        return plan;
-    }
-
-    // Execution guardrail: require >= 0.70 confidence unless explicitly confirmed.
-    let confirmed = opts
-        .confirm_space
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if plan.confidence < CONFIDENCE_THRESHOLD && !confirmed {
-        plan.status = IntakeStatus::NeedsConfirm;
-        plan.undo_hint = None;
-        plan.alternatives = build_confirm_alternatives(&plan, text, ctx);
-        plan.reason = format!(
-            "{} (confidence {:.2} < {:.2}; re-run with --confirm-space <id|new>)",
-            plan.reason, plan.confidence, CONFIDENCE_THRESHOLD
-        );
         return plan;
     }
 
@@ -706,12 +734,10 @@ fn apply_guardrails_to_proposal(
                     undo_hint: None,
                 }
             } else {
-                // Router invented an invalid space_id: downgrade safely to create_space
-                // with capped confidence so --execute asks for confirmation.
-                let folder = explicit_folder.map_or_else(
-                    || validate_folder(proposal.folder.as_deref().unwrap_or(""), ctx),
-                    ToOwned::to_owned,
-                );
+                // Router invented an invalid or bot space_id: downgrade safely to
+                // create_space in default_folder (or explicit --folder).
+                let folder =
+                    explicit_folder.map_or_else(|| ctx.default_folder.clone(), ToOwned::to_owned);
                 let space_name = proposal
                     .space_name
                     .filter(|s| !s.trim().is_empty())
@@ -735,12 +761,10 @@ fn apply_guardrails_to_proposal(
             }
         }
         IntakeAction::CreateSpace => {
-            let proposed_folder = proposal.folder.as_deref().unwrap_or("");
-            let folder = explicit_folder
-                .map_or_else(|| validate_folder(proposed_folder, ctx), ToOwned::to_owned);
-            let invented_path = explicit_folder.is_none()
-                && !proposed_folder.trim().is_empty()
-                && folder != proposed_folder.trim();
+            // Always create new spaces in default_folder (~/Work) unless --folder was
+            // explicitly passed; never trust LLM-guessed repo subfolders.
+            let folder =
+                explicit_folder.map_or_else(|| ctx.default_folder.clone(), ToOwned::to_owned);
             let space_name = proposal
                 .space_name
                 .filter(|s| !s.trim().is_empty())
@@ -753,19 +777,8 @@ fn apply_guardrails_to_proposal(
                 folder,
                 lead_terminal: None,
                 client,
-                confidence: if invented_path {
-                    raw_conf.min(0.55)
-                } else {
-                    raw_conf
-                },
-                reason: if invented_path {
-                    format!(
-                        "{reason} (invalid folder '{}' fell back to catalog default)",
-                        proposed_folder.trim()
-                    )
-                } else {
-                    reason
-                },
+                confidence: raw_conf,
+                reason,
                 router_source: source,
                 alternatives,
                 undo_hint: None,
@@ -828,20 +841,6 @@ fn heuristic_route(
         }
     }
 
-    for repo in &ctx.repos {
-        let score = score_repo(&lower_text, &tokens, repo);
-        if score > 0.0 {
-            candidates.push(IntakeAlternative {
-                action: IntakeAction::CreateSpace,
-                space_id: None,
-                space_name: derive_space_name(text, &repo.path),
-                folder: repo.path.clone(),
-                confidence: score,
-                reason: format!("matched repo '{}'", repo.name),
-            });
-        }
-    }
-
     candidates.sort_by(|a, b| {
         b.confidence
             .partial_cmp(&a.confidence)
@@ -849,7 +848,11 @@ fn heuristic_route(
             .then_with(|| a.space_name.cmp(&b.space_name))
     });
 
-    if let Some(best) = candidates.first().cloned() {
+    if let Some(best) = candidates
+        .first()
+        .filter(|c| c.confidence >= CONFIDENCE_THRESHOLD)
+        .cloned()
+    {
         let lead_terminal = best.space_id.as_deref().and_then(|sid| {
             ctx.spaces
                 .iter()
@@ -876,6 +879,7 @@ fn heuristic_route(
         return (primary, alts);
     }
 
+    let alts: Vec<IntakeAlternative> = candidates.into_iter().take(2).collect();
     let folder = explicit_folder.map_or_else(|| ctx.default_folder.clone(), ToOwned::to_owned);
     let primary = IntakeDecision {
         status: IntakeStatus::Planned,
@@ -886,69 +890,12 @@ fn heuristic_route(
         lead_terminal: None,
         client: None,
         confidence: 0.40,
-        reason: "no strong space or repo keyword match; defaulting to new space".to_owned(),
+        reason: "no strong open space match; defaulting to new space in default folder".to_owned(),
         router_source: RouterSource::HeuristicFallback,
-        alternatives: Vec::new(),
+        alternatives: alts.clone(),
         undo_hint: None,
     };
-    (primary, Vec::new())
-}
-
-fn push_unique_alt(out: &mut Vec<IntakeAlternative>, cand: IntakeAlternative) {
-    let dup = out.iter().any(|existing| {
-        existing.action == cand.action
-            && existing.space_id == cand.space_id
-            && existing.folder == cand.folder
-    });
-    if !dup {
-        out.push(cand);
-    }
-}
-
-fn build_confirm_alternatives(
-    plan: &IntakeDecision,
-    text: &str,
-    ctx: &IntakeContext,
-) -> Vec<IntakeAlternative> {
-    let mut out: Vec<IntakeAlternative> = Vec::new();
-
-    push_unique_alt(
-        &mut out,
-        IntakeAlternative {
-            action: plan.action,
-            space_id: plan.space_id.clone(),
-            space_name: if plan.space_name.is_empty() {
-                derive_space_name(text, &plan.folder)
-            } else {
-                plan.space_name.clone()
-            },
-            folder: plan.folder.clone(),
-            confidence: plan.confidence,
-            reason: plan.reason.clone(),
-        },
-    );
-    for alt in &plan.alternatives {
-        if out.len() >= 2 {
-            break;
-        }
-        push_unique_alt(&mut out, alt.clone());
-    }
-    if out.len() < 2 && !out.iter().any(|a| a.action == IntakeAction::CreateSpace) {
-        let folder = validate_folder(&plan.folder, ctx);
-        push_unique_alt(
-            &mut out,
-            IntakeAlternative {
-                action: IntakeAction::CreateSpace,
-                space_id: None,
-                space_name: derive_space_name(text, &folder),
-                folder,
-                confidence: 0.50,
-                reason: "create a new space for this request".to_owned(),
-            },
-        );
-    }
-    out.truncate(2);
-    out
+    (primary, alts)
 }
 
 fn score_space(
@@ -999,23 +946,6 @@ fn score_space(
         score += 0.10;
     }
     score.min(0.95)
-}
-
-fn score_repo(lower_text: &str, tokens: &BTreeSet<String>, repo: &RepoCatalogEntry) -> f64 {
-    let mut score = 0.0_f64;
-    let name_lower = repo.name.to_ascii_lowercase();
-    if name_lower.len() >= 2 && contains_word(lower_text, &name_lower) {
-        score += 0.72;
-    } else {
-        let repo_tokens = tokenize(&repo.name);
-        let overlap = overlap_ratio(&repo_tokens, tokens);
-        if repo_tokens.len() >= 2 && (overlap - 1.0).abs() < f64::EPSILON {
-            score += 0.72;
-        } else if overlap > 0.0 {
-            score += 0.50 * overlap;
-        }
-    }
-    score.min(0.90)
 }
 
 fn contains_word(haystack: &str, needle: &str) -> bool {
@@ -1486,20 +1416,18 @@ fn gather_repo_catalog(home: &str) -> Vec<RepoCatalogEntry> {
 fn build_routing_prompt(text: &str, ctx: &IntakeContext) -> String {
     let eligible = ctx.eligible_spaces();
     let spaces_json = serde_json::to_string(&eligible).unwrap_or_else(|_| "[]".to_owned());
-    let repos_json = serde_json::to_string(&ctx.repos).unwrap_or_else(|_| "[]".to_owned());
     format!(
         "You are a fast System-1 router. Return ONLY valid JSON with keys: \
          action (\"append_existing\" or \"create_space\"), space_id (string or null), \
-         space_name (string), folder (string from repos or spaces or default_folder), \
+         space_name (string), folder (string: matched open space folder or default_folder), \
          confidence (0.0 to 1.0), reason (short string). \
          Never invent a folder path or space_id not in the provided lists. \
          Never route to bots; use \"append_existing\" only when an open space clearly matches \
-         the request's topic or project, otherwise choose \"create_space\" in the matching repo.\n\
+         the request's topic or project, otherwise choose \"create_space\" in default_folder.\n\
          default_folder: {}\n\
          open_spaces: {}\n\
-         repos: {}\n\
          user_request: {}",
-        ctx.default_folder, spaces_json, repos_json, text
+        ctx.default_folder, spaces_json, text
     )
 }
 
@@ -1796,26 +1724,35 @@ mod tests {
         let dec = run_intake(&opts, &ctx, &router, &exec);
         assert_eq!(dec.status, IntakeStatus::Created);
         assert_eq!(dec.action, IntakeAction::CreateSpace);
+        assert_eq!(dec.folder, "/home/example/Work");
         assert_eq!(dec.space_id.as_deref(), Some("sp-created-1"));
         assert_eq!(dec.lead_terminal.as_deref(), Some("t9lead"));
         assert_eq!(dec.router_source, RouterSource::ResidentLlm);
+        let created = exec.created.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            created,
+            vec![("/home/example/Work".to_owned(), "design-audit".to_owned())]
+        );
         let spawned = exec.spawned.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].1, "/home/example/Work");
         assert!(spawned[0].2.contains("herdr-lead"));
         assert!(spawned[0].2.contains("audit design landing page layout"));
     }
 
     #[test]
-    fn low_confidence_returns_needs_confirm_with_alternatives() {
+    fn low_confidence_llm_proposals_create_in_default_folder_without_confirm() {
         let ctx = fixture_context();
+
+        // 1. Low-confidence CreateSpace with guessed repo folder still creates in default_folder.
         let exec = RecordingExecutor::default();
-        let router = StaticRouter {
+        let create_router = StaticRouter {
             response: Some((
                 RawRouterProposal {
                     action: IntakeAction::CreateSpace,
                     space_id: None,
                     space_name: Some("misc".to_owned()),
-                    folder: Some("/home/example/Work".to_owned()),
+                    folder: Some("/home/example/Work/design".to_owned()),
                     confidence: Some(0.45),
                     reason: Some("ambiguous request".to_owned()),
                 },
@@ -1831,15 +1768,38 @@ mod tests {
             llm: LlmPolicy::Enabled,
             output: OutputMode::Json,
         };
-        let dec = run_intake(&opts, &ctx, &router, &exec);
-        assert_eq!(dec.status, IntakeStatus::NeedsConfirm);
-        assert_ne!(dec.alternatives, Vec::<IntakeAlternative>::new());
+        let dec = run_intake(&opts, &ctx, &create_router, &exec);
+        assert_eq!(dec.status, IntakeStatus::Created);
+        assert_eq!(dec.action, IntakeAction::CreateSpace);
+        assert_eq!(dec.folder, "/home/example/Work");
         assert!(exec.sent.lock().is_ok_and(|g| g.is_empty()));
-        assert!(exec.created.lock().is_ok_and(|g| g.is_empty()));
+        assert_eq!(exec.created.lock().map_or(0, |g| g.len()), 1);
+
+        // 2. Low-confidence AppendExisting (< 0.70) falls back to CreateSpace in default_folder.
+        let exec2 = RecordingExecutor::default();
+        let append_router = StaticRouter {
+            response: Some((
+                RawRouterProposal {
+                    action: IntakeAction::AppendExisting,
+                    space_id: Some("sp-fleet".to_owned()),
+                    space_name: Some("fleet".to_owned()),
+                    folder: Some("/home/example/Work/fleet".to_owned()),
+                    confidence: Some(0.55),
+                    reason: Some("weak overlap with fleet".to_owned()),
+                },
+                RouterSource::CloudFast,
+            )),
+        };
+        let dec2 = run_intake(&opts, &ctx, &append_router, &exec2);
+        assert_eq!(dec2.status, IntakeStatus::Created);
+        assert_eq!(dec2.action, IntakeAction::CreateSpace);
+        assert_eq!(dec2.folder, "/home/example/Work");
+        assert_eq!(dec2.space_id.as_deref(), Some("sp-created-1"));
+        assert!(exec2.sent.lock().is_ok_and(|g| g.is_empty()));
     }
 
     #[test]
-    fn invalid_llm_folder_falls_back_to_default_and_explicit_invalid_folder_errors() {
+    fn llm_folder_is_ignored_for_create_space_and_explicit_folder_is_validated() {
         let ctx = fixture_context();
         let exec = RecordingExecutor::default();
         let router = StaticRouter {
@@ -1856,7 +1816,7 @@ mod tests {
             )),
         };
 
-        // Plan mode: invented folder MUST fall back to ~/Work and cap confidence.
+        // Plan mode: guessed/invented folder always uses default_folder.
         let plan = run_intake(
             &IntakeOpts {
                 text: "do something new".to_owned(),
@@ -1872,8 +1832,45 @@ mod tests {
             &exec,
         );
         assert_eq!(plan.status, IntakeStatus::Planned);
+        assert_eq!(plan.action, IntakeAction::CreateSpace);
         assert_eq!(plan.folder, "/home/example/Work");
-        assert!(plan.confidence < CONFIDENCE_THRESHOLD);
+
+        // Execute mode: creates immediately in default_folder, never NeedsConfirm.
+        let created = run_intake(
+            &IntakeOpts {
+                text: "do something new".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Enabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &router,
+            &exec,
+        );
+        assert_eq!(created.status, IntakeStatus::Created);
+        assert_eq!(created.folder, "/home/example/Work");
+
+        // Explicit valid --folder overrides default_folder.
+        let explicit_exec = RecordingExecutor::default();
+        let forced = run_intake(
+            &IntakeOpts {
+                text: "do something in design".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: Some("/home/example/Work/design".to_owned()),
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &explicit_exec,
+        );
+        assert_eq!(forced.status, IntakeStatus::Created);
+        assert_eq!(forced.folder, "/home/example/Work/design");
 
         // Explicit --folder that doesn't exist MUST error.
         let err = run_intake(
@@ -1951,7 +1948,7 @@ mod tests {
     fn bot_spaces_are_never_routed_even_when_sharing_repo_folder() {
         let ctx = bot_fixture_context();
 
-        // 1. Heuristic routing creates a new storefront space instead of appending to bot spaces.
+        // 1. Heuristic routing creates a new space in default_folder instead of appending to bot spaces.
         let exec = RecordingExecutor::default();
         let dec = run_intake(
             &IntakeOpts {
@@ -1969,7 +1966,7 @@ mod tests {
         );
         assert_eq!(dec.status, IntakeStatus::Created);
         assert_eq!(dec.action, IntakeAction::CreateSpace);
-        assert_eq!(dec.folder, "/home/example/Work/z/storefront");
+        assert_eq!(dec.folder, "/home/example/Work");
         assert!(exec.sent.lock().is_ok_and(|g| g.is_empty()));
         assert!(
             dec.alternatives.iter().all(|a| {
@@ -1977,7 +1974,7 @@ mod tests {
             })
         );
 
-        // 2. Even if an LLM proposes a bot space_id, guardrails reject it and never send to a bot.
+        // 2. Even if an LLM proposes a bot space_id, guardrails downgrade to CreateSpace in default_folder and never send to a bot.
         let llm_exec = RecordingExecutor::default();
         let bot_router = StaticRouter {
             response: Some((
@@ -2006,9 +2003,10 @@ mod tests {
             &bot_router,
             &llm_exec,
         );
-        assert_eq!(llm_dec.status, IntakeStatus::NeedsConfirm);
+        assert_eq!(llm_dec.status, IntakeStatus::Created);
         assert_eq!(llm_dec.action, IntakeAction::CreateSpace);
-        assert_eq!(llm_dec.space_id, None);
+        assert_eq!(llm_dec.folder, "/home/example/Work");
+        assert_eq!(llm_dec.space_id.as_deref(), Some("sp-created-1"));
         assert!(llm_exec.sent.lock().is_ok_and(|g| g.is_empty()));
 
         // 3. Explicit --confirm-space against a bot space errors cleanly.
@@ -2029,16 +2027,43 @@ mod tests {
         assert_eq!(err.status, IntakeStatus::Error);
         assert!(err.reason.contains("bot"));
 
-        // 4. Routing prompt never leaks bot spaces to the LLM.
+        // 4. Routing prompt never leaks bot spaces or repo subfolder catalog to the LLM.
         let prompt = build_routing_prompt("check storefront", &ctx);
         assert!(!prompt.contains("sp-bot-triage"));
         assert!(!prompt.contains("sp-bot-ops"));
+        assert!(!prompt.contains("repos:"));
     }
 
     #[test]
-    fn voice_dictated_hyphenated_repo_and_generic_work_space_route_cleanly() {
-        let ctx = bot_fixture_context();
+    fn new_requests_always_default_to_work_folder_instead_of_repo_guessing() {
+        let mut ctx = bot_fixture_context();
+        ctx.repos.push(RepoCatalogEntry {
+            name: "agent_config".to_owned(),
+            path: "/home/example/Work/agent_config".to_owned(),
+        });
 
+        // Exact regression: "kick off a review agent" must NOT match `agent_config` or ask for confirmation.
+        let review_exec = RecordingExecutor::default();
+        let review = run_intake(
+            &IntakeOpts {
+                text: "G2 score update: kick off a review agent".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: None,
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &review_exec,
+        );
+        assert_eq!(review.status, IntakeStatus::Created);
+        assert_eq!(review.action, IntakeAction::CreateSpace);
+        assert_eq!(review.folder, "/home/example/Work");
+        assert!(review_exec.sent.lock().is_ok_and(|g| g.is_empty()));
+
+        // Mentioning a repo name without an open space still starts in default_folder.
         let mobile_exec = RecordingExecutor::default();
         let mobile = run_intake(
             &IntakeOpts {
@@ -2056,8 +2081,9 @@ mod tests {
         );
         assert_eq!(mobile.status, IntakeStatus::Created);
         assert_eq!(mobile.action, IntakeAction::CreateSpace);
-        assert_eq!(mobile.folder, "/home/example/Work/herdr-mobile");
+        assert_eq!(mobile.folder, "/home/example/Work");
 
+        // Generic "Work" space is not matched; plans CreateSpace in default_folder.
         let work_exec = RecordingExecutor::default();
         let work_dec = run_intake(
             &IntakeOpts {
@@ -2073,17 +2099,19 @@ mod tests {
             &NoopRouterBackend,
             &work_exec,
         );
+        assert_eq!(work_dec.status, IntakeStatus::Planned);
         assert_eq!(work_dec.action, IntakeAction::CreateSpace);
-        assert_eq!(work_dec.folder, "/home/example/Work/z/storefront");
+        assert_eq!(work_dec.folder, "/home/example/Work");
     }
 
     #[test]
-    fn needs_confirm_always_provides_actionable_create_space_alternative() {
+    fn weak_open_space_overlap_creates_in_default_folder_instead_of_confirm_or_misroute() {
         let ctx = fixture_context();
         let exec = RecordingExecutor::default();
+        // Partial overlap with open space "ops-sre" (only "ops" matches -> score < 0.70).
         let dec = run_intake(
             &IntakeOpts {
-                text: "brainstorm Q3 roadmap".to_owned(),
+                text: "review ops dashboard copy".to_owned(),
                 execution: ExecutionMode::Execute,
                 confirm_space: None,
                 folder: None,
@@ -2095,13 +2123,31 @@ mod tests {
             &NoopRouterBackend,
             &exec,
         );
-        assert_eq!(dec.status, IntakeStatus::NeedsConfirm);
-        assert_ne!(dec.alternatives, Vec::<IntakeAlternative>::new());
-        assert!(
-            dec.alternatives
-                .iter()
-                .any(|a| a.action == IntakeAction::CreateSpace)
+        assert_eq!(dec.status, IntakeStatus::Created);
+        assert_eq!(dec.action, IntakeAction::CreateSpace);
+        assert_eq!(dec.folder, "/home/example/Work");
+        assert!(exec.sent.lock().is_ok_and(|g| g.is_empty()));
+        assert_eq!(exec.created.lock().map_or(0, |g| g.len()), 1);
+
+        // Explicit --confirm-space new also uses default_folder even when an open space matches.
+        let confirm_exec = RecordingExecutor::default();
+        let confirmed_new = run_intake(
+            &IntakeOpts {
+                text: "check fleet scheduler health".to_owned(),
+                execution: ExecutionMode::Execute,
+                confirm_space: Some("new".to_owned()),
+                folder: None,
+                client: None,
+                llm: LlmPolicy::Disabled,
+                output: OutputMode::Json,
+            },
+            &ctx,
+            &NoopRouterBackend,
+            &confirm_exec,
         );
+        assert_eq!(confirmed_new.status, IntakeStatus::Created);
+        assert_eq!(confirmed_new.action, IntakeAction::CreateSpace);
+        assert_eq!(confirmed_new.folder, "/home/example/Work");
     }
 
     #[test]
