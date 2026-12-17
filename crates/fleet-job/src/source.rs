@@ -527,6 +527,19 @@ fn build_env_exports(spec: &GitMirrorSpec, state_expr: &str) -> String {
     );
     let _ = writeln!(
         script,
+        "export DOTNET_SKIP_FIRST_TIME_EXPERIENCE=\"${{DOTNET_SKIP_FIRST_TIME_EXPERIENCE:-1}}\""
+    );
+    let _ = writeln!(script, "export DOTNET_NOLOGO=\"${{DOTNET_NOLOGO:-1}}\"");
+    let _ = writeln!(
+        script,
+        "export UseSharedCompilation=\"${{UseSharedCompilation:-false}}\""
+    );
+    let _ = writeln!(
+        script,
+        "export NUGET_PACKAGES=\"${{NUGET_PACKAGES:-$HOME/.nuget/packages}}\""
+    );
+    let _ = writeln!(
+        script,
         "export PLAYWRIGHT_BROWSERS_PATH=\"${{PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}}\""
     );
     let _ = writeln!(
@@ -1617,7 +1630,7 @@ mod tests {
         let probe_cmd = vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            "test -L ui/node_modules && printf '%s:%s:%s' \"$PLAYWRIGHT_BROWSERS_PATH\" \"$DOTNET_CLI_USE_MSBUILD_SERVER\" \"$DOTNET_CLI_TELEMETRY_OPTOUT\"".to_owned(),
+            "test -L ui/node_modules && printf '%s:%s:%s:%s:%s:%s:%s:%s' \"$PLAYWRIGHT_BROWSERS_PATH\" \"$DOTNET_CLI_USE_MSBUILD_SERVER\" \"$DOTNET_CLI_TELEMETRY_OPTOUT\" \"$MSBUILDDISABLENODEREUSE\" \"$DOTNET_SKIP_FIRST_TIME_EXPERIENCE\" \"$DOTNET_NOLOGO\" \"$UseSharedCompilation\" \"$NUGET_PACKAGES\"".to_owned(),
         ];
         let wrapped = build_local_git_wrapper_command(&spec, &probe_cmd, None);
 
@@ -1631,13 +1644,22 @@ mod tests {
                 .env_remove("PLAYWRIGHT_BROWSERS_PATH")
                 .env_remove("DOTNET_CLI_USE_MSBUILD_SERVER")
                 .env_remove("DOTNET_CLI_TELEMETRY_OPTOUT")
+                .env_remove("MSBUILDDISABLENODEREUSE")
+                .env_remove("DOTNET_SKIP_FIRST_TIME_EXPERIENCE")
+                .env_remove("DOTNET_NOLOGO")
+                .env_remove("UseSharedCompilation")
+                .env_remove("NUGET_PACKAGES")
                 .output()?;
             assert!(
                 out.status.success(),
                 "{label} failed: stderr={}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let expected = format!("{}/.cache/ms-playwright:0:1", fake_home.display());
+            let expected = format!(
+                "{}/.cache/ms-playwright:0:1:1:1:1:false:{}/.nuget/packages",
+                fake_home.display(),
+                fake_home.display()
+            );
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
         }
 

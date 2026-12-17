@@ -15,8 +15,7 @@ run = "cargo clippy --workspace --all-targets --all-features -- -D warnings && c
 cost_hint_s = 25
 
 [check.sim-check]
-run = "agent-tool sim-check --all"
-cost_hint_s = 45
+inputs = ["sim.toml", "crates/**", "tests/sim_mutants/**"]
 
 [check.tlc-proofs]
 tier = "land"

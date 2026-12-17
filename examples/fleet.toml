@@ -13,7 +13,7 @@ name = "orchestrator"
 # Default client and model for new Herdr space leads (`fleet spawn --lead`,
 # `fleet lead transfer`, and Herdr space creation).
 client = "agy"
-model = "gemini-4-neon-xhigh"
+model = "default"
 
 [session_host]
 # Built-in adapters: "tmux" (default), "headless", "herdr", or "json" (external plugin).
@@ -70,6 +70,7 @@ enabled = true
 [throughput]
 cpu_pressure_limit = 25.0
 memory_pressure_limit = 5.0
+io_pressure_limit = 25.0
 disk_reserve_mb = 10240
 stall_timeout_secs = 900
 loop_repeat_threshold = 3

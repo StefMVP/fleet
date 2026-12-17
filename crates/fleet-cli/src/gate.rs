@@ -15,11 +15,31 @@ use fleet_core::gate::{
 };
 use serde::Serialize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum GateCheckStatus {
+    Pass,
+    Fail,
+    Skipped,
+    Aborted,
+}
+
+impl GateCheckStatus {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Skipped => "SKIPPED",
+            Self::Aborted => "ABORTED",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct GateCheckResult {
     pub name: String,
     pub tier: GateTier,
-    pub status: String,
+    pub status: GateCheckStatus,
     pub exit_code: Option<i32>,
     pub cached: bool,
     pub elapsed_ms: u64,
@@ -253,7 +273,7 @@ fn run_one_check(
         return GateCheckResult {
             name: spec.name.clone(),
             tier: spec.tier,
-            status: "aborted".to_owned(),
+            status: GateCheckStatus::Skipped,
             exit_code: None,
             cached: false,
             elapsed_ms: 0,
@@ -271,7 +291,7 @@ fn run_one_check(
         return GateCheckResult {
             name: spec.name.clone(),
             tier: spec.tier,
-            status: "pass".to_owned(),
+            status: GateCheckStatus::Pass,
             exit_code: Some(0),
             cached: true,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
@@ -283,7 +303,7 @@ fn run_one_check(
         return GateCheckResult {
             name: spec.name.clone(),
             tier: spec.tier,
-            status: "fail".to_owned(),
+            status: GateCheckStatus::Fail,
             exit_code: Some(127),
             cached: false,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
@@ -295,7 +315,7 @@ fn run_one_check(
         return GateCheckResult {
             name: spec.name.clone(),
             tier: spec.tier,
-            status: "aborted".to_owned(),
+            status: GateCheckStatus::Aborted,
             exit_code: None,
             cached: false,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
@@ -307,7 +327,7 @@ fn run_one_check(
         return GateCheckResult {
             name: spec.name.clone(),
             tier: spec.tier,
-            status: "fail".to_owned(),
+            status: GateCheckStatus::Fail,
             exit_code: Some(1),
             cached: false,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
@@ -334,7 +354,11 @@ fn run_one_check(
     GateCheckResult {
         name: spec.name.clone(),
         tier: spec.tier,
-        status: if code == 0 { "pass" } else { "fail" }.to_owned(),
+        status: if code == 0 {
+            GateCheckStatus::Pass
+        } else {
+            GateCheckStatus::Fail
+        },
         exit_code: Some(code),
         cached: false,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
@@ -343,13 +367,13 @@ fn run_one_check(
 }
 
 fn print_check_line(res: &GateCheckResult, json: bool, quiet_pass: bool) {
-    if json || (quiet_pass && res.status == "pass") {
+    if json || (quiet_pass && res.status == GateCheckStatus::Pass) {
         return;
     }
     let tag = if res.cached { " (cached)" } else { "" };
     println!(
         "{} {} ({}s){tag}",
-        res.status.to_ascii_uppercase(),
+        res.status.label(),
         res.name,
         format_secs(res.elapsed_ms)
     );
@@ -404,7 +428,7 @@ fn run_parallel_checks(
                     &dirty_handle,
                     &abort_handle,
                 );
-                if res.status == "fail" {
+                if res.status == GateCheckStatus::Fail {
                     abort_handle.store(true, Ordering::Relaxed);
                 }
                 print_check_line(&res, json, quiet_pass);
@@ -628,7 +652,11 @@ fn emit_gate_run_report(report: &GateRunReport, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
     }
-    for failed_item in report.results.iter().filter(|r| r.status == "fail") {
+    for failed_item in report
+        .results
+        .iter()
+        .filter(|r| r.status == GateCheckStatus::Fail)
+    {
         println!("\n===== FAIL {} =====", failed_item.name);
         let lines: Vec<&str> = failed_item.output.trim_end().lines().collect();
         for line in &lines[lines.len().saturating_sub(40)..] {
@@ -652,6 +680,78 @@ fn emit_gate_run_report(report: &GateRunReport, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn sort_checks_by_cost_asc(checks: &mut [GateCheckSpec]) {
+    checks.sort_by(|a, b| {
+        a.cost_hint_s
+            .cmp(&b.cost_hint_s)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_selected_checks(
+    selected: Vec<GateCheckSpec>,
+    workers: usize,
+    repo: &Path,
+    merge_base: &str,
+    cache_dir: Option<&Path>,
+    tracked: &[String],
+    dirty: &[String],
+    json: bool,
+    effective_quiet: bool,
+) -> Vec<GateCheckResult> {
+    let abort_slow = Arc::new(AtomicBool::new(false));
+    let mut results = Vec::with_capacity(selected.len());
+    let (mut exclusive, mut parallel): (Vec<_>, Vec<_>) =
+        selected.into_iter().partition(|s| s.exclusive);
+    sort_checks_by_cost_asc(&mut parallel);
+    sort_checks_by_cost_asc(&mut exclusive);
+
+    results.extend(run_parallel_checks(
+        parallel,
+        workers,
+        repo,
+        merge_base,
+        cache_dir.map(Path::to_path_buf),
+        tracked.to_vec(),
+        dirty.to_vec(),
+        &abort_slow,
+        json,
+        effective_quiet,
+    ));
+
+    for spec in &exclusive {
+        let res = if abort_slow.load(Ordering::Relaxed) {
+            GateCheckResult {
+                name: spec.name.clone(),
+                tier: spec.tier,
+                status: GateCheckStatus::Skipped,
+                exit_code: None,
+                cached: false,
+                elapsed_ms: 0,
+                output: "skipped after earlier failure".to_owned(),
+            }
+        } else {
+            run_one_check(
+                repo,
+                spec,
+                merge_base,
+                cache_dir,
+                tracked,
+                dirty,
+                &abort_slow,
+            )
+        };
+        if res.status == GateCheckStatus::Fail {
+            abort_slow.store(true, Ordering::Relaxed);
+        }
+        print_check_line(&res, json, effective_quiet);
+        results.push(res);
+    }
+
+    results
 }
 
 pub(crate) fn cmd_gate_run(opts: &GateRunOpts<'_>) -> Result<()> {
@@ -696,40 +796,22 @@ pub(crate) fn cmd_gate_run(opts: &GateRunOpts<'_>) -> Result<()> {
     let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let workers = resolve_gate_workers(&target, opts.workers_opt, cfg.defaults.workers, avail);
 
-    let abort_slow = Arc::new(AtomicBool::new(false));
-    let mut results = Vec::with_capacity(selected.len());
-    let (exclusive, parallel): (Vec<_>, Vec<_>) = selected.into_iter().partition(|s| s.exclusive);
-
-    for spec in &exclusive {
-        let res = run_one_check(
-            opts.repo,
-            spec,
-            &merge_base,
-            cache_dir.as_deref(),
-            &tracked,
-            &dirty,
-            &abort_slow,
-        );
-        if res.status == "fail" {
-            abort_slow.store(true, Ordering::Relaxed);
-        }
-        print_check_line(&res, json, effective_quiet);
-        results.push(res);
-    }
-    results.extend(run_parallel_checks(
-        parallel,
+    let results = execute_selected_checks(
+        selected,
         workers,
         opts.repo,
         &merge_base,
-        cache_dir,
-        tracked,
-        dirty,
-        &abort_slow,
+        cache_dir.as_deref(),
+        &tracked,
+        &dirty,
         json,
         effective_quiet,
-    ));
+    );
 
-    let failed = results.iter().filter(|r| r.status == "fail").count();
+    let failed = results
+        .iter()
+        .filter(|r| r.status == GateCheckStatus::Fail)
+        .count();
     let cache_hits = results.iter().filter(|r| r.cached).count();
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     let report = GateRunReport {
@@ -1013,6 +1095,115 @@ mod tests {
             k1, k3,
             "different spec.env values must not collide in cache"
         );
+        Ok(())
+    }
+
+    fn make_check(name: &str, run: &str, exclusive: bool, cost_hint_s: u32) -> GateCheckSpec {
+        GateCheckSpec {
+            name: name.to_owned(),
+            tier: GateTier::Land,
+            cwd: ".".to_owned(),
+            inputs: Vec::new(),
+            run: run.to_owned(),
+            autofix: None,
+            cache: GateCacheMode::None,
+            exclusive,
+            abort_on_fast_fail: exclusive,
+            cost_hint_s,
+            cpus: None,
+            memory_mb: None,
+            env: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn fast_parallel_failure_skips_exclusive_checks_before_execution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("exclusive-ran.marker");
+        let slow_cmd = format!("touch '{}' && sleep 5", marker.display());
+        // Pass exclusive check first (higher cost) to ensure ordering is enforced regardless of input order.
+        let selected = vec![
+            make_check("slow-exclusive", &slow_cmd, true, 60),
+            make_check("fast-parallel-fail", "echo lint-err >&2; exit 1", false, 1),
+        ];
+
+        let t0 = Instant::now();
+        let results =
+            execute_selected_checks(selected, 2, dir.path(), "HEAD", None, &[], &[], true, true);
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "fail-fast must abort before slow exclusive runs (took {elapsed:?})"
+        );
+        assert!(
+            !marker.exists(),
+            "exclusive check must never execute after a parallel check fails"
+        );
+
+        let fast = results
+            .iter()
+            .find(|r| r.name == "fast-parallel-fail")
+            .context("missing fast-parallel-fail result")?;
+        let excl = results
+            .iter()
+            .find(|r| r.name == "slow-exclusive")
+            .context("missing slow-exclusive result")?;
+        assert_eq!(fast.status, GateCheckStatus::Fail);
+        assert_eq!(excl.status, GateCheckStatus::Skipped);
+        assert_eq!(serde_json::to_value(excl.status)?, "skipped");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_runs_before_exclusive_in_ascending_cost_order_and_exclusive_fails_fast()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let order_log = dir.path().join("order.log");
+        let skipped_marker = dir.path().join("excl-slow-ran.marker");
+        let selected = vec![
+            make_check(
+                "excl-slow",
+                &format!("touch '{}'", skipped_marker.display()),
+                true,
+                50,
+            ),
+            make_check(
+                "excl-fast-fail",
+                &format!("echo excl-fast >> '{}' && exit 1", order_log.display()),
+                true,
+                10,
+            ),
+            make_check(
+                "par-fast",
+                &format!("echo par-fast >> '{}'", order_log.display()),
+                false,
+                1,
+            ),
+        ];
+
+        let results =
+            execute_selected_checks(selected, 1, dir.path(), "HEAD", None, &[], &[], true, true);
+
+        let lines: Vec<String> = std::fs::read_to_string(&order_log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["par-fast".to_owned(), "excl-fast".to_owned()],
+            "parallel must run before exclusive, and exclusive must sort ascending by cost_hint_s"
+        );
+        assert!(
+            !skipped_marker.exists(),
+            "later exclusive check must be skipped after earlier exclusive failure"
+        );
+
+        let excl_slow = results
+            .iter()
+            .find(|r| r.name == "excl-slow")
+            .context("missing excl-slow result")?;
+        assert_eq!(excl_slow.status, GateCheckStatus::Skipped);
         Ok(())
     }
 }

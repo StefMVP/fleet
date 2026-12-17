@@ -211,24 +211,6 @@ home = "~/.codex-api"
     }
 
     #[test]
-    fn disable_adds_the_line_under_the_header_and_keeps_comments() -> Result<()> {
-        let out = set_account_enabled(RAW, "codex2", false)?.context("expected a change")?;
-        assert!(!account(&out, "codex2")?);
-        assert!(account(&out, "codex-api")?);
-        assert!(out.contains("[workers.accounts.codex2]\nenabled = false\nclient = \"codex\""));
-        assert!(out.contains("# explicit only") && out.contains("# site config"));
-        Ok(())
-    }
-
-    #[test]
-    fn round_trip_restores_the_file() -> Result<()> {
-        let off = set_account_enabled(RAW, "codex2", false)?.context("expected a change")?;
-        let on = set_account_enabled(&off, "codex2", true)?.context("expected a change")?;
-        assert_eq!(on, RAW);
-        Ok(())
-    }
-
-    #[test]
     fn no_change_when_already_in_that_state() -> Result<()> {
         assert!(set_account_enabled(RAW, "codex2", true)?.is_none());
         assert!(set_account_enabled(RAW, "codex1", false)?.is_none());
@@ -260,10 +242,26 @@ home = "~/.codex-api"
         std::fs::write(&real, RAW)?;
         std::os::unix::fs::symlink(&real, &link)?;
         let target = std::fs::canonicalize(&link)?;
-        let out = set_account_enabled(RAW, "codex2", false)?.context("expected a change")?;
-        write_in_place(&target, &out)?;
+        let disabled = set_account_enabled(RAW, "codex2", false)?.context("expected a change")?;
+        write_in_place(&target, &disabled)?;
         assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
-        assert!(!account(&std::fs::read_to_string(&link)?, "codex2")?);
+        let after_disable = std::fs::read_to_string(&link)?;
+        let cfg_disabled = read_config(&link)?;
+        assert!(!cfg_disabled.workers.accounts["codex2"].enabled);
+        assert!(cfg_disabled.workers.accounts["codex-api"].enabled);
+        assert!(
+            after_disable
+                .contains("[workers.accounts.codex2]\nenabled = false\nclient = \"codex\"")
+        );
+        assert!(
+            after_disable.contains("# explicit only") && after_disable.contains("# site config")
+        );
+
+        let restored =
+            set_account_enabled(&after_disable, "codex2", true)?.context("expected a change")?;
+        write_in_place(&target, &restored)?;
+        assert_eq!(std::fs::read_to_string(&link)?, RAW);
+        assert!(read_config(&link)?.workers.accounts["codex2"].enabled);
         Ok(())
     }
 }

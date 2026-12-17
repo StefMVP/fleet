@@ -766,28 +766,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_reader_reassembles_split_and_back_to_back_frames() {
-        let f1 = encode_frame(0, FRAME_DATA, b"{\"id\":1}");
-        let f2 = encode_frame(7, FRAME_CREDIT, &4096_u32.to_le_bytes());
-        let mut combined = Vec::new();
-        combined.extend_from_slice(&f1);
-        combined.extend_from_slice(&f2);
-
-        let mut reader = FrameReader::default();
-        let mut decoded = Vec::new();
-        for chunk in combined.chunks(3) {
-            decoded.extend(reader.push(chunk));
-        }
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].channel, 0);
-        assert_eq!(decoded[0].kind, FRAME_DATA);
-        assert_eq!(decoded[0].payload, b"{\"id\":1}");
-        assert_eq!(decoded[1].channel, 7);
-        assert_eq!(decoded[1].kind, FRAME_CREDIT);
-        assert_eq!(decoded[1].payload, 4096_u32.to_le_bytes());
-    }
-
-    #[test]
     fn apply_event_tracks_terminal_lifecycle_and_labels() {
         let mut terms = BTreeMap::new();
         assert!(apply_event(
@@ -881,12 +859,17 @@ if args and args[0] == "connect":
             method = msg.get("method")
             if method == "events.subscribe":
                 resp = json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"channel":1,"seq":1}}}}).encode()
-                sys.stdout.buffer.write(struct.pack("<IBI", 0, 0, len(resp)) + resp)
-                sys.stdout.buffer.flush()
+                frame = struct.pack("<IBI", 0, 0, len(resp)) + resp
+                for i in range(0, len(frame), 3):
+                    sys.stdout.buffer.write(frame[i:i+3])
+                    sys.stdout.buffer.flush()
             elif method == "terminal.ls":
+                credit = struct.pack("<IBI", 7, 1, 4) + struct.pack("<I", 4096)
                 resp = json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"terminals":[]}}}}).encode()
-                sys.stdout.buffer.write(struct.pack("<IBI", 0, 0, len(resp)) + resp)
-                sys.stdout.buffer.flush()
+                wire = credit + struct.pack("<IBI", 0, 0, len(resp)) + resp
+                for i in range(0, len(wire), 3):
+                    sys.stdout.buffer.write(wire[i:i+3])
+                    sys.stdout.buffer.flush()
             elif method in ("terminal.send", "terminal.get"):
                 # Intentionally stall until client RPC timeout fires.
                 pass

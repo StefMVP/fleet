@@ -283,7 +283,7 @@ impl SshDirSandboxProvider {
     }
 }
 
-fn build_ssh_create_script(dir: &str, workdir: Option<&str>, host: &str) -> String {
+fn build_ssh_create_script(dir: &str, workdir: Option<&str>, cpus: u32, host: &str) -> String {
     let host_q = crate::transport::shell_quote(host);
     let check_and_save = workdir
         .map(str::trim)
@@ -308,8 +308,13 @@ fn build_ssh_create_script(dir: &str, workdir: Option<&str>, host: &str) -> Stri
                 crate::transport::shell_quote(wd)
             )
         });
+    let save_cpus = if cpus > 0 {
+        format!(" && printf '%s' {cpus} > \"{dir}/.sandbox-cpus\"")
+    } else {
+        String::new()
+    };
     format!(
-        "{check_and_save}mkdir -p \"{dir}/work\" && printf running > \"{dir}/.sandbox-state\"{save_wd}"
+        "{check_and_save}mkdir -p \"{dir}/work\" && printf running > \"{dir}/.sandbox-state\"{save_wd}{save_cpus}"
     )
 }
 
@@ -318,6 +323,10 @@ const BROWSER_ENV: &str = r#"
 export DOTNET_CLI_USE_MSBUILD_SERVER="${DOTNET_CLI_USE_MSBUILD_SERVER:-0}"
 export DOTNET_CLI_TELEMETRY_OPTOUT="${DOTNET_CLI_TELEMETRY_OPTOUT:-1}"
 export MSBUILDDISABLENODEREUSE="${MSBUILDDISABLENODEREUSE:-1}"
+export DOTNET_SKIP_FIRST_TIME_EXPERIENCE="${DOTNET_SKIP_FIRST_TIME_EXPERIENCE:-1}"
+export DOTNET_NOLOGO="${DOTNET_NOLOGO:-1}"
+export UseSharedCompilation="${UseSharedCompilation:-false}"
+export NUGET_PACKAGES="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
 dir="$HOME/.local/share/fleet/browser"
 if [ -x "$dir/chromium" ]; then
@@ -355,11 +364,23 @@ fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
          if [ -f \"{dir}/.sandbox-workdir\" ]; then wd=\"$(cat \"{dir}/.sandbox-workdir\")\"; fi; \
          case \"$wd\" in '~/'*) wd=\"$HOME/${{wd#\\~/}}\";; '~') wd=\"$HOME\";; esac; \
          cd \"$wd\" || {{ rm -f \"{dir}/.sandbox-pid\"; exit 2; }}; \
+         cpus=0; \
+         if [ -f \"{dir}/.sandbox-cpus\" ]; then cpus=\"$(cat \"{dir}/.sandbox-cpus\" 2>/dev/null || echo 0)\"; fi; \
+         case \"$cpus\" in ''|*[!0-9]*) cpus=0 ;; esac; \
          if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- true >/dev/null 2>&1; then \
-           if [ -x \"$HOME/.local/bin/fleet\" ]; then \
-             systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+           if [ \"$cpus\" -gt 0 ]; then \
+             quota=\"$((cpus * 100))%\"; \
+             if [ -x \"$HOME/.local/bin/fleet\" ]; then \
+               systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -p \"CPUQuota=$quota\" -p CPUWeight=50 -- env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+             else \
+               systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -p \"CPUQuota=$quota\" -p CPUWeight=50 -- {cmd_str}; \
+             fi; \
            else \
-             systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- {cmd_str}; \
+             if [ -x \"$HOME/.local/bin/fleet\" ]; then \
+               systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+             else \
+               systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- {cmd_str}; \
+             fi; \
            fi; \
            rc=$?; \
          elif command -v setsid >/dev/null 2>&1; then \
@@ -390,7 +411,8 @@ impl SandboxProvider for SshDirSandboxProvider {
 
     fn create(&self, spec: &SandboxSpec) -> Result<Option<u16>, SandboxError> {
         let dir = self.remote_dir(&spec.name);
-        let script = build_ssh_create_script(&dir, spec.workdir.as_deref(), self.host_name());
+        let script =
+            build_ssh_create_script(&dir, spec.workdir.as_deref(), spec.cpus, self.host_name());
         let out = self
             .transport
             .run(&["sh", "-c", &script], None, None, Duration::from_secs(20))
@@ -709,6 +731,7 @@ impl SandboxProvider for MicrosandboxProvider {
             "DOTNET_CLI_USE_MSBUILD_SERVER=0",
             "DOTNET_CLI_TELEMETRY_OPTOUT=1",
             "MSBUILDDISABLENODEREUSE=1",
+            "UseSharedCompilation=false",
         ];
         full.extend_from_slice(argv);
         self.transport
@@ -962,6 +985,7 @@ mod tests {
         let missing_script = build_ssh_create_script(
             &missing_sb.to_string_lossy(),
             Some("/nonexistent/app-remote-path"),
+            4,
             "worker-b",
         );
         let out = Transport::Local.run(
@@ -982,7 +1006,7 @@ mod tests {
         );
 
         let ok_sb = root.path().join("sb-ok");
-        let ok_script = build_ssh_create_script(&ok_sb.to_string_lossy(), Some("~"), "worker-b");
+        let ok_script = build_ssh_create_script(&ok_sb.to_string_lossy(), Some("~"), 4, "worker-b");
         let ok_out = Transport::Local.run(
             &["sh", "-c", &ok_script],
             None,
@@ -998,6 +1022,112 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(ok_sb.join(".sandbox-workdir"))?,
             "~"
+        );
+        assert_eq!(std::fs::read_to_string(ok_sb.join(".sandbox-cpus"))?, "4");
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_sandbox_applies_cpu_quota_and_weight_and_exports_dotnet_hygiene()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let fake_bin = root.path().join("bin");
+        std::fs::create_dir_all(&fake_bin)?;
+        let log_file = root.path().join("systemd-run.args");
+        let shim = fake_bin.join("systemd-run");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> {}\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   if [ \"$1\" = \"--\" ]; then shift; break; fi\n\
+                   shift\n\
+                 done\n\
+                 exec \"$@\"\n",
+                crate::transport::shell_quote(&log_file.to_string_lossy())
+            ),
+        )?;
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
+        let path_env = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // 1. cpus = 4 -> .sandbox-cpus persists "4" and systemd-run gets CPUQuota=400% + CPUWeight=50.
+        let sb_capped = root.path().join("sb-capped");
+        let create_capped = build_ssh_create_script(&sb_capped.to_string_lossy(), None, 4, "mini1");
+        let capped_create_out = std::process::Command::new("sh")
+            .args(["-c", &create_capped])
+            .env("HOME", root.path())
+            .output()?;
+        assert!(
+            capped_create_out.status.success(),
+            "create failed: {capped_create_out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sb_capped.join(".sandbox-cpus"))?,
+            "4"
+        );
+
+        let run_capped = build_ssh_run_script(
+            &sb_capped.to_string_lossy(),
+            &[
+                "sh",
+                "-c",
+                r#"printf '%s:%s' "$DOTNET_CLI_USE_MSBUILD_SERVER" "$UseSharedCompilation""#,
+            ],
+            Duration::from_secs(60),
+        );
+        let capped_run_out = std::process::Command::new("sh")
+            .args(["-c", &run_capped])
+            .env("HOME", root.path())
+            .env("PATH", &path_env)
+            .env_remove("DOTNET_CLI_USE_MSBUILD_SERVER")
+            .env_remove("UseSharedCompilation")
+            .output()?;
+        assert!(
+            capped_run_out.status.success(),
+            "run failed: stderr={}",
+            String::from_utf8_lossy(&capped_run_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&capped_run_out.stdout), "0:false");
+        let capped_log = std::fs::read_to_string(&log_file)?;
+        assert!(
+            capped_log.contains("-p CPUQuota=400% -p CPUWeight=50"),
+            "expected CPUQuota=400% and CPUWeight=50 in systemd-run args: {capped_log}"
+        );
+
+        // 2. cpus = 0 -> no .sandbox-cpus and systemd-run omits CPUQuota/CPUWeight.
+        std::fs::write(&log_file, "")?;
+        let sb_uncapped = root.path().join("sb-uncapped");
+        let create_uncapped =
+            build_ssh_create_script(&sb_uncapped.to_string_lossy(), None, 0, "mini1");
+        let uncapped_create_out = std::process::Command::new("sh")
+            .args(["-c", &create_uncapped])
+            .env("HOME", root.path())
+            .output()?;
+        assert!(uncapped_create_out.status.success());
+        assert!(!sb_uncapped.join(".sandbox-cpus").exists());
+
+        let run_uncapped = build_ssh_run_script(
+            &sb_uncapped.to_string_lossy(),
+            &["true"],
+            Duration::from_secs(60),
+        );
+        let uncapped_run_out = std::process::Command::new("sh")
+            .args(["-c", &run_uncapped])
+            .env("HOME", root.path())
+            .env("PATH", &path_env)
+            .output()?;
+        assert!(uncapped_run_out.status.success());
+        let uncapped_log = std::fs::read_to_string(&log_file)?;
+        assert!(
+            !uncapped_log.contains("CPUQuota="),
+            "cpus=0 must not set CPUQuota: {uncapped_log}"
         );
         Ok(())
     }
