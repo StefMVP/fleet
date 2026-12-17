@@ -398,6 +398,13 @@ impl FleetConfig {
                 "throughput.memory_pressure_limit must be in 0..=100".to_owned(),
             ));
         }
+        if !(0.0..=100.0).contains(&self.throughput.io_pressure_limit)
+            || !self.throughput.io_pressure_limit.is_finite()
+        {
+            return Err(ConfigError::Validation(
+                "throughput.io_pressure_limit must be in 0..=100".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -835,6 +842,8 @@ pub struct ThroughputConfig {
     pub cpu_pressure_limit: f64,
     #[serde(default = "default_memory_pressure_limit")]
     pub memory_pressure_limit: f64,
+    #[serde(default = "default_io_pressure_limit")]
+    pub io_pressure_limit: f64,
     #[serde(default = "default_disk_reserve_mb")]
     pub disk_reserve_mb: u64,
     #[serde(default = "default_stall_timeout_secs")]
@@ -861,6 +870,9 @@ const fn default_cpu_pressure_limit() -> f64 {
 const fn default_memory_pressure_limit() -> f64 {
     5.0
 }
+const fn default_io_pressure_limit() -> f64 {
+    25.0
+}
 const fn default_disk_reserve_mb() -> u64 {
     10 * 1024
 }
@@ -879,6 +891,7 @@ impl Default for ThroughputConfig {
         Self {
             cpu_pressure_limit: default_cpu_pressure_limit(),
             memory_pressure_limit: default_memory_pressure_limit(),
+            io_pressure_limit: default_io_pressure_limit(),
             disk_reserve_mb: default_disk_reserve_mb(),
             stall_timeout_secs: default_stall_timeout_secs(),
             loop_repeat_threshold: default_loop_repeat_threshold(),

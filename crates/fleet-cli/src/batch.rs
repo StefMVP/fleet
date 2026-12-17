@@ -157,7 +157,14 @@ fn reserve_batch_slot(
         .map_err(|_| anyhow::anyhow!("placement lock poisoned"))?;
     let mut store = FleetStore::open(&db_path)?;
     let (eff_cpus, eff_mem_mb, auto_sized) = if opts.auto_size {
-        resolve_auto_size(&store, &opts.repo, &spec.name, spec.cpus, spec.memory_mb)
+        resolve_auto_size(
+            &store,
+            &opts.repo,
+            &spec.name,
+            spec.cpus,
+            spec.memory_mb,
+            false,
+        )
     } else {
         (spec.cpus, spec.memory_mb, false)
     };
@@ -450,7 +457,7 @@ fn emit_batch_report(
     Ok(failed)
 }
 
-pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
+pub(crate) fn cmd_batch(mut opts: BatchOpts) -> Result<()> {
     let specs: Vec<BatchSpec> = opts
         .specs
         .iter()
@@ -459,6 +466,7 @@ pub(crate) fn cmd_batch(opts: BatchOpts) -> Result<()> {
     if specs.is_empty() {
         anyhow::bail!("at least one --spec 'name|cpus|memory_mb|cmd' is required");
     }
+    opts.repo = fleet_core::paths::canonical_repo_slug(&opts.repo);
     let git_spec = resolve_optional_git_mirror(
         opts.git_mirror.as_deref(),
         opts.rev.as_deref(),

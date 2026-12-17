@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use fleet_adapters::session_host::SessionHost;
+use fleet_adapters::session_host::{AgentStatus, SessionHost};
 use fleet_core::state::JobState;
 use fleet_store::FleetStore;
 
@@ -29,10 +29,9 @@ pub fn reap_dead_session_jobs(
     grace_ms: i64,
 ) -> Result<Vec<ReapedJob>, DispatchError> {
     let sessions = host.list_sessions()?;
-    let live_ids: BTreeSet<String> = sessions
+    let sessions_by_id: BTreeMap<String, (bool, AgentStatus)> = sessions
         .into_iter()
-        .filter(|s| s.liveness.is_live())
-        .map(|s| s.id)
+        .map(|s| (s.id, (s.liveness.is_live(), s.status)))
         .collect();
 
     let open_jobs = store.list_open_jobs()?;
@@ -40,19 +39,35 @@ pub fn reap_dead_session_jobs(
     for job in open_jobs {
         match job.state {
             JobState::Running | JobState::Blocked => {
-                let Some(ref sid) = job.session_id else {
-                    continue;
-                };
-                if live_ids.contains(sid) {
-                    continue;
-                }
                 if now_ms.saturating_sub(job.updated_at_ms) < grace_ms {
                     continue;
                 }
-                let reason = format!(
-                    "reaped dead session {sid} (not live after {}s grace)",
-                    grace_ms.max(0) / 1000
-                );
+                let (sid_label, reason) = match job.session_id.as_deref() {
+                    None => (
+                        "<none>".to_owned(),
+                        format!(
+                            "reaped sessionless job (no session_id after {}s grace)",
+                            grace_ms.max(0) / 1000
+                        ),
+                    ),
+                    Some(sid) => match sessions_by_id.get(sid) {
+                        Some((true, status)) if *status != AgentStatus::Done => continue,
+                        Some((true, AgentStatus::Done)) => (
+                            sid.to_owned(),
+                            format!(
+                                "reaped done session {sid} (session done after {}s grace)",
+                                grace_ms.max(0) / 1000
+                            ),
+                        ),
+                        _ => (
+                            sid.to_owned(),
+                            format!(
+                                "reaped dead session {sid} (not live after {}s grace)",
+                                grace_ms.max(0) / 1000
+                            ),
+                        ),
+                    },
+                };
                 store.transition_job(
                     &job.id,
                     JobState::Orphaned,
@@ -63,7 +78,7 @@ pub fn reap_dead_session_jobs(
                 )?;
                 reaped.push(ReapedJob {
                     job_id: job.id,
-                    session_id: sid.clone(),
+                    session_id: sid_label,
                     previous_state: job.state,
                 });
             }
@@ -141,6 +156,43 @@ mod tests {
         assert_eq!(
             store.get_job("job-finished")?.map(|j| j.state),
             Some(JobState::Finished)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reaps_done_session_and_sessionless_stale_jobs() -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = FleetStore::open_in_memory()?;
+        let host = SimSessionHost::new();
+        let done_session = host.create_session(&CreateSessionRequest {
+            label: "done-worker".to_owned(),
+            cwd: PathBuf::from("/tmp/wt"),
+            workspace_hint: None,
+            parent_session: None,
+            command: vec!["codex".to_owned()],
+            env: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        })?;
+        host.set_session_state(&done_session.id, AgentStatus::Done, None)?;
+
+        let mut done_job = JobRecord::new("job-done-session", "done", "fleet", "main", 1_000);
+        done_job.session_id = Some(done_session.id);
+        store.insert_job(&done_job)?;
+
+        let sessionless_job = JobRecord::new("job-no-session", "orphan", "fleet", "main", 1_000);
+        store.insert_job(&sessionless_job)?;
+
+        let reaped = reap_dead_session_jobs(&mut store, &host, 100_000, 60_000)?;
+        let reaped_ids: Vec<&str> = reaped.iter().map(|r| r.job_id.as_str()).collect();
+        assert!(reaped_ids.contains(&"job-done-session"));
+        assert!(reaped_ids.contains(&"job-no-session"));
+        assert_eq!(
+            store.get_job("job-done-session")?.map(|j| j.state),
+            Some(JobState::Orphaned)
+        );
+        assert_eq!(
+            store.get_job("job-no-session")?.map(|j| j.state),
+            Some(JobState::Orphaned)
         );
         Ok(())
     }

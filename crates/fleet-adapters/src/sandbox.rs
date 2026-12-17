@@ -113,20 +113,25 @@ const fn systemd_user_scope_available() -> bool {
 }
 
 fn build_local_scoped_argv(cpus: u32, argv: &[&str], use_scope: bool) -> Vec<String> {
-    if use_scope && cpus > 0 {
-        let quota = format!("CPUQuota={}%", cpus.saturating_mul(100));
-        let mut wrapped = Vec::with_capacity(argv.len() + 9);
+    if use_scope {
+        let mut wrapped = Vec::with_capacity(argv.len() + 12);
         wrapped.extend([
             "systemd-run".to_owned(),
             "--user".to_owned(),
             "--scope".to_owned(),
+            "--collect".to_owned(),
             "--quiet".to_owned(),
-            "-p".to_owned(),
-            quota,
-            "-p".to_owned(),
-            "CPUWeight=20".to_owned(),
-            "--".to_owned(),
+            "--property=KillMode=control-group".to_owned(),
         ]);
+        if cpus > 0 {
+            wrapped.extend([
+                "-p".to_owned(),
+                format!("CPUQuota={}%", cpus.saturating_mul(100)),
+                "-p".to_owned(),
+                "CPUWeight=20".to_owned(),
+            ]);
+        }
+        wrapped.push("--".to_owned());
         wrapped.extend(argv.iter().map(|s| (*s).to_owned()));
         wrapped
     } else {
@@ -309,6 +314,10 @@ fn build_ssh_create_script(dir: &str, workdir: Option<&str>, host: &str) -> Stri
 
 // Only hosts provisioned with fleet browser install opt in.
 const BROWSER_ENV: &str = r#"
+export DOTNET_CLI_USE_MSBUILD_SERVER="${DOTNET_CLI_USE_MSBUILD_SERVER:-0}"
+export DOTNET_CLI_TELEMETRY_OPTOUT="${DOTNET_CLI_TELEMETRY_OPTOUT:-1}"
+export MSBUILDDISABLENODEREUSE="${MSBUILDDISABLENODEREUSE:-1}"
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
 dir="$HOME/.local/share/fleet/browser"
 if [ -x "$dir/chromium" ]; then
     case "${1##*/}" in
@@ -337,18 +346,37 @@ fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
     let timeout_secs = timeout.as_secs().max(1);
     // Keep the outer shell alive (no tail-call `exec`) and record its PID in `.sandbox-pid` so
     // zombie probes can verify exact process liveness via `kill -0` instead of cmdline grepping.
+    // Enforce explicit process-tree teardown via transient systemd user scope (`KillMode=control-group`)
+    // when available, falling back to `setsid` + process-group `kill -- -$pgid`.
     format!(
         "printf '%s\\n' \"$$\" > \"{dir}/.sandbox-pid\"; \
          wd=\"{dir}/work\"; \
          if [ -f \"{dir}/.sandbox-workdir\" ]; then wd=\"$(cat \"{dir}/.sandbox-workdir\")\"; fi; \
          case \"$wd\" in '~/'*) wd=\"$HOME/${{wd#\\~/}}\";; '~') wd=\"$HOME\";; esac; \
          cd \"$wd\" || {{ rm -f \"{dir}/.sandbox-pid\"; exit 2; }}; \
-         if [ -x \"$HOME/.local/bin/fleet\" ]; then \
-           FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+         if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --collect --quiet --property=KillMode=control-group -- true >/dev/null 2>&1; then \
+           if [ -x \"$HOME/.local/bin/fleet\" ]; then \
+             systemd-run --user --scope --collect --quiet --property=KillMode=control-group -- env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+           else \
+             systemd-run --user --scope --collect --quiet --property=KillMode=control-group -- {cmd_str}; \
+           fi; \
+           rc=$?; \
+         elif command -v setsid >/dev/null 2>&1; then \
+           setsid sh -c 'if [ -x \"$HOME/.local/bin/fleet\" ]; then exec env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- \"$@\"; else exec \"$@\"; fi' fleet-sbx {cmd_str} & \
+           child_pgid=$!; \
+           trap 'kill -TERM -- -\"$child_pgid\" 2>/dev/null || true; kill -KILL -- -\"$child_pgid\" 2>/dev/null || true; rm -f \"{dir}/.sandbox-pid\"' INT TERM HUP; \
+           wait \"$child_pgid\"; \
+           rc=$?; \
+           kill -TERM -- -\"$child_pgid\" 2>/dev/null || true; \
+           kill -KILL -- -\"$child_pgid\" 2>/dev/null || true; \
          else \
-           {cmd_str}; \
+           if [ -x \"$HOME/.local/bin/fleet\" ]; then \
+             FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+           else \
+             {cmd_str}; \
+           fi; \
+           rc=$?; \
          fi; \
-         rc=$?; \
          rm -f \"{dir}/.sandbox-pid\"; \
          exit \"$rc\""
     )
@@ -671,7 +699,16 @@ impl SandboxProvider for MicrosandboxProvider {
         argv: &[&str],
         timeout: Duration,
     ) -> Result<CommandOutput, SandboxError> {
-        let mut full = vec![self.binary.as_str(), "exec", name, "--"];
+        let mut full = vec![
+            self.binary.as_str(),
+            "exec",
+            name,
+            "--",
+            "env",
+            "DOTNET_CLI_USE_MSBUILD_SERVER=0",
+            "DOTNET_CLI_TELEMETRY_OPTOUT=1",
+            "MSBUILDDISABLENODEREUSE=1",
+        ];
         full.extend_from_slice(argv);
         self.transport
             .run(&full, None, None, timeout)
@@ -1007,7 +1044,9 @@ mod tests {
                 "systemd-run",
                 "--user",
                 "--scope",
+                "--collect",
                 "--quiet",
+                "--property=KillMode=control-group",
                 "-p",
                 "CPUQuota=200%",
                 "-p",
@@ -1019,6 +1058,63 @@ mod tests {
         );
         let unscoped = build_local_scoped_argv(2, &["echo", "hi"], false);
         assert_eq!(unscoped, vec!["echo", "hi"]);
+        assert!(
+            script.contains("KillMode=control-group") && script.contains("setsid"),
+            "remote ssh script must enforce cgroup or setsid process-tree teardown: {script}"
+        );
+    }
+
+    #[test]
+    fn local_sandbox_exit_kills_orphaned_grandchild_processes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let provider = LocalDirSandboxProvider::new(dir.path());
+        let spec = SandboxSpec {
+            name: "teardown-probe".to_owned(),
+            source: "local".to_owned(),
+            cpus: 1,
+            memory_mb: 256,
+            from_snapshot: false,
+            preview_port: None,
+            workdir: None,
+        };
+        let _ = provider.create(&spec)?;
+        let pid_file = dir.path().join("grandchild.pid");
+        let cmd = format!(
+            "sleep 120 </dev/null >/dev/null 2>&1 & printf '%s' \"$!\" > {} && printf '%s:%s' \"$DOTNET_CLI_USE_MSBUILD_SERVER\" \"$DOTNET_CLI_TELEMETRY_OPTOUT\"",
+            crate::transport::shell_quote(&pid_file.to_string_lossy())
+        );
+        let out = provider.run(
+            "teardown-probe",
+            &["sh", "-c", &cmd],
+            Duration::from_secs(10),
+        )?;
+        assert_eq!(out.code, 0);
+        assert_eq!(out.stdout, "0:1");
+
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+        // Wait briefly for OS signal delivery and verify grandchild is completely gone.
+        let mut alive = true;
+        for _ in 0..20 {
+            let status = std::process::Command::new("kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "orphaned grandchild pid {grandchild_pid} survived sandbox exit"
+        );
+        provider.stop("teardown-probe")?;
+        provider.remove("teardown-probe")?;
+        Ok(())
     }
 
     #[test]

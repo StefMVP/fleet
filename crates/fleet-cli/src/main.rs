@@ -474,8 +474,8 @@ struct JobRunArgs {
     capabilities: Vec<String>,
     #[arg(long, default_value_t = 2)]
     cpus: u32,
-    #[arg(long, default_value_t = 2048)]
-    memory_mb: u64,
+    #[arg(long)]
+    memory_mb: Option<u64>,
     #[arg(long, default_value_t = 600)]
     timeout_secs: u64,
     #[arg(long)]
@@ -965,7 +965,10 @@ fn dispatch_job(command: JobCommands) -> Result<()> {
             cache_key: args.cache_key,
             capabilities: args.capabilities.into_iter().collect(),
             cpus: args.cpus,
-            memory_mb: args.memory_mb,
+            memory_mb: args.memory_mb.map_or(
+                commands::MemoryBudget::Default(2048),
+                commands::MemoryBudget::Explicit,
+            ),
             timeout_secs: args.timeout_secs,
             auto_size: args.auto_size || !args.no_auto_size,
             dry_run: args.dry_run,

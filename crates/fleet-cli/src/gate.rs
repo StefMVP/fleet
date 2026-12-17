@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use fleet_core::gate::{
     GateCacheMode, GateCheckSpec, GateConfig, GateExecutionContext, GateExecutionTarget,
-    GateOffloadCommandSpec, GateOutputMode, GateTier, WORKSTATION_DEFAULT_MAX_WORKERS,
-    build_globset, build_remote_offload_args, enabled_remote_backends,
-    resolve_gate_execution_target, resolve_gate_workers, scaffold_gate_files, select_gate_checks,
-    validate_gate_inputs,
+    GateOffloadCommandSpec, GateOffloadResources, GateOutputMode, GateTier,
+    WORKSTATION_DEFAULT_MAX_WORKERS, build_globset, build_remote_offload_args,
+    compute_remote_offload_resources, enabled_remote_backends, resolve_gate_execution_target,
+    resolve_gate_workers, scaffold_gate_files, select_gate_checks, validate_gate_inputs,
 };
 use serde::Serialize;
 
@@ -181,51 +181,7 @@ fn compute_tree_cache_key(
 }
 
 fn canonical_gate_repo_slug(repo: &Path) -> String {
-    if let Ok(lines) = git_lines(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) && let Some(raw) = lines.into_iter().next()
-    {
-        let common_dir = PathBuf::from(raw);
-        let common_name = common_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        if common_name == ".git"
-            && let Some(name) = common_dir
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-            && !name.is_empty()
-        {
-            return name.to_owned();
-        }
-        if common_name == "mirror.git"
-            && let Some(parent) = common_dir.parent()
-        {
-            let parent_name = parent
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if parent_name == ".land" {
-                if let Some(name) = parent
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    && !name.is_empty()
-                {
-                    return name.to_owned();
-                }
-            } else if !parent_name.is_empty() {
-                return parent_name.to_owned();
-            }
-        }
-    }
-    repo.file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("repo")
-        .to_owned()
+    fleet_job::source::resolve_canonical_repo_slug(repo, None)
 }
 
 fn default_gate_cache_dir(repo: &Path, configured: Option<&str>) -> PathBuf {
@@ -578,15 +534,45 @@ pub(crate) struct GateRunOpts<'a> {
     pub cache_dir_opt: Option<&'a str>,
 }
 
-fn run_remote_offload(opts: &GateRunOpts<'_>, backends: &[String]) -> Result<()> {
+fn resolve_offload_resources(
+    opts: &GateRunOpts<'_>,
+    tier: GateTier,
+    merge_base: &str,
+) -> GateOffloadResources {
+    let Ok((_, cfg)) = load_gate_config(opts.repo, opts.config_rel) else {
+        return GateOffloadResources {
+            cpus: 4,
+            memory_mb: 4096,
+        };
+    };
+    let Ok(specs) = cfg.resolve_checks() else {
+        return GateOffloadResources {
+            cpus: 4,
+            memory_mb: 4096,
+        };
+    };
+    let changed = collect_changed_files(opts.repo, merge_base);
+    let Ok(selected) = select_gate_checks(&specs, tier, &changed, opts.run_all) else {
+        return GateOffloadResources {
+            cpus: 4,
+            memory_mb: 4096,
+        };
+    };
+    compute_remote_offload_resources(&selected)
+}
+
+fn run_remote_offload(opts: &GateRunOpts<'_>, tier: GateTier, backends: &[String]) -> Result<()> {
     let host_list = backends.join(", ");
-    eprintln!(
-        "fleet gate: offloading clean HEAD on lab to remote backend ({host_list}) via `fleet job run`"
-    );
     let resolved_merge_base = git_lines(opts.repo, &["merge-base", opts.base, "HEAD"])
         .ok()
         .and_then(|lines| lines.into_iter().next())
         .filter(|sha| is_full_git_sha(sha));
+    let merge_base = resolved_merge_base.as_deref().unwrap_or(opts.base);
+    let resources = resolve_offload_resources(opts, tier, merge_base);
+    eprintln!(
+        "fleet gate: offloading clean HEAD on lab to remote backend ({host_list}) [{}c/{}MB] via `fleet job run`",
+        resources.cpus, resources.memory_mb
+    );
     let repo_str = opts.repo.to_string_lossy();
     let offload_args = build_remote_offload_args(&GateOffloadCommandSpec {
         repo: &repo_str,
@@ -598,6 +584,8 @@ fn run_remote_offload(opts: &GateRunOpts<'_>, backends: &[String]) -> Result<()>
         output: opts.output,
         workers_opt: opts.workers_opt,
         cache_dir_opt: opts.cache_dir_opt,
+        cpus: resources.cpus,
+        memory_mb: resources.memory_mb,
     });
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fleet"));
     let status = Command::new(&exe)
@@ -684,7 +672,7 @@ pub(crate) fn cmd_gate_run(opts: &GateRunOpts<'_>) -> Result<()> {
             );
         }
         GateExecutionTarget::RemoteOffload { backends } => {
-            return run_remote_offload(opts, backends);
+            return run_remote_offload(opts, tier, backends);
         }
         GateExecutionTarget::InsideFleetSandbox
         | GateExecutionTarget::LocalWorkstationCapped { .. } => {}
@@ -1006,6 +994,8 @@ mod tests {
             exclusive: false,
             abort_on_fast_fail: false,
             cost_hint_s: 1,
+            cpus: None,
+            memory_mb: None,
             env: BTreeMap::new(),
         };
 

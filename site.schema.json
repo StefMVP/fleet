@@ -85,6 +85,7 @@
       "default": {
         "cpu_pressure_limit": 25.0,
         "disk_reserve_mb": 10240,
+        "io_pressure_limit": 25.0,
         "local_only_paths": [],
         "loop_repeat_threshold": 3,
         "memory_pressure_limit": 5.0,
@@ -641,6 +642,11 @@
           "format": "uint64",
           "default": 10240,
           "minimum": 0
+        },
+        "io_pressure_limit": {
+          "type": "number",
+          "format": "double",
+          "default": 25.0
         },
         "local_only_paths": {
           "description": "Path prefixes (supports `~/`) treated as local-only workdirs in addition to `/.worktrees/`.",

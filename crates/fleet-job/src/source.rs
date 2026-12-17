@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use fleet_adapters::transport::{Transport, shell_quote};
 use fleet_core::config::JobOutputsSection;
-use fleet_core::paths::{HOME_TOOL_DIRS, expand_tilde};
+use fleet_core::paths::{HOME_TOOL_DIRS, canonical_repo_slug, expand_tilde};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -24,54 +24,51 @@ pub struct GitMirrorSpec {
     pub base_sha: Option<String>,
 }
 
-/// Sanitizes a repository name into a safe single path segment under `~/.cache/fleet-git/`.
+/// Sanitizes a repository name into a canonical lowercase path segment under `~/.cache/fleet-git/`.
 #[must_use]
 pub fn sanitize_repo_slug(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let mut out = String::with_capacity(stripped.len());
-    let mut prev_dash = false;
-    for ch in stripped.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') {
-            out.push(ch);
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let clean = out.trim_matches(|c| c == '-' || c == '.');
-    if clean.is_empty() || clean.contains("..") {
-        "repo".to_owned()
-    } else {
-        clean.to_owned()
-    }
+    canonical_repo_slug(raw)
 }
 
-fn infer_repo_slug(mirror_path: &Path, repo_hint: Option<&str>) -> String {
+/// Resolves one canonical lowercase git-common-dir repository slug for `path` (handling linked
+/// worktrees, `.land/mirror.git`, `~/.cache/fleet-git/<slug>/mirror.git`, and mixed-case dirs).
+#[must_use]
+pub fn resolve_canonical_repo_slug(path: &Path, repo_hint: Option<&str>) -> String {
     if let Some(hint) = repo_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        return sanitize_repo_slug(hint);
+        return canonical_repo_slug(hint);
     }
-    let file_name = mirror_path
+    let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     if file_name == "mirror.git"
-        && let Some(parent) = mirror_path.parent()
-        && parent.file_name().and_then(|s| s.to_str()) == Some(".land")
-        && let Some(repo_root) = parent.parent()
-        && let Some(name) = repo_root.file_name().and_then(|s| s.to_str())
+        && let Some(parent) = path.parent()
     {
-        return sanitize_repo_slug(name);
+        let parent_name = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if parent_name == ".land" {
+            if let Some(name) = parent
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                && !name.is_empty()
+            {
+                return canonical_repo_slug(name);
+            }
+        } else if !parent_name.is_empty() {
+            return canonical_repo_slug(parent_name);
+        }
     }
-    // Resolve linked worktrees (e.g. `<repo>/.worktrees/<branch>`) back to their canonical
-    // common git repository name so worktrees share `check_cache` entries on identical trees.
-    let mirror_s = mirror_path.to_string_lossy();
+    // Resolve linked worktrees (e.g. `<repo>/.worktrees/<branch>`) and ephemeral fleet-git
+    // worktrees back to their canonical lowercase common git repository name.
+    let path_s = path.to_string_lossy();
     if let Ok(out) = Transport::Local.run(
         &[
             "git",
             "-C",
-            &mirror_s,
+            &path_s,
             "rev-parse",
             "--path-format=absolute",
             "--git-common-dir",
@@ -82,15 +79,50 @@ fn infer_repo_slug(mirror_path: &Path, repo_hint: Option<&str>) -> String {
     ) && out.code == 0
     {
         let common_dir = PathBuf::from(out.stdout.trim());
-        if common_dir.file_name().and_then(|s| s.to_str()) == Some(".git")
+        let common_name = common_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if common_name == ".git"
             && let Some(repo_root) = common_dir.parent()
             && let Some(name) = repo_root.file_name().and_then(|s| s.to_str())
             && !name.is_empty()
         {
-            return sanitize_repo_slug(name);
+            return canonical_repo_slug(name);
+        }
+        if common_name == "mirror.git"
+            && let Some(parent) = common_dir.parent()
+        {
+            let parent_name = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if parent_name == ".land" {
+                if let Some(name) = parent
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    && !name.is_empty()
+                {
+                    return canonical_repo_slug(name);
+                }
+            } else if !parent_name.is_empty() {
+                return canonical_repo_slug(parent_name);
+            }
+        }
+        if common_dir
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("git"))
+            && common_name.len() > 4
+        {
+            return canonical_repo_slug(common_name);
         }
     }
-    sanitize_repo_slug(file_name)
+    canonical_repo_slug(file_name)
+}
+
+fn infer_repo_slug(mirror_path: &Path, repo_hint: Option<&str>) -> String {
+    resolve_canonical_repo_slug(mirror_path, repo_hint)
 }
 
 fn git_rev_parse(mirror: &Path, expr: &str) -> Result<String, SourceError> {
@@ -205,10 +237,51 @@ pub fn resolve_git_mirror(
     })
 }
 
+fn is_ephemeral_env_assignment(tok: &str) -> bool {
+    tok.starts_with("JOB_TASK=") || tok.starts_with("FLEET_TRACE_ID=")
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    tok.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Strips ephemeral per-invocation env prefixes (`JOB_TASK=...`, `FLEET_TRACE_ID=...`) so
+/// identical commands produce identical cache digests regardless of task or trace ID.
+#[must_use]
+pub fn normalize_command_for_digest(command: &[String]) -> Vec<&str> {
+    let mut out = Vec::with_capacity(command.len());
+    let mut idx = 0;
+    if command.first().is_some_and(|t| t == "env") {
+        idx = 1;
+        let mut kept_env = Vec::new();
+        while idx < command.len() && is_env_assignment(&command[idx]) {
+            if !is_ephemeral_env_assignment(&command[idx]) {
+                kept_env.push(command[idx].as_str());
+            }
+            idx += 1;
+        }
+        if !kept_env.is_empty() {
+            out.push("env");
+            out.extend(kept_env);
+        }
+    } else {
+        while idx < command.len() && is_ephemeral_env_assignment(&command[idx]) {
+            idx += 1;
+        }
+    }
+    for tok in &command[idx..] {
+        out.push(tok.as_str());
+    }
+    out
+}
+
 fn command_digest(command: &[String]) -> String {
+    let normalized = normalize_command_for_digest(command);
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for tok in command {
+    for tok in normalized {
         for &b in tok.as_bytes() {
             h1 ^= u64::from(b);
             h1 = h1.wrapping_mul(0x0100_0000_01b3);
@@ -442,6 +515,22 @@ fn build_env_exports(spec: &GitMirrorSpec, state_expr: &str) -> String {
     let _ = writeln!(script, "mkdir -p \"$CARGO_TARGET_DIR\" \"$SCCACHE_DIR\"");
     let _ = writeln!(
         script,
+        "export DOTNET_CLI_USE_MSBUILD_SERVER=\"${{DOTNET_CLI_USE_MSBUILD_SERVER:-0}}\""
+    );
+    let _ = writeln!(
+        script,
+        "export DOTNET_CLI_TELEMETRY_OPTOUT=\"${{DOTNET_CLI_TELEMETRY_OPTOUT:-1}}\""
+    );
+    let _ = writeln!(
+        script,
+        "export MSBUILDDISABLENODEREUSE=\"${{MSBUILDDISABLENODEREUSE:-1}}\""
+    );
+    let _ = writeln!(
+        script,
+        "export PLAYWRIGHT_BROWSERS_PATH=\"${{PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}}\""
+    );
+    let _ = writeln!(
+        script,
         "export LAND_HEAD_SHA={}",
         shell_quote(&spec.head_sha)
     );
@@ -464,39 +553,52 @@ fn quote_argv(command: &[String]) -> String {
 fn build_bun_hydration_snippet(bun_deps_root_setup: &str, lock_wait_secs: u64) -> String {
     let wait_s = lock_wait_secs.max(60);
     let mut s = String::new();
+    let _ = writeln!(s, "fleet_hydrate_bun_dir() {{");
+    let _ = writeln!(s, "  local rel_dir=\"$1\"");
+    let _ = writeln!(s, "  local abs_dir=\"$PWD\"");
     let _ = writeln!(
         s,
-        "if [ -f package.json ] && {{ [ -f bun.lock ] || [ -f bun.lockb ]; }} && [ ! -e node_modules ] && command -v bun >/dev/null 2>&1; then"
+        "  if [ \"$rel_dir\" != \".\" ]; then abs_dir=\"$PWD/$rel_dir\"; fi"
     );
-    let _ = writeln!(s, "  BUN_LOCK=\"bun.lockb\"");
-    let _ = writeln!(s, "  if [ -f bun.lock ]; then BUN_LOCK=\"bun.lock\"; fi");
     let _ = writeln!(
         s,
-        "  BUN_HASH=\"$(sha256sum package.json \"$BUN_LOCK\" | sha256sum | cut -d' ' -f1)\""
+        "  if [ ! -f \"$abs_dir/package.json\" ] || {{ [ ! -f \"$abs_dir/bun.lock\" ] && [ ! -f \"$abs_dir/bun.lockb\" ]; }} || [ -e \"$abs_dir/node_modules\" ]; then return 0; fi"
+    );
+    let _ = writeln!(s, "  local BUN_LOCK=\"bun.lockb\"");
+    let _ = writeln!(
+        s,
+        "  if [ -f \"$abs_dir/bun.lock\" ]; then BUN_LOCK=\"bun.lock\"; fi"
+    );
+    let _ = writeln!(
+        s,
+        "  local BUN_HASH=\"$(cd \"$abs_dir\" && sha256sum package.json \"$BUN_LOCK\" | sha256sum | cut -d' ' -f1)\""
     );
     for line in bun_deps_root_setup.lines() {
         let _ = writeln!(s, "  {line}");
     }
     let _ = writeln!(s, "  mkdir -p \"$BUN_DEPS_ROOT\"");
-    let _ = writeln!(s, "  BUN_CACHE=\"$BUN_DEPS_ROOT/$BUN_HASH\"");
+    let _ = writeln!(s, "  local BUN_CACHE=\"$BUN_DEPS_ROOT/$BUN_HASH\"");
     let _ = writeln!(s, "  exec 8>\"$BUN_CACHE.lock\"");
     let _ = writeln!(s, "  flock -w {wait_s} 8");
     let _ = writeln!(
         s,
         "  if [ ! -d \"$BUN_CACHE/node_modules\" ] || [ ! -f \"$BUN_CACHE/.ok\" ]; then"
     );
-    let _ = writeln!(s, "    BUN_TMP=\"$BUN_CACHE.tmp.$$\"");
-    let _ = writeln!(s, "    BUN_LOG=\"$BUN_TMP.log\"");
+    let _ = writeln!(s, "    local BUN_TMP=\"$BUN_CACHE.tmp.$$\"");
+    let _ = writeln!(s, "    local BUN_LOG=\"$BUN_TMP.log\"");
     let _ = writeln!(s, "    rm -rf \"$BUN_TMP\" \"$BUN_LOG\" \"$BUN_CACHE\"");
     let _ = writeln!(s, "    mkdir -p \"$BUN_TMP\"");
-    let _ = writeln!(s, "    cp package.json \"$BUN_LOCK\" \"$BUN_TMP/\"");
     let _ = writeln!(
         s,
-        "    if [ -f bunfig.toml ]; then cp bunfig.toml \"$BUN_TMP/\"; fi"
+        "    cp \"$abs_dir/package.json\" \"$abs_dir/$BUN_LOCK\" \"$BUN_TMP/\""
     );
     let _ = writeln!(
         s,
-        "    if [ -d patches ]; then cp -R patches \"$BUN_TMP/\"; fi"
+        "    if [ -f \"$abs_dir/bunfig.toml\" ]; then cp \"$abs_dir/bunfig.toml\" \"$BUN_TMP/\"; fi"
+    );
+    let _ = writeln!(
+        s,
+        "    if [ -d \"$abs_dir/patches\" ]; then cp -R \"$abs_dir/patches\" \"$BUN_TMP/\"; fi"
     );
     let _ = writeln!(
         s,
@@ -507,7 +609,7 @@ fn build_bun_hydration_snippet(bun_deps_root_setup: &str, lock_wait_secs: u64) -
     let _ = writeln!(s, "      mv \"$BUN_TMP\" \"$BUN_CACHE\"");
     let _ = writeln!(s, "      touch \"$BUN_CACHE/.ok\"");
     let _ = writeln!(s, "    else");
-    let _ = writeln!(s, "      BUN_RC=$?");
+    let _ = writeln!(s, "      local BUN_RC=$?");
     let _ = writeln!(s, "      cat \"$BUN_LOG\" >&2 || true");
     let _ = writeln!(s, "      rm -rf \"$BUN_TMP\" \"$BUN_LOG\"");
     let _ = writeln!(s, "      flock -u 8");
@@ -519,9 +621,16 @@ fn build_bun_hydration_snippet(bun_deps_root_setup: &str, lock_wait_secs: u64) -
     let _ = writeln!(s, "  exec 8>&-");
     let _ = writeln!(
         s,
-        "  ln -sfn \"$BUN_CACHE/node_modules\" \"$PWD/node_modules\""
+        "  ln -sfn \"$BUN_CACHE/node_modules\" \"$abs_dir/node_modules\""
     );
-    let _ = writeln!(s, "  export PATH=\"$PWD/node_modules/.bin:$PATH\"");
+    let _ = writeln!(s, "  export PATH=\"$abs_dir/node_modules/.bin:$PATH\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "if command -v bun >/dev/null 2>&1; then");
+    let _ = writeln!(s, "  fleet_hydrate_bun_dir \".\"");
+    let _ = writeln!(
+        s,
+        "  for _bun_pkg in */package.json; do [ -f \"$_bun_pkg\" ] && fleet_hydrate_bun_dir \"${{_bun_pkg%/package.json}}\"; done"
+    );
     let _ = writeln!(s, "fi");
     s
 }
@@ -1393,6 +1502,151 @@ mod tests {
             "ok\n"
         );
         assert_eq!(count_files(&local_dest), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_repo_slug_unifies_mixed_case_and_worktrees_and_cache_key_strips_ephemeral_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mixed = dir.path().join("MixedCaseApp");
+        init_sample_repo(&mixed)?;
+        let wt = mixed.join(".worktrees/feat-draw");
+        let mixed_s = mixed.to_string_lossy().into_owned();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let out = Transport::Local.run(
+            &[
+                "git", "-C", &mixed_s, "worktree", "add", "--detach", &wt_s, "HEAD",
+            ],
+            None,
+            None,
+            Duration::from_secs(10),
+        )?;
+        assert_eq!(out.code, 0, "git worktree add failed: {}", out.stderr);
+
+        assert_eq!(resolve_canonical_repo_slug(&mixed, None), "mixedcaseapp");
+        assert_eq!(resolve_canonical_repo_slug(&wt, None), "mixedcaseapp");
+        assert_eq!(
+            resolve_canonical_repo_slug(&wt, Some("MixedCaseApp")),
+            "mixedcaseapp"
+        );
+
+        let spec = resolve_git_mirror(&wt_s, Some("HEAD"), None, None)?;
+        assert_eq!(spec.repo_slug, "mixedcaseapp");
+
+        let bare_cmd = vec!["pytest".to_owned(), "-q".to_owned()];
+        let env_cmd_1 = vec![
+            "env".to_owned(),
+            "JOB_TASK=run-1000-111".to_owned(),
+            "FLEET_TRACE_ID=t-aaa".to_owned(),
+            "pytest".to_owned(),
+            "-q".to_owned(),
+        ];
+        let env_cmd_2 = vec![
+            "env".to_owned(),
+            "JOB_TASK=run-2000-222".to_owned(),
+            "FLEET_TRACE_ID=t-bbb".to_owned(),
+            "pytest".to_owned(),
+            "-q".to_owned(),
+        ];
+        let env_cmd_strict = vec![
+            "env".to_owned(),
+            "JOB_TASK=run-3000-333".to_owned(),
+            "STRICT=1".to_owned(),
+            "pytest".to_owned(),
+            "-q".to_owned(),
+        ];
+        let k_bare = derive_git_cache_key(None, &spec, &bare_cmd);
+        let k_env1 = derive_git_cache_key(None, &spec, &env_cmd_1);
+        let k_env2 = derive_git_cache_key(None, &spec, &env_cmd_2);
+        let k_strict = derive_git_cache_key(None, &spec, &env_cmd_strict);
+        assert_eq!(k_bare, k_env1);
+        assert_eq!(k_env1, k_env2);
+        assert_ne!(k_bare, k_strict);
+        Ok(())
+    }
+
+    #[test]
+    fn subproject_ui_node_modules_lockhash_hydration_and_playwright_env_work_in_wrapper()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("AcmeWebApp");
+        std::fs::create_dir_all(src.join("ui"))?;
+        std::fs::write(src.join("ui/package.json"), "{\"name\":\"ui\"}\n")?;
+        std::fs::write(src.join("ui/bun.lock"), "lock-v1\n")?;
+        init_sample_repo(&src)?;
+        let src_s = src.to_string_lossy().into_owned();
+        for args in [
+            vec!["git", "-C", &src_s, "add", "ui/package.json", "ui/bun.lock"],
+            vec![
+                "git",
+                "-C",
+                &src_s,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "Add ui bun project",
+            ],
+        ] {
+            let out = Transport::Local.run(&args, None, None, Duration::from_secs(10))?;
+            assert_eq!(out.code, 0, "git failed: {}", out.stderr);
+        }
+
+        let spec = resolve_git_mirror(&src_s, Some("HEAD"), None, None)?;
+        assert_eq!(spec.repo_slug, "acmewebapp");
+
+        let fake_home = dir.path().join("fake-home");
+        let fake_bin = fake_home.join(".local/bin");
+        std::fs::create_dir_all(&fake_bin)?;
+        let install_log = dir.path().join("bun-install.log");
+        let bun_shim = fake_bin.join("bun");
+        std::fs::write(
+            &bun_shim,
+            format!(
+                "#!/bin/sh\necho install >> '{}'\nmkdir -p node_modules/.bin\n",
+                install_log.display()
+            ),
+        )?;
+        std::fs::set_permissions(&bun_shim, std::fs::Permissions::from_mode(0o755))?;
+
+        let probe_cmd = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "test -L ui/node_modules && printf '%s:%s:%s' \"$PLAYWRIGHT_BROWSERS_PATH\" \"$DOTNET_CLI_USE_MSBUILD_SERVER\" \"$DOTNET_CLI_TELEMETRY_OPTOUT\"".to_owned(),
+        ];
+        let wrapped = build_local_git_wrapper_command(&spec, &probe_cmd, None);
+
+        // First run hydrates ui/node_modules via lockhash cache; second run reuses it without re-installing.
+        for label in ["run-1", "run-2"] {
+            let wt = EphemeralWorktree::create(&spec, &dir.path().join("git-worktrees"), label)?;
+            let out = Command::new(&wrapped[0])
+                .args(&wrapped[1..])
+                .current_dir(wt.path())
+                .env("HOME", &fake_home)
+                .env_remove("PLAYWRIGHT_BROWSERS_PATH")
+                .env_remove("DOTNET_CLI_USE_MSBUILD_SERVER")
+                .env_remove("DOTNET_CLI_TELEMETRY_OPTOUT")
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{label} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let expected = format!("{}/.cache/ms-playwright:0:1", fake_home.display());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        let installs = std::fs::read_to_string(&install_log)?;
+        assert_eq!(
+            installs.lines().count(),
+            1,
+            "second worktree must hit lockhash ui/node_modules cache without running bun install again"
+        );
         Ok(())
     }
 }

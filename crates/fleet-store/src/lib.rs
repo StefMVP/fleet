@@ -6,6 +6,7 @@ use std::path::Path;
 use blobs::BlobStore;
 pub use blobs::{BlobSweepStats, DEFAULT_BLOB_TTL_MS, MAX_INLINE_PREVIEW_BYTES};
 
+use fleet_core::paths::canonical_repo_slug;
 use fleet_core::scheduler::{BackendTelemetry, PlacementDecision, ResourceSample};
 pub use fleet_core::signals::SignalDeliveryState;
 use fleet_core::state::{AttemptId, JobRecord, JobState, LeaseEpoch, StateError};
@@ -406,12 +407,13 @@ impl FleetStore {
         sample: &ResourceSample,
         recorded_at_ms: i64,
     ) -> Result<(), StoreError> {
+        let canonical_repo = canonical_repo_slug(repo);
         self.conn.execute(
             "INSERT INTO resource_samples (
                 repo, check_name, peak_memory_mb, peak_cpus, duration_secs, oom_killed, recorded_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                repo,
+                canonical_repo,
                 check_name,
                 i64::try_from(sample.peak_memory_mb).unwrap_or(i64::MAX),
                 sample.peak_cpus,
@@ -429,6 +431,7 @@ impl FleetStore {
         check_name: &str,
         limit: usize,
     ) -> Result<Vec<ResourceSample>, StoreError> {
+        let canonical_repo = canonical_repo_slug(repo);
         let mut stmt = self.conn.prepare(
             "SELECT peak_memory_mb, peak_cpus, duration_secs, oom_killed
              FROM resource_samples
@@ -437,7 +440,11 @@ impl FleetStore {
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![repo, check_name, i64::try_from(limit).unwrap_or(100)],
+            params![
+                canonical_repo,
+                check_name,
+                i64::try_from(limit).unwrap_or(100)
+            ],
             |row| {
                 let peak_memory_mb = u64::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0);
                 let peak_cpus: f64 = row.get(1)?;
@@ -479,6 +486,7 @@ impl FleetStore {
         repo: &str,
         check_name: &str,
     ) -> Result<Option<(u32, u64)>, StoreError> {
+        let canonical_repo = canonical_repo_slug(repo);
         self.conn
             .query_row(
                 "SELECT cpus, memory_mb
@@ -486,7 +494,7 @@ impl FleetStore {
                  WHERE repo = ?1 AND check_name = ?2
                  ORDER BY created_at_ms DESC
                  LIMIT 1",
-                params![repo, check_name],
+                params![canonical_repo, check_name],
                 |row| {
                     let cpus = u32::try_from(row.get::<_, i64>(0)?.max(1)).unwrap_or(1);
                     let mem = u64::try_from(row.get::<_, i64>(1)?.max(256)).unwrap_or(256);
@@ -498,6 +506,7 @@ impl FleetStore {
     }
 
     pub fn submit_sandbox_task(&mut self, task: &SandboxTaskRecord) -> Result<(), StoreError> {
+        let canonical_repo = canonical_repo_slug(&task.repo);
         let cmd_json = serde_json::to_string(&task.command)
             .map_err(|e| StoreError::CorruptState(format!("encode command: {e}")))?;
         let (stored_stdout, stdout_blob) = self.store_optional_log(task.stdout.as_deref())?;
@@ -511,7 +520,7 @@ impl FleetStore {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 task.id,
-                task.repo,
+                canonical_repo,
                 task.check_name,
                 cmd_json,
                 i64::from(task.cpus),
@@ -549,6 +558,7 @@ impl FleetStore {
     where
         F: FnOnce(&[BackendTelemetry]) -> PlacementDecision,
     {
+        task.repo = canonical_repo_slug(&task.repo);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -815,6 +825,7 @@ impl FleetStore {
         check_name: &str,
         rev: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
+        let canonical_repo = canonical_repo_slug(repo);
         let mut stmt = self.conn.prepare(
             "SELECT id, state
              FROM sandbox_tasks
@@ -823,7 +834,7 @@ impl FleetStore {
                AND COALESCE(rev, '') = COALESCE(?3, '')
              ORDER BY created_at_ms DESC, rowid DESC",
         )?;
-        let rows = stmt.query_map(params![repo, check_name, rev], |row| {
+        let rows = stmt.query_map(params![canonical_repo, check_name, rev], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut failed_ids = Vec::new();
@@ -999,6 +1010,7 @@ impl FleetStore {
         if exit_code != 0 || entry.input_digest.trim().is_empty() {
             return Ok(false);
         }
+        let canonical_repo = canonical_repo_slug(&entry.repo);
         let (stored_stdout, stdout_blob) = self.blobs.put_text(&entry.stdout)?;
         self.conn.execute(
             "INSERT INTO check_cache (
@@ -1011,7 +1023,7 @@ impl FleetStore {
                 backend = excluded.backend,
                 cached_at_ms = excluded.cached_at_ms",
             params![
-                entry.repo,
+                canonical_repo,
                 entry.check_name,
                 entry.input_digest,
                 stored_stdout,
@@ -1033,13 +1045,14 @@ impl FleetStore {
         if input_digest.trim().is_empty() {
             return Ok(None);
         }
+        let canonical_repo = canonical_repo_slug(repo);
         let found = self
             .conn
             .query_row(
                 "SELECT repo, check_name, input_digest, stdout, stdout_blob, duration_ms, backend, cached_at_ms, hits
                  FROM check_cache
                  WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
-                params![repo, check_name, input_digest],
+                params![canonical_repo, check_name, input_digest],
                 |row| {
                     let stdout_blob: Option<String> = row.get(4)?;
                     Ok((
@@ -1069,7 +1082,7 @@ impl FleetStore {
                 let _ = self.conn.execute(
                     "DELETE FROM check_cache
                      WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
-                    params![repo, check_name, input_digest],
+                    params![canonical_repo, check_name, input_digest],
                 );
                 return Ok(None);
             }
@@ -1077,7 +1090,7 @@ impl FleetStore {
         let _ = self.conn.execute(
             "UPDATE check_cache SET hits = hits + 1
              WHERE repo = ?1 AND check_name = ?2 AND input_digest = ?3",
-            params![repo, check_name, input_digest],
+            params![canonical_repo, check_name, input_digest],
         );
         Ok(Some(entry))
     }
@@ -3105,6 +3118,47 @@ mod tests {
             .get_sandbox_task("hb-active")?
             .ok_or("missing hb-active")?;
         assert_eq!(final_row.updated_at_ms, 40_000);
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_repo_identity_unifies_check_cache_and_resource_samples_across_case_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = FleetStore::open_in_memory()?;
+        store.put_check_cache(
+            &CheckCacheEntry {
+                repo: "MixedCaseApp".to_owned(),
+                check_name: "dotnet-test".to_owned(),
+                input_digest: "tree:abc:cmd:123".to_owned(),
+                stdout: "all green\n".to_owned(),
+                duration_ms: 420,
+                backend: "mini1".to_owned(),
+                cached_at_ms: 1_000,
+                hits: 0,
+            },
+            0,
+        )?;
+        let hit = store
+            .get_check_cache("mixedcaseapp", "dotnet-test", "tree:abc:cmd:123")?
+            .ok_or("expected case-insensitive canonical check_cache hit")?;
+        assert_eq!(hit.repo, "mixedcaseapp");
+        assert_eq!(hit.stdout, "all green\n");
+
+        store.record_resource_sample(
+            "MixedCaseApp",
+            "sim-eval",
+            &ResourceSample {
+                peak_memory_mb: 8192,
+                peak_cpus: 4.0,
+                duration_secs: 60,
+                oom_killed: true,
+            },
+            2_000,
+        )?;
+        let samples = store.recent_resource_samples("mixedcaseapp", "sim-eval", 10)?;
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].peak_memory_mb, 8192);
+        assert!(samples[0].oom_killed);
         Ok(())
     }
 }

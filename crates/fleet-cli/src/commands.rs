@@ -1123,6 +1123,24 @@ pub(crate) fn prepend_trace_env(command: &[String], trace_id: Option<&str>) -> V
     prepend_job_env(command, None, trace_id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryBudget {
+    Default(u64),
+    Explicit(u64),
+}
+
+impl MemoryBudget {
+    pub(crate) const fn mb(self) -> u64 {
+        match self {
+            Self::Default(v) | Self::Explicit(v) => v,
+        }
+    }
+
+    pub(crate) const fn is_explicit(self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+}
+
 pub(crate) struct JobRunOpts {
     pub(crate) id: Option<String>,
     pub(crate) repo: Option<String>,
@@ -1136,7 +1154,7 @@ pub(crate) struct JobRunOpts {
     pub(crate) cache_key: Option<String>,
     pub(crate) capabilities: BTreeSet<String>,
     pub(crate) cpus: u32,
-    pub(crate) memory_mb: u64,
+    pub(crate) memory_mb: MemoryBudget,
     pub(crate) timeout_secs: u64,
     pub(crate) auto_size: bool,
     pub(crate) dry_run: bool,
@@ -1151,22 +1169,44 @@ pub(crate) fn resolve_auto_size(
     check_name: &str,
     cpus: u32,
     memory_mb: u64,
+    explicit_memory_mb: bool,
 ) -> (u32, u64, bool) {
     let Ok(samples) = store.recent_resource_samples(repo, check_name, 50) else {
         return (cpus, memory_mb, false);
     };
+    let safe_floor = fleet_core::scheduler::observed_safe_memory_floor_mb(memory_mb, &samples);
     match recommend_sizing(cpus, memory_mb, &samples) {
         SizingVerdict::Oversized {
             recommended_memory_mb,
             recommended_cpus,
             ..
+        } => {
+            if explicit_memory_mb {
+                let eff_mem = safe_floor.map_or(memory_mb, |f| memory_mb.max(f));
+                (cpus, eff_mem, eff_mem != memory_mb)
+            } else {
+                let eff_mem =
+                    safe_floor.map_or(recommended_memory_mb, |f| recommended_memory_mb.max(f));
+                (recommended_cpus, eff_mem, true)
+            }
         }
-        | SizingVerdict::Undersized {
+        SizingVerdict::Undersized {
             recommended_memory_mb,
             recommended_cpus,
             ..
-        } => (recommended_cpus, recommended_memory_mb, true),
-        SizingVerdict::WellSized | SizingVerdict::InsufficientData => (cpus, memory_mb, false),
+        } => {
+            let eff_mem =
+                safe_floor.map_or(recommended_memory_mb, |f| recommended_memory_mb.max(f));
+            (recommended_cpus, eff_mem, true)
+        }
+        SizingVerdict::WellSized | SizingVerdict::InsufficientData => {
+            if let Some(floor) = safe_floor
+                && floor > memory_mb
+            {
+                return (cpus, floor, true);
+            }
+            (cpus, memory_mb, false)
+        }
     }
 }
 
@@ -1310,21 +1350,27 @@ fn try_fast_cache_hit(
 }
 
 fn resolve_repo_name(opts: &JobRunOpts) -> String {
-    opts.repo.clone().unwrap_or_else(|| {
-        opts.workdir
-            .as_deref()
-            .and_then(|w| {
-                Path::new(w)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            })
-            .unwrap_or_else(|| "repo".to_owned())
-    })
+    if let Some(explicit) = opts
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return fleet_core::paths::canonical_repo_slug(explicit);
+    }
+    if let Some(wd) = opts
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = fleet_core::paths::expand_tilde(wd);
+        return fleet_job::source::resolve_canonical_repo_slug(&expanded, None);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return fleet_job::source::resolve_canonical_repo_slug(&cwd, None);
+    }
+    "repo".to_owned()
 }
 
 pub(crate) fn build_sandbox_provider(chosen_cfg: &BackendConfig) -> Box<dyn SandboxProvider> {
@@ -1766,11 +1812,19 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
 
     let cfg = load_config_or_default();
     let backends_cfg = configured_backends_or_local(&cfg);
-    let repo_name = opts.repo.clone().unwrap_or_else(|| {
-        git_spec
-            .as_ref()
-            .map_or_else(|| resolve_repo_name(&opts), |g| g.repo_slug.clone())
-    });
+    let repo_name = opts
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                git_spec
+                    .as_ref()
+                    .map_or_else(|| resolve_repo_name(&opts), |g| g.repo_slug.clone())
+            },
+            fleet_core::paths::canonical_repo_slug,
+        );
     let check_name = opts.check.clone().unwrap_or_else(|| "adhoc".to_owned());
     let effective_cache_key = match (&git_spec, opts.check.is_some() || opts.cache_key.is_some()) {
         (Some(spec), true) => Some(derive_git_cache_key(
@@ -1782,13 +1836,21 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
         (None, _) => opts.cache_key.clone(),
     };
 
+    let requested_mem_mb = opts.memory_mb.mb();
     let (eff_cpus, eff_mem_mb, auto_sized) =
         if opts.auto_size && (!opts.dry_run || default_db_path().exists()) {
-            FleetStore::open(&default_db_path()).map_or((opts.cpus, opts.memory_mb, false), |s| {
-                resolve_auto_size(&s, &repo_name, &check_name, opts.cpus, opts.memory_mb)
+            FleetStore::open(&default_db_path()).map_or((opts.cpus, requested_mem_mb, false), |s| {
+                resolve_auto_size(
+                    &s,
+                    &repo_name,
+                    &check_name,
+                    opts.cpus,
+                    requested_mem_mb,
+                    opts.memory_mb.is_explicit(),
+                )
             })
         } else {
-            (opts.cpus, opts.memory_mb, false)
+            (opts.cpus, requested_mem_mb, false)
         };
 
     let snap = build_live_snapshot_with_max_age(&cfg, 3_000);
@@ -3429,11 +3491,12 @@ mod tests {
         assert!(local_wrapped[2].contains("JOB_TASK=run-1"));
         assert!(local_wrapped[2].contains("FLEET_TRACE_ID=tr-1"));
 
-        // Cache key is derived from raw `opts.command`, not the per-run propagated command.
+        // Cache key strips ephemeral JOB_TASK / FLEET_TRACE_ID so propagated commands hit cache too.
         let key_a = derive_git_cache_key(None, &spec, &raw_cmd);
         let key_b = derive_git_cache_key(None, &spec, &raw_cmd);
         assert_eq!(key_a, key_b);
-        assert_ne!(
+        assert_eq!(key_a, derive_git_cache_key(None, &spec, &propagated_a));
+        assert_eq!(
             derive_git_cache_key(None, &spec, &propagated_a),
             derive_git_cache_key(None, &spec, &propagated_b)
         );
@@ -3850,6 +3913,42 @@ mod tests {
 
         // Once closed, omitted attempt/epoch fails clearly.
         assert!(resolve_job_fence(&store, "w-fence", None, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_auto_size_enforces_oom_floor_and_respects_explicit_memory_above_floor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = FleetStore::open_in_memory()?;
+        // Single OOM at 4096 MB -> observed safe floor is 6144 MB.
+        store.record_resource_sample(
+            "AcmeApp",
+            "b2-e2e",
+            &fleet_core::scheduler::ResourceSample {
+                peak_memory_mb: 4096,
+                peak_cpus: 2.0,
+                duration_secs: 45,
+                oom_killed: true,
+            },
+            1_000,
+        )?;
+
+        // Default or explicit memory below safe floor is raised to 6144 MB.
+        let (_, mem_default, auto_default) =
+            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 2048, false);
+        assert_eq!(mem_default, 6144);
+        assert!(auto_default);
+
+        let (_, mem_low_explicit, auto_low_explicit) =
+            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 4096, true);
+        assert_eq!(mem_low_explicit, 6144);
+        assert!(auto_low_explicit);
+
+        // Explicit memory >= observed safe floor (8192 MB) is respected without shrinking.
+        let (_, mem_high_explicit, auto_high_explicit) =
+            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 8192, true);
+        assert_eq!(mem_high_explicit, 8192);
+        assert!(!auto_high_explicit);
         Ok(())
     }
 }

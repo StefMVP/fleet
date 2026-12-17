@@ -96,6 +96,10 @@ pub struct GateCheckOverride {
     #[serde(default)]
     pub cost_hint_s: Option<u32>,
     #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -154,6 +158,10 @@ pub struct GateCheckSpec {
     pub exclusive: bool,
     pub abort_on_fast_fail: bool,
     pub cost_hint_s: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -180,6 +188,7 @@ fn python_ruff_resolve() -> String {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
     let spec = |name: &str,
                 tier: GateTier,
@@ -200,6 +209,8 @@ fn preset_checks(preset: &str) -> Result<Vec<GateCheckSpec>, GateConfigError> {
         exclusive,
         abort_on_fast_fail,
         cost_hint_s,
+        cpus: None,
+        memory_mb: None,
         env: BTreeMap::new(),
     };
 
@@ -385,6 +396,7 @@ impl GateConfig {
         Ok(parsed)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn resolve_checks(&self) -> Result<Vec<GateCheckSpec>, GateConfigError> {
         let mut by_name: BTreeMap<String, GateCheckSpec> = BTreeMap::new();
         for preset in &self.presets {
@@ -432,6 +444,12 @@ impl GateConfig {
                 if let Some(cost) = ov.cost_hint_s {
                     existing.cost_hint_s = cost;
                 }
+                if let Some(cpus) = ov.cpus {
+                    existing.cpus = Some(cpus);
+                }
+                if let Some(mem) = ov.memory_mb {
+                    existing.memory_mb = Some(mem);
+                }
                 for (k, v) in &ov.env {
                     existing.env.insert(k.clone(), v.clone());
                 }
@@ -465,6 +483,8 @@ impl GateConfig {
                         exclusive: ov.exclusive.unwrap_or(false),
                         abort_on_fast_fail: ov.abort_on_fast_fail.unwrap_or(false),
                         cost_hint_s: ov.cost_hint_s.unwrap_or(2),
+                        cpus: ov.cpus,
+                        memory_mb: ov.memory_mb,
                         env: ov.env.clone(),
                     },
                 );
@@ -627,11 +647,58 @@ pub const SANDBOX_DEFAULT_MAX_WORKERS: usize = 12;
 /// Default upper bound on local parallel gate workers when `--local` is explicitly used on `lab`.
 pub const WORKSTATION_DEFAULT_MAX_WORKERS: usize = 2;
 
-/// Default vCPU allocation when auto-offloading `fleet gate run` to a remote backend.
-pub const REMOTE_OFFLOAD_CPUS: u32 = 8;
+/// Maximum default vCPU allocation when auto-offloading heavy `fleet gate run` suites.
+pub const REMOTE_OFFLOAD_MAX_CPUS: u32 = 8;
 
-/// Default RAM allocation (MiB) when auto-offloading `fleet gate run` to a remote backend.
-pub const REMOTE_OFFLOAD_MEMORY_MB: u64 = 8192;
+/// Maximum default RAM allocation (MiB) when auto-offloading heavy `fleet gate run` suites.
+pub const REMOTE_OFFLOAD_MAX_MEMORY_MB: u64 = 8192;
+
+/// Explicit CPU and memory sizing computed for a `fleet gate run` remote offload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateOffloadResources {
+    pub cpus: u32,
+    pub memory_mb: u64,
+}
+
+/// Computes explicit remote offload CPU/memory sizing from the selected checks:
+/// - Fast lint/Python/quick checks (`total_cost <= 15s`, `max_cost <= 10s`, non-exclusive, <= 3 checks): 2 CPUs / 2048 MB
+/// - Standard checks: 4 CPUs / 4096 MB
+/// - Heavy or exclusive build/test suites: 6 CPUs / 6144 MB, scaling to 8 CPUs / 8192 MB for large suites
+///
+/// Explicit per-check `cpus` / `memory_mb` declarations act as floors.
+#[must_use]
+pub fn compute_remote_offload_resources(selected: &[GateCheckSpec]) -> GateOffloadResources {
+    let total_cost: u32 = selected.iter().map(|s| s.cost_hint_s).sum();
+    let max_cost: u32 = selected.iter().map(|s| s.cost_hint_s).max().unwrap_or(0);
+    let has_exclusive = selected.iter().any(|s| s.exclusive);
+    let count = selected.len();
+
+    let (derived_cpus, derived_mem) = if selected.is_empty()
+        || (total_cost <= 15 && max_cost <= 10 && !has_exclusive && count <= 3)
+    {
+        (2_u32, 2048_u64)
+    } else if max_cost >= 25 || total_cost >= 60 || (has_exclusive && total_cost >= 25) {
+        if total_cost >= 80 || count >= 6 {
+            (REMOTE_OFFLOAD_MAX_CPUS, REMOTE_OFFLOAD_MAX_MEMORY_MB)
+        } else {
+            (6_u32, 6144_u64)
+        }
+    } else {
+        (4_u32, 4096_u64)
+    };
+
+    let explicit_cpus = selected.iter().filter_map(|s| s.cpus).max().unwrap_or(0);
+    let explicit_mem = selected
+        .iter()
+        .filter_map(|s| s.memory_mb)
+        .max()
+        .unwrap_or(0);
+
+    GateOffloadResources {
+        cpus: derived_cpus.max(explicit_cpus).max(1),
+        memory_mb: derived_mem.max(explicit_mem).max(512),
+    }
+}
 
 /// Explicit closed state machine describing where and how `fleet gate run` should execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,6 +750,8 @@ pub struct GateOffloadCommandSpec<'a> {
     pub output: GateOutputMode,
     pub workers_opt: Option<usize>,
     pub cache_dir_opt: Option<&'a str>,
+    pub cpus: u32,
+    pub memory_mb: u64,
 }
 
 /// Returns true when `hostname` identifies the `lab` workstation host (case-insensitive,
@@ -778,9 +847,9 @@ pub fn build_remote_offload_args(spec: &GateOffloadCommandSpec<'_>) -> Vec<Strin
     }
     args.extend([
         "--cpus".to_owned(),
-        REMOTE_OFFLOAD_CPUS.to_string(),
+        spec.cpus.max(1).to_string(),
         "--memory-mb".to_owned(),
-        REMOTE_OFFLOAD_MEMORY_MB.to_string(),
+        spec.memory_mb.max(512).to_string(),
         "--".to_owned(),
         "fleet".to_owned(),
         "gate".to_owned(),
@@ -1244,6 +1313,88 @@ autofix = "python3 scripts/check.py --fix"
     }
 
     #[test]
+    fn compute_remote_offload_resources_scales_by_selected_checks() -> Result<(), GateConfigError> {
+        let fast_py = GateConfig::from_toml(
+            r#"
+[check.py-unit]
+tier = "land"
+run = "python3 -m unittest"
+cost_hint_s = 5
+"#,
+        )?
+        .resolve_checks()?;
+        assert_eq!(
+            compute_remote_offload_resources(&fast_py),
+            GateOffloadResources {
+                cpus: 2,
+                memory_mb: 2048,
+            }
+        );
+
+        let standard = GateConfig::from_toml(
+            r#"
+presets = ["python-ruff"]
+"#,
+        )?
+        .resolve_checks()?;
+        assert_eq!(
+            compute_remote_offload_resources(&standard),
+            GateOffloadResources {
+                cpus: 4,
+                memory_mb: 4096,
+            }
+        );
+
+        let heavy_rust = GateConfig::from_toml(
+            r#"
+presets = ["rust-workspace"]
+"#,
+        )?
+        .resolve_checks()?;
+        assert_eq!(
+            compute_remote_offload_resources(&heavy_rust),
+            GateOffloadResources {
+                cpus: 6,
+                memory_mb: 6144,
+            }
+        );
+
+        let large_suite = GateConfig::from_toml(
+            r#"
+presets = ["rust-workspace", "python-ruff", "sim-check"]
+"#,
+        )?
+        .resolve_checks()?;
+        assert_eq!(
+            compute_remote_offload_resources(&large_suite),
+            GateOffloadResources {
+                cpus: 8,
+                memory_mb: 8192,
+            }
+        );
+
+        let explicit_override = GateConfig::from_toml(
+            r#"
+[check.custom-big]
+tier = "land"
+run = "true"
+cost_hint_s = 3
+cpus = 6
+memory_mb = 12288
+"#,
+        )?
+        .resolve_checks()?;
+        assert_eq!(
+            compute_remote_offload_resources(&explicit_override),
+            GateOffloadResources {
+                cpus: 6,
+                memory_mb: 12288,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn build_remote_offload_args_forwards_flags_and_preserves_json() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let args = build_remote_offload_args(&GateOffloadCommandSpec {
@@ -1256,6 +1407,8 @@ autofix = "python3 scripts/check.py --fix"
             output: GateOutputMode::Json,
             workers_opt: Some(4),
             cache_dir_opt: Some("/tmp/gate-cache"),
+            cpus: 2,
+            memory_mb: 2048,
         });
         assert_eq!(
             args,
@@ -1269,9 +1422,9 @@ autofix = "python3 scripts/check.py --fix"
                 "--git-base",
                 sha,
                 "--cpus",
-                "8",
+                "2",
                 "--memory-mb",
-                "8192",
+                "2048",
                 "--",
                 "fleet",
                 "gate",

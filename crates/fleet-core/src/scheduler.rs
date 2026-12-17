@@ -306,6 +306,12 @@ fn check_admission_guards(
                 backend.cpu_pressure, limits.cpu_pressure_limit
             ));
         }
+        if backend.io_pressure >= limits.io_pressure_limit {
+            return Err(format!(
+                "I/O pressure {:.2}% >= {:.2}%",
+                backend.io_pressure, limits.io_pressure_limit
+            ));
+        }
         if backend.disk_free_mb < limits.disk_reserve_mb {
             return Err(format!(
                 "disk free {} MB < reserve {} MB",
@@ -363,7 +369,9 @@ pub fn evaluate_backend(
     } else {
         0.0
     };
-    let pressure_penalty = (backend.cpu_pressure * 0.5) + (backend.memory_pressure * 5.0);
+    let pressure_penalty = (backend.cpu_pressure * 0.5)
+        + (backend.memory_pressure * 5.0)
+        + (backend.io_pressure * 1.5);
     // Keep LAN/Tailscale RTT differences gentle (45ms vs 75ms = 0.15 pts) while still penalizing WAN latency.
     let rtt_penalty = f64::from(backend.ssh_rtt_ms.unwrap_or(0)).min(200.0) * 0.005;
 
@@ -532,6 +540,46 @@ pub enum SizingVerdict {
         oom_events: u32,
     },
     InsufficientData,
+}
+
+/// Computes the minimum safe memory floor (MiB) from `samples` when OOM or near-OOM
+/// (`>= 85%` of `configured_memory_mb`) history exists.
+///
+/// Works even with fewer than 5 samples so a single observed OOM immediately protects
+/// subsequent runs unless `--no-auto-size` is explicitly requested.
+#[must_use]
+pub fn observed_safe_memory_floor_mb(
+    configured_memory_mb: u64,
+    samples: &[ResourceSample],
+) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let has_oom = samples.iter().any(|s| s.oom_killed);
+    let max_peak = samples.iter().map(|s| s.peak_memory_mb).max().unwrap_or(0);
+    let near_oom = max_peak.saturating_mul(100) >= configured_memory_mb.saturating_mul(85);
+    if !has_oom && !near_oom {
+        return None;
+    }
+    let padded_peak = max_peak
+        .saturating_mul(5)
+        .div_ceil(4)
+        .div_ceil(256)
+        .saturating_mul(256)
+        .max(512);
+    let oom_bump = samples
+        .iter()
+        .filter(|s| s.oom_killed)
+        .map(|s| s.peak_memory_mb)
+        .max()
+        .map_or(0, |m| {
+            m.saturating_mul(3)
+                .div_ceil(2)
+                .div_ceil(256)
+                .saturating_mul(256)
+                .max(512)
+        });
+    Some(padded_peak.max(oom_bump))
 }
 
 /// Learns profile right-sizing from historical job telemetry (requires >= 5 samples).
@@ -763,7 +811,8 @@ pub fn analyze_throughput(
     let pressure_blocked = backends.iter().any(|b| {
         b.is_online()
             && (b.cpu_pressure >= limits.cpu_pressure_limit
-                || b.memory_pressure >= limits.memory_pressure_limit)
+                || b.memory_pressure >= limits.memory_pressure_limit
+                || b.io_pressure >= limits.io_pressure_limit)
     });
     let mem_saturated = !backends.is_empty()
         && backends
@@ -1225,5 +1274,92 @@ mod tests {
                 .as_deref(),
             Some("lab")
         );
+    }
+
+    #[test]
+    fn io_pressure_guard_rejects_at_limit_and_penalizes_stalled_32c_below_healthy_16c()
+    -> Result<(), &'static str> {
+        let mut mini1 = mini_node("mini1", 16, 4.0, 45);
+        mini1.io_pressure = 0.05;
+        let mut mini2 = mini_node("mini2", 32, 4.0, 45);
+        mini2.io_pressure = 67.0;
+
+        let req = PlacementRequest {
+            cpus: 4,
+            memory_mb: 4_096,
+            base_key: None,
+            required_capabilities: BTreeSet::new(),
+            priority: Priority::Interactive,
+            queued_secs: 0,
+            pinned_backend: None,
+        };
+        let limits = ThroughputConfig::default();
+
+        // At 67% io_pressure (>= 25% default limit), mini2 must be rejected outright.
+        let decision = select_backend(&[mini1.clone(), mini2.clone()], &req, &limits);
+        assert_eq!(decision.selected.as_deref(), Some("mini1"));
+        assert!(
+            decision
+                .rejections
+                .iter()
+                .any(|(name, reason)| name == "mini2" && reason.contains("I/O pressure")),
+            "expected mini2 rejection for I/O pressure, got {:?}",
+            decision.rejections
+        );
+
+        // At 15% io_pressure (below 25% limit), mini2 is still admitted but penalized below healthy 16c mini1.
+        mini2.io_pressure = 15.0;
+        let decision_penalized = select_backend(&[mini1.clone(), mini2.clone()], &req, &limits);
+        assert_eq!(decision_penalized.selected.as_deref(), Some("mini1"));
+        let AdmissionVerdict::Admitted { score: s_mini1, .. } =
+            evaluate_backend(&mini1, &req, &limits)
+        else {
+            return Err("mini1 should be admitted");
+        };
+        let AdmissionVerdict::Admitted { score: s_mini2, .. } =
+            evaluate_backend(&mini2, &req, &limits)
+        else {
+            return Err("mini2 at 15% io_pressure should still be admitted");
+        };
+        assert!(
+            s_mini1 > s_mini2,
+            "healthy 16c ({s_mini1}) must outscore I/O-stalled 32c ({s_mini2})"
+        );
+
+        // Throughput summary flags HostPressure when io_pressure >= limit.
+        mini2.io_pressure = limits.io_pressure_limit;
+        let summary = analyze_throughput(&[mini1, mini2], &[], 0, &limits);
+        assert_eq!(summary.bottleneck, Bottleneck::HostPressure);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_safe_memory_floor_enforces_headroom_on_oom_and_near_oom_history() {
+        // Healthy low-memory samples return None.
+        let low = vec![ResourceSample {
+            peak_memory_mb: 512,
+            peak_cpus: 1.0,
+            duration_secs: 5,
+            oom_killed: false,
+        }];
+        assert_eq!(observed_safe_memory_floor_mb(2048, &low), None);
+
+        // Single OOM at 4096 MB enforces >= 6144 MB floor (1.5x).
+        let oom = vec![ResourceSample {
+            peak_memory_mb: 4096,
+            peak_cpus: 2.0,
+            duration_secs: 30,
+            oom_killed: true,
+        }];
+        assert_eq!(observed_safe_memory_floor_mb(4096, &oom), Some(6144));
+
+        // Near-OOM peak (3800 MB against 4096 MB = 92.8%) enforces 25% headroom rounded to 256 MB (4864 MB).
+        let near = vec![ResourceSample {
+            peak_memory_mb: 3800,
+            peak_cpus: 2.0,
+            duration_secs: 20,
+            oom_killed: false,
+        }];
+        assert_eq!(observed_safe_memory_floor_mb(4096, &near), Some(4864));
     }
 }

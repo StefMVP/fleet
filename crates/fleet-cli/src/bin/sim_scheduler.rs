@@ -167,6 +167,7 @@ fn check_selected_invariants(
     }
     if winner.cpu_pressure >= limits.cpu_pressure_limit
         || winner.memory_pressure >= limits.memory_pressure_limit
+        || winner.io_pressure >= limits.io_pressure_limit
     {
         return Err(serde_json::json!({
             "event": "invariant",

@@ -195,6 +195,9 @@ impl Transport {
                 Ok(Some(status)) => {
                     let elapsed = start.elapsed();
                     let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                    if let Some(pid) = root_pid {
+                        kill_process_group_by_pid(pid);
+                    }
                     let (stdout_bytes, stderr_bytes) =
                         join_pipe_readers(stdout_handle, stderr_handle);
                     let peak_memory_mb = (peak_rss_kb > 0).then(|| peak_rss_kb.div_ceil(1024));
@@ -234,17 +237,31 @@ impl Transport {
     }
 }
 
-fn terminate_process_group(child: &mut std::process::Child) {
+fn kill_process_group_by_pid(pid: u32) {
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
+        let group_target = format!("-{pid}");
         let _ = Command::new("kill")
-            .args(["-KILL", "--", &pgid])
+            .args(["-TERM", "--", &group_target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &group_target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+fn terminate_process_group(child: &mut std::process::Child) {
+    kill_process_group_by_pid(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
