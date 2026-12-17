@@ -1,7 +1,7 @@
 diff --git a/crates/fleet-core/src/scheduler.rs b/crates/fleet-core/src/scheduler.rs
 --- a/crates/fleet-core/src/scheduler.rs
 +++ b/crates/fleet-core/src/scheduler.rs
-@@ -158,11 +158,6 @@ fn check_admission_guards(
+@@ -241,11 +241,6 @@ fn check_admission_guards(
      {
          return Err(format!("pinned to backend '{pinned}'"));
      }
@@ -12,4 +12,4 @@ diff --git a/crates/fleet-core/src/scheduler.rs b/crates/fleet-core/src/schedule
 -    }
      if limits.thermal_guard
          && !is_pinned
-         && let Some(headroom) = thermal_headroom_c(backend)
+         && let Some(temp) = backend.temp_c.filter(|t| t.is_finite())
