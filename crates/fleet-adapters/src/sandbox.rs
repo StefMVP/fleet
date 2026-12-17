@@ -121,6 +121,7 @@ fn build_local_scoped_argv(cpus: u32, argv: &[&str], use_scope: bool) -> Vec<Str
             "--scope".to_owned(),
             "--collect".to_owned(),
             "--quiet".to_owned(),
+            "--expand-environment=no".to_owned(),
             "--property=KillMode=control-group".to_owned(),
         ]);
         if cpus > 0 {
@@ -354,11 +355,11 @@ fn build_ssh_run_script(dir: &str, argv: &[&str], timeout: Duration) -> String {
          if [ -f \"{dir}/.sandbox-workdir\" ]; then wd=\"$(cat \"{dir}/.sandbox-workdir\")\"; fi; \
          case \"$wd\" in '~/'*) wd=\"$HOME/${{wd#\\~/}}\";; '~') wd=\"$HOME\";; esac; \
          cd \"$wd\" || {{ rm -f \"{dir}/.sandbox-pid\"; exit 2; }}; \
-         if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --collect --quiet --property=KillMode=control-group -- true >/dev/null 2>&1; then \
+         if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- true >/dev/null 2>&1; then \
            if [ -x \"$HOME/.local/bin/fleet\" ]; then \
-             systemd-run --user --scope --collect --quiet --property=KillMode=control-group -- env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
+             systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- env FLEET_MEASURE_TIMEOUT_SECS={timeout_secs} \"$HOME/.local/bin/fleet\" _measure -- {cmd_str}; \
            else \
-             systemd-run --user --scope --collect --quiet --property=KillMode=control-group -- {cmd_str}; \
+             systemd-run --user --scope --collect --quiet --expand-environment=no --property=KillMode=control-group -- {cmd_str}; \
            fi; \
            rc=$?; \
          elif command -v setsid >/dev/null 2>&1; then \
@@ -1046,6 +1047,7 @@ mod tests {
                 "--scope",
                 "--collect",
                 "--quiet",
+                "--expand-environment=no",
                 "--property=KillMode=control-group",
                 "-p",
                 "CPUQuota=200%",
@@ -1059,9 +1061,50 @@ mod tests {
         let unscoped = build_local_scoped_argv(2, &["echo", "hi"], false);
         assert_eq!(unscoped, vec!["echo", "hi"]);
         assert!(
-            script.contains("KillMode=control-group") && script.contains("setsid"),
-            "remote ssh script must enforce cgroup or setsid process-tree teardown: {script}"
+            script.contains("--expand-environment=no")
+                && script.contains("KillMode=control-group")
+                && script.contains("setsid"),
+            "remote ssh script must disable systemd argv env expansion and enforce cgroup or setsid teardown: {script}"
         );
+    }
+
+    #[test]
+    fn local_sandbox_preserves_shell_parameter_expansions_under_systemd_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let provider = LocalDirSandboxProvider::new(dir.path());
+        let spec = SandboxSpec {
+            name: "param-expansion-probe".to_owned(),
+            source: "local".to_owned(),
+            cpus: 1,
+            memory_mb: 256,
+            from_snapshot: false,
+            preview_port: None,
+            workdir: None,
+        };
+        let _ = provider.create(&spec)?;
+        let out = provider.run(
+            "param-expansion-probe",
+            &[
+                "sh",
+                "-c",
+                r#"printf '%s:%s' "${1##*/}" "${2%/package.json}""#,
+                "_",
+                "a/b",
+                "ui/package.json",
+            ],
+            Duration::from_secs(10),
+        )?;
+        assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+        assert_eq!(out.stdout, "b:ui");
+        assert!(
+            !out.stderr.contains("Invalid environment variable name"),
+            "systemd-run corrupted shell parameter expansion: {}",
+            out.stderr
+        );
+        provider.stop("param-expansion-probe")?;
+        provider.remove("param-expansion-probe")?;
+        Ok(())
     }
 
     #[test]
