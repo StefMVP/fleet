@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::commands::{
     StopLossPolicy, build_live_snapshot_with_max_age, build_sandbox_provider,
     configured_backends_or_local, default_db_path, default_state_dir, load_config_or_default,
-    prepend_trace_env, resolve_auto_size, ssh_control_dir,
+    max_enabled_backend_cpus, prepend_trace_env, resolve_auto_size, ssh_control_dir,
 };
 
 #[derive(Debug, Clone)]
@@ -156,6 +156,8 @@ fn reserve_batch_slot(
         .lock()
         .map_err(|_| anyhow::anyhow!("placement lock poisoned"))?;
     let mut store = FleetStore::open(&db_path)?;
+    let backends_cfg = configured_backends_or_local(cfg);
+    let max_backend_cpus = max_enabled_backend_cpus(&backends_cfg);
     let (eff_cpus, eff_mem_mb, auto_sized) = if opts.auto_size {
         resolve_auto_size(
             &store,
@@ -164,6 +166,7 @@ fn reserve_batch_slot(
             spec.cpus,
             spec.memory_mb,
             false,
+            max_backend_cpus,
         )
     } else {
         (spec.cpus, spec.memory_mb, false)

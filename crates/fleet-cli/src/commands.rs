@@ -1163,6 +1163,16 @@ pub(crate) struct JobRunOpts {
     pub(crate) command: Vec<String>,
 }
 
+pub(crate) fn max_enabled_backend_cpus(
+    backends: &BTreeMap<String, fleet_core::config::BackendConfig>,
+) -> Option<u32> {
+    backends
+        .values()
+        .filter(|b| b.enabled && b.cpus > 0)
+        .map(|b| b.cpus)
+        .max()
+}
+
 pub(crate) fn resolve_auto_size(
     store: &FleetStore,
     repo: &str,
@@ -1170,7 +1180,9 @@ pub(crate) fn resolve_auto_size(
     cpus: u32,
     memory_mb: u64,
     explicit_memory_mb: bool,
+    max_cpus_cap: Option<u32>,
 ) -> (u32, u64, bool) {
+    let clamp_cpus = |rec: u32| max_cpus_cap.map_or(rec, |cap| rec.min(cap.max(cpus)));
     let Ok(samples) = store.recent_resource_samples(repo, check_name, 50) else {
         return (cpus, memory_mb, false);
     };
@@ -1187,7 +1199,7 @@ pub(crate) fn resolve_auto_size(
             } else {
                 let eff_mem =
                     safe_floor.map_or(recommended_memory_mb, |f| recommended_memory_mb.max(f));
-                (recommended_cpus, eff_mem, true)
+                (clamp_cpus(recommended_cpus), eff_mem, true)
             }
         }
         SizingVerdict::Undersized {
@@ -1197,7 +1209,8 @@ pub(crate) fn resolve_auto_size(
         } => {
             let eff_mem =
                 safe_floor.map_or(recommended_memory_mb, |f| recommended_memory_mb.max(f));
-            (recommended_cpus, eff_mem, true)
+            let eff_cpus = clamp_cpus(recommended_cpus);
+            (eff_cpus, eff_mem, eff_cpus != cpus || eff_mem != memory_mb)
         }
         SizingVerdict::WellSized | SizingVerdict::InsufficientData => {
             if let Some(floor) = safe_floor
@@ -1837,6 +1850,7 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
     };
 
     let requested_mem_mb = opts.memory_mb.mb();
+    let max_backend_cpus = max_enabled_backend_cpus(&backends_cfg);
     let (eff_cpus, eff_mem_mb, auto_sized) =
         if opts.auto_size && (!opts.dry_run || default_db_path().exists()) {
             FleetStore::open(&default_db_path()).map_or((opts.cpus, requested_mem_mb, false), |s| {
@@ -1847,6 +1861,7 @@ pub(crate) fn cmd_job_run(opts: JobRunOpts) -> Result<()> {
                     opts.cpus,
                     requested_mem_mb,
                     opts.memory_mb.is_explicit(),
+                    max_backend_cpus,
                 )
             })
         } else {
@@ -3935,20 +3950,53 @@ mod tests {
 
         // Default or explicit memory below safe floor is raised to 6144 MB.
         let (_, mem_default, auto_default) =
-            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 2048, false);
+            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 2048, false, Some(12));
         assert_eq!(mem_default, 6144);
         assert!(auto_default);
 
         let (_, mem_low_explicit, auto_low_explicit) =
-            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 4096, true);
+            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 4096, true, Some(12));
         assert_eq!(mem_low_explicit, 6144);
         assert!(auto_low_explicit);
 
         // Explicit memory >= observed safe floor (8192 MB) is respected without shrinking.
         let (_, mem_high_explicit, auto_high_explicit) =
-            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 8192, true);
+            resolve_auto_size(&store, "acmeapp", "b2-e2e", 2, 8192, true, Some(12));
         assert_eq!(mem_high_explicit, 8192);
         assert!(!auto_high_explicit);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_auto_size_clamps_promoted_cpus_to_largest_enabled_backend()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = FleetStore::open_in_memory()?;
+        for i in 0..8 {
+            store.record_resource_sample(
+                "land",
+                "land-verify",
+                &fleet_core::scheduler::ResourceSample {
+                    peak_memory_mb: 4096,
+                    peak_cpus: 10.98,
+                    duration_secs: 40,
+                    oom_killed: false,
+                },
+                1_000 + i,
+            )?;
+        }
+        // Without a cluster cap, 10.98 peak CPUs promotes to >12 CPUs.
+        let (uncapped_cpus, _, _) =
+            resolve_auto_size(&store, "land", "land-verify", 4, 4096, false, None);
+        assert!(
+            uncapped_cpus > 12,
+            "expected promotion >12, got {uncapped_cpus}"
+        );
+
+        // With a 12-CPU largest backend, auto-sizing clamps to 12 so the queue never deadlocks.
+        let (capped_cpus, _, auto_sized) =
+            resolve_auto_size(&store, "land", "land-verify", 4, 4096, false, Some(12));
+        assert_eq!(capped_cpus, 12);
+        assert!(auto_sized);
         Ok(())
     }
 }
